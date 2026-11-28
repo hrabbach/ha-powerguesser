@@ -285,11 +285,17 @@ def select_and_judge(
 def _native_max_gap_s(
     buffer_path: str, rise_ms: int, fall_ms: int, grid_ms: int
 ) -> float | None:
-    """Largest spacing (s) between consecutive native gross rows inside the run.
+    """Largest spacing (s) from the run's edges to their nearest native rows.
 
     Scans the non-solar gross channels (falling back to solar when every gross
-    channel is solar), like the window rules and engine/coverage.py. Returns None
-    when a channel holds fewer than two rows in the range.
+    channel is solar), like the window rules and engine/coverage.py. Only the two
+    edges are measured: the last native row before the run's leading bound to the
+    first row inside it, and the last row inside it to the trailing bound. The
+    interior is deliberately not measured — the buffer holds one row per state
+    change, so a constant-load run is two rows far apart and ordinary
+    zero-order-hold data, not a missing sample (a real outage carries a NULL row,
+    which the window rules refuse before a run is ever resolved). Returns None
+    when no channel holds a measurable pair.
     """
     conn = open_readonly(buffer_path)
     try:
@@ -312,22 +318,16 @@ def _native_max_gap_s(
         max_gap_ms = 0
         for ch in chosen:
             # read_range also returns the last native row before ``lo`` (the
-            # seed); keep it as the initial ``prev_ts`` so a gap straddling the
-            # run's leading edge is measured, and check the trailing edge from
-            # the last row to ``hi`` so a gap straddling the fall boundary is
-            # measured too — matching the window rules (a missing boundary
-            # sample must flag the run, not slip through).
-            prev_ts: int | None = None
-            for r in read_range(conn, [ch], lo, hi + 1).get(ch, []):
-                ts = r[0]
-                if ts < lo:
-                    prev_ts = ts
-                    continue
-                if prev_ts is not None and ts - prev_ts > max_gap_ms:
-                    max_gap_ms = ts - prev_ts
-                prev_ts = ts
-            if prev_ts is not None and hi - prev_ts > max_gap_ms:
-                max_gap_ms = hi - prev_ts
+            # seed); it is the only witness of a hole at the leading edge, and
+            # the trailing edge from the last row to ``hi`` is measured too, so a
+            # missing boundary sample flags the run, not slips through.
+            rows = read_range(conn, [ch], lo, hi + 1).get(ch, [])
+            inside = [r[0] for r in rows if r[0] >= lo]
+            seed = [r[0] for r in rows if r[0] < lo]
+            if inside and seed:
+                max_gap_ms = max(max_gap_ms, inside[0] - seed[-1])
+            if inside:
+                max_gap_ms = max(max_gap_ms, hi - inside[-1])
         return max_gap_ms / 1000.0 if max_gap_ms > 0 else None
     finally:
         conn.close()

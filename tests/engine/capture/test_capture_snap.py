@@ -242,3 +242,23 @@ def test_native_max_gap_measures_trailing_edge(tmp_path: Path) -> None:
     _delete_samples(path, chs, hi - 3 * grid_ms, None)
     trail = snap._native_max_gap_s(path, on_ms, off_ms, grid_ms)
     assert trail is not None and trail >= 1.5 * grid_ms / 1000.0
+
+
+def test_native_max_gap_ignores_constant_load_plateau(tmp_path: Path) -> None:
+    """A run's far-apart interior rows are not a missing native sample.
+
+    The buffer holds one row per state change, so a run whose load never changes
+    has no native row between its edges; only the edges are measured, so such a
+    run keeps its edge timing instead of being flagged ``timing_pm_1_sample``.
+    """
+    path = str(tmp_path / "buffer.sqlite")
+    data = build_buffer(path, SynthSpec(days=6, interval_s=(30.0, 30.0)), END_MS)
+    on_ms, off_ms = data.kettle_runs[-3]
+    grid_ms = GRID_S * 1000
+    chs = [data.channel_ids[ENTITY_GRID], data.channel_ids[ENTITY_BATTERY]]
+
+    # Drop the run's interior native rows, keeping its rise and its fall.
+    _delete_samples(path, chs, on_ms + 1, off_ms)
+
+    gap = snap._native_max_gap_s(path, on_ms, off_ms, grid_ms)
+    assert gap is None or gap <= 1.5 * grid_ms / 1000.0

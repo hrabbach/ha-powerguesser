@@ -436,8 +436,6 @@ post-ship on the reference install. Values are the shipped defaults:
 | `AMBIGUITY_RATIO` | 2.0 | Runner-up score factor above which a result is `ambiguous`. |
 | `INSIDE_EDGE_REL` | 0.25 | Inside-edge contamination threshold as a fraction of the rise. |
 | `MIN_RUN_SAMPLES` | 2 | Fewest plateau samples a snapped run must have. |
-| `GAP_MAX_FLOOR_S` | 150 | Floor (s) of the inside-gap threshold. |
-| `GAP_MAX_SAMPLES` | 5 | Sample-count multiplier of the inside-gap threshold. |
 | `TRACE_MAX_POINTS` | 300 | Most int values kept in a stored trace. |
 | `TRACE_PAD_S` | 300 | Trace padding (s) either side of the snapped run. |
 | `LIVE_RISE_BEFORE_S` | 180 | Live rise search (s) before the press. |

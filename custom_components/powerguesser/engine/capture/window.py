@@ -112,9 +112,17 @@ def resolve_window(
     ``interval_too_coarse`` (STEP disabled at this interval), then — opening its
     own read-only buffer connection, closed before returning — ``outside_buffer``
     (the window starts before the first or ends after the last buffered gross row
-    plus one grid step) and ``across_gap`` (a gross sample gap longer than
-    ``max(gap_max_floor_s, gap_max_samples x grid_s)`` or a NULL gross row inside
-    the window plus the snap margin).
+    plus one grid step) and ``across_gap`` (a NULL gross row inside the window
+    plus the snap margin).
+
+    A gap is a NULL row, never a spacing between two rows. The buffer stores one
+    row per state change, so a quiet stretch — a constant-load run is two rows far
+    apart — is ordinary zero-order-hold data that :mod:`..coverage` and
+    ``resample_zoh`` both read as continuous; every real recording outage is
+    NULL-marked (activation and removal markers, stale markers, the hard-cut
+    recovery in :mod:`..buffer`). Measuring the spacing instead refused those
+    windows while the component's own coverage report called the very same
+    stretch fully covered (``gap_count`` 0).
 
     Solar is exempt from the gap/NULL scan: the residual reads a NULL solar row as
     0 W whatever its cause (engine/reader.py, P1 D-20) and engine/coverage.py never
@@ -179,34 +187,19 @@ def resolve_window(
 
         win_lo = max(first_ms, start_ms - margin_ms)
         win_hi = min(last_ms + grid_ms, end_ms + margin_ms)
-        gap_max_ms = max(config.gap_max_floor_s, config.gap_max_samples * int(grid_s)) * 1000
         for ch in gap_channels:
-            # read_range returns the in-window rows plus the last sample before
-            # win_lo (the seed). Seed prev_ts from it so a gap straddling the
-            # leading edge is measured; the seed's own NULL weight is not
-            # refused (it may legitimately sit in an earlier gap, outside the
-            # window). The trailing edge from the last row to win_hi is checked
-            # too, so a gap straddling the window end is refused.
-            prev_ts: int | None = None
+            # A gap is a NULL row, never a spacing between two rows: read_range
+            # returns the in-window rows plus the last sample before win_lo (the
+            # seed), and only a NULL row inside the window refuses. The seed's own
+            # NULL weight is not refused (it may legitimately sit in an earlier
+            # gap, outside the window).
             for ts, w in read_range(conn, [ch], win_lo, win_hi).get(ch, []):
                 if ts < win_lo:
-                    prev_ts = ts
                     continue
                 if w is None:
                     raise CaptureRefused(
                         "across_gap", {"gap_start": _iso(ts), "gap_end": _iso(ts)}
                     )
-                if prev_ts is not None and (ts - prev_ts) > gap_max_ms:
-                    raise CaptureRefused(
-                        "across_gap",
-                        {"gap_start": _iso(prev_ts), "gap_end": _iso(ts)},
-                    )
-                prev_ts = ts
-            if prev_ts is not None and (win_hi - prev_ts) > gap_max_ms:
-                raise CaptureRefused(
-                    "across_gap",
-                    {"gap_start": _iso(prev_ts), "gap_end": _iso(win_hi)},
-                )
     finally:
         conn.close()
 

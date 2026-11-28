@@ -88,24 +88,24 @@ def DOMAIN_CALL() -> str:
 
 
 async def _insert_grid_anomaly(
-    hass: HomeAssistant, entry: Any, ts_ms: int, *, delete: bool
+    hass: HomeAssistant, entry: Any, ts_ms: int
 ) -> None:
+    """Write the NULL marker an outage leaves - which is what a gap is.
+
+    Rows are written per state change, so deleting rows is *not* a gap (a quiet
+    stretch is ordinary zero-order-hold data); only a NULL marker refuses.
+    """
+
     def _do() -> None:
         db = entry.runtime_data.writer.db
         rows = db.channel_rows()
         grid_ch = next(ch for ch, eid, _role, _kind in rows if eid == ENTITY_GRID)
         conn = sqlite3.connect(db.path)
         try:
-            if delete:
-                conn.execute(
-                    "DELETE FROM samples WHERE ch = ? AND ts >= ? AND ts <= ?",
-                    (grid_ch, ts_ms, ts_ms + 400_000),
-                )
-            else:
-                conn.execute(
-                    "INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)",
-                    (ts_ms, grid_ch),
-                )
+            conn.execute(
+                "INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)",
+                (ts_ms, grid_ch),
+            )
             conn.commit()
         finally:
             conn.close()
@@ -155,7 +155,7 @@ async def test_refused_window_creates_no_record(
 
     # across_gap: a NULL gross row inside the window.
     slot = off_ms + 1_800_000
-    await _insert_grid_anomaly(hass, entry, slot, delete=False)
+    await _insert_grid_anomaly(hass, entry, slot)
     before = json.dumps(_stored_captures(hass_storage), sort_keys=True)
     with pytest.raises(ServiceValidationError) as gap:
         await _capture(hass, _iso_utc(slot - 300_000), _iso_utc(slot + 300_000))

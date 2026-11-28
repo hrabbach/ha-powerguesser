@@ -21,8 +21,6 @@ class CaptureConfig:
     ambiguity_ratio: float = c.AMBIGUITY_RATIO
     inside_edge_rel: float = c.INSIDE_EDGE_REL
     min_run_samples: int = c.MIN_RUN_SAMPLES
-    gap_max_floor_s: int = c.GAP_MAX_FLOOR_S
-    gap_max_samples: int = c.GAP_MAX_SAMPLES
     trace_max_points: int = c.TRACE_MAX_POINTS
     trace_pad_s: int = c.TRACE_PAD_S
     live_rise_before_s: int = c.LIVE_RISE_BEFORE_S

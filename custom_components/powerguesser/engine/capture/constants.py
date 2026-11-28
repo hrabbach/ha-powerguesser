@@ -28,11 +28,6 @@ INSIDE_EDGE_REL = 0.25
 # INITIAL VALUE: a snapped run needs at least this many plateau samples; no
 # 1-sample run survives pairing (Spike S3).
 MIN_RUN_SAMPLES = 2
-# INITIAL VALUE: an inside native gap counts as a gap above this floor (S1);
-# the effective threshold is max(this, GAP_MAX_SAMPLES x effective_s).
-GAP_MAX_FLOOR_S = 150
-# INITIAL VALUE: the sample-count multiplier for the inside-gap threshold.
-GAP_MAX_SAMPLES = 5
 
 # --- Trace (Pattern 2) ---
 # INITIAL VALUE: a stored trace is decimated to at most this many int values.

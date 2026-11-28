@@ -22,6 +22,8 @@ from custom_components.powerguesser.engine.capture.window import (
     local_to_utc_ms,
     resolve_window,
 )
+from custom_components.powerguesser.engine.coverage import channel_coverage
+from custom_components.powerguesser.engine.reader import open_readonly, read_range
 from tests.fixtures.learning.synth import (
     ENTITY_BATTERY,
     ENTITY_GRID,
@@ -139,21 +141,9 @@ def test_window_refusal_order_and_codes(tmp_path: Path) -> None:
         _resolve(path, end - 5 * 60_000, end)
     assert e7.value.code == "outside_buffer"
 
-    # A 400 s gross hole inside a window in its own slot -> across_gap.
-    slot = first_ms + 8 * HOUR_MS
-    conn = sqlite3.connect(path)
+    # A NULL gross row inside a window -> across_gap: a gap is the NULL marker the
+    # writer leaves for an outage, never a spacing between two rows.
     grid_ch = data.channel_ids[ENTITY_GRID]
-    conn.execute(
-        "DELETE FROM samples WHERE ch = ? AND ts >= ? AND ts <= ?",
-        (grid_ch, slot, slot + 400_000),
-    )
-    conn.commit()
-    conn.close()
-    with pytest.raises(CaptureRefused) as e8:
-        _resolve(path, slot + 10_000, slot + 300_000)
-    assert e8.value.code == "across_gap"
-
-    # A NULL gross row inside a window in another slot -> across_gap.
     slot2 = first_ms + 12 * HOUR_MS
     conn = sqlite3.connect(path)
     conn.execute(
@@ -195,7 +185,8 @@ def test_window_accepts_edge_values(tmp_path: Path) -> None:
     s3, _ = _resolve(path, slot, slot + 300_000)
     assert s3 == slot
 
-    # A 150 s spacing at grid 30 (= GAP_MAX_FLOOR_S) is accepted.
+    # A slower source (150 s spacing at grid 30) is accepted: native spacing is
+    # not a gap, only a NULL row is.
     slow_path, slow_data = _build(
         tmp_path / "slow", SynthSpec(days=3, interval_s=(150.0, 150.0))
     )
@@ -205,43 +196,86 @@ def test_window_accepts_edge_values(tmp_path: Path) -> None:
     assert e4 - s4 == 300_000
 
 
-def test_window_refuses_gap_at_either_scan_edge(tmp_path: Path) -> None:
-    """A gross hole straddling the window's leading or trailing scan edge is refused.
+def test_window_refuses_null_marker_at_either_scan_edge(tmp_path: Path) -> None:
+    """A NULL marker near the window's leading or trailing scan edge is refused.
 
-    ``read_range`` also returns the seed row (the last sample before the scan's
-    lower bound); it must seed the gap check, and the trailing edge from the last
-    row to the scan's upper bound must be checked too, or a hole at either edge
-    slips through (CAP-01).
+    The scan range is [win_lo, win_hi) — the window plus its snap margin — so a
+    marker just inside either bound must refuse the window (CAP-01). A marker just
+    before win_lo is the ``read_range`` seed and is deliberately tolerated: it may
+    legitimately sit in an earlier gap, outside the window.
     """
     path, data = _build(tmp_path)
     grid_ch = data.channel_ids[ENTITY_GRID]
     first_ms = min(data.rows[ENTITY_GRID][0][0], data.rows[ENTITY_BATTERY][0][0])
     margin_ms = 120 * 1000  # DEFAULT_CONFIG.snap_margin_s
 
-    # Leading edge: a hole ending exactly at the scan's lower bound.
-    base = first_ms + 10 * HOUR_MS
-    win_lo = base - margin_ms
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "DELETE FROM samples WHERE ch = ? AND ts >= ? AND ts < ?",
-        (grid_ch, win_lo - 6 * GRID_MS, win_lo),
+    def _insert_null(ts: int) -> None:
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)",
+            (ts, grid_ch),
+        )
+        conn.commit()
+        conn.close()
+
+    # Trailing edge: a marker one millisecond inside the scan's upper bound.
+    base = first_ms + 14 * HOUR_MS
+    win_hi = min(
+        max(data.rows[ENTITY_GRID][-1][0], data.rows[ENTITY_BATTERY][-1][0]) + GRID_MS,
+        base + 300_000 + margin_ms,
     )
-    conn.commit()
-    conn.close()
-    with pytest.raises(CaptureRefused) as lead:
+    _insert_null(win_hi - 1)
+    with pytest.raises(CaptureRefused) as trail:
         _resolve(path, base, base + 300_000)
+    assert trail.value.code == "across_gap"
+
+    # Leading edge: a marker one millisecond inside the scan's lower bound.
+    base2 = first_ms + 16 * HOUR_MS
+    _insert_null(base2 - margin_ms + 1)
+    with pytest.raises(CaptureRefused) as lead:
+        _resolve(path, base2, base2 + 300_000)
     assert lead.value.code == "across_gap"
 
-    # Trailing edge: a hole from the scan's start running past its upper bound,
-    # so no pair of in-range rows straddles it.
-    base2 = first_ms + 14 * HOUR_MS
+    # A marker just before win_lo is the seed, never a refusal on its own.
+    base3 = first_ms + 18 * HOUR_MS
+    _insert_null(base3 - margin_ms - 1)
+    s3, e3 = _resolve(path, base3, base3 + 300_000)
+    assert (s3, e3) == (base3, base3 + 300_000)
+
+
+def test_window_accepts_constant_load_plateau(tmp_path: Path) -> None:
+    """A window over a constant-load run is accepted, not refused as a gap.
+
+    Regression for the reported 0.3.0 refusal ("The window crosses a gap in the
+    buffer (08:44:00.553000+00:00 to 09:30:00+00:00)"): the buffer holds one row
+    per state change, so a 46-minute run whose load never changes is two rows far
+    apart. ``channel_coverage`` reads that stretch as one covered segment
+    (``gap_count`` 0), and the window must agree with it.
+    """
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    first_ms = min(data.rows[ENTITY_GRID][0][0], data.rows[ENTITY_BATTERY][0][0])
+    base = first_ms + 10 * HOUR_MS
+    plateau_ms = 46 * 60_000
+
+    # Keep the rise and the fall, drop every native row between them: what the
+    # recorder hands the bootstrap for a run that never changes value.
     conn = sqlite3.connect(path)
     conn.execute(
-        "DELETE FROM samples WHERE ch = ? AND ts >= ? AND ts < ?",
-        (grid_ch, base2, base2 + 900_000),
+        "DELETE FROM samples WHERE ch = ? AND ts > ? AND ts < ?",
+        (grid_ch, base, base + plateau_ms),
     )
     conn.commit()
     conn.close()
-    with pytest.raises(CaptureRefused) as trail:
-        _resolve(path, base2, base2 + 300_000)
-    assert trail.value.code == "across_gap"
+
+    conn = open_readonly(path)
+    try:
+        rows = read_range(conn, [grid_ch], base - 120_000, base + plateau_ms)
+    finally:
+        conn.close()
+    cov = channel_coverage(rows[grid_ch], base, base + plateau_ms)
+    assert cov.gap_count == 0
+    assert cov.days > 0
+
+    s, e = _resolve(path, base, base + plateau_ms)
+    assert (s, e) == (base, base + plateau_ms)
