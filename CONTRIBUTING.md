@@ -11,7 +11,9 @@ Development happens on the maintainer's GitLab instance. The public GitHub
 repository ([hrabbach/ha-powerguesser](https://github.com/hrabbach/ha-powerguesser))
 is a **filtered export** of the public tree, rebuilt and pushed by CI on every
 release tag (`ci/export_github.sh`), so the GitHub repo is not the landing path
-for code — pushes to it are replaced by the next export.
+for code — pushes to it are replaced by the next export. A **beta** tag
+(`x.y.zbN`) is the exception: it publishes a GitHub pre-release and pushes its
+tag only, leaving the public `main` at the last stable release.
 
 - **Code changes land through GitLab merge requests (MRs).** A version-controlled
   pre-commit hook (`.githooks/pre-commit`) keeps direct commits to `main`
@@ -51,7 +53,8 @@ CI's validate stage runs on every MR. All of it can be reproduced locally:
 
 | Check | What it does | Run locally |
 | --- | --- | --- |
-| `pytest` | Full test suite (sharded 4-way in CI via pytest-split) | `sh ci/pytest.sh` or `python3 -m pytest` |
+| `pytest` | Full test suite (sharded 6-way in CI via pytest-split) | `sh ci/pytest.sh` or `python3 -m pytest` |
+| `frontend` | Typechecks, tests and rebuilds the panel bundle, then fails on any drift from the committed bundle | `npm --prefix frontend ci` then `npm --prefix frontend run typecheck`, `npm --prefix frontend test`, `npm --prefix frontend run build` |
 | `hassfest` | Home Assistant integration validation | hassfest docker image (`ghcr.io/home-assistant/hassfest`) |
 | `musl-gate` | Fails if manifest requirements go beyond `numpy`/`scipy` (Alpine/musl wheels) | `sh ci/musl_gate.sh` |
 | `export-dry-run` | Builds and leak-scans the public tree | `sh ci/export_github.sh dry-run <dir>` |
@@ -84,7 +87,11 @@ Snapshot tests use syrupy; mark long-running tests `@pytest.mark.slow`.
   musl-gate keeps the dependency set installable on HA's Alpine base, and the
   pytest suite must pass.
 - Keep the public tree clean: every pipeline dry-runs the GitHub export, which
-  scans for tokens, private hostnames and internal-only paths.
+  scans for tokens, private hostnames, internal-only paths, personal home paths
+  (Windows and Unix, D-06) and a non-clean panel bundle (a missing or empty
+  bundle, a source-map reference, an absolute path or any `.map` file). Since
+  `frontend/` and `tests/` are exported, a literal home path or token in a test
+  would fail the very export it ships in — assemble such strings at run time.
 
 ## Merge request guidelines
 

@@ -23,6 +23,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
+from . import panel_api
 from .buffer_writer import BufferWriter
 from .capture import CaptureManager, async_remove_capture_data
 from .const import (
@@ -306,6 +307,10 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         ),
         supports_response=SupportsResponse.OPTIONAL,
     )
+
+    # Register the powerguesser/* websocket commands once per process (not once
+    # per entry reload): a static route/command cannot be unregistered.
+    panel_api.async_register_commands(hass)
     return True
 
 def _phase_subset(options: Mapping[str, Any]) -> tuple[Any, Any, Any, bool]:
@@ -402,6 +407,9 @@ async def async_setup_entry(
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     hub.async_schedule_bootstrap()
+    # Last statement that can fail: a panel registration problem must never
+    # leave a half-set-up entry (D-04/D-09).
+    await panel_api.async_setup_panel(hass, entry)
     return True
 
 
@@ -411,6 +419,7 @@ async def async_unload_entry(
     """Unload a PowerGuesser config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        panel_api.async_remove_panel(hass)
         # Flush the device Stores before the hub stops: a pending delay-save
         # of a stale Store instance must never overwrite a reload (Pitfall 5).
         await entry.runtime_data.devices.async_flush()

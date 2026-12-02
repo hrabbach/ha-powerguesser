@@ -58,6 +58,51 @@ The suite (~100 test files) is split into three directories by concern:
 `tests/fixtures/` holds shared data: a reference day CSV, preference variants,
 learning fixtures, LLM cassettes, and trace/program generators.
 
+### Panel tests (Phase 11)
+
+The panel's charts, capture and devices views add these suites:
+
+- `tests/engine/test_trace.py` — the HA-free trace reads: min/max buckets keep a
+  one-sample spike, gaps become null, run alignment statistics (median/p10/p90),
+  and day-chunked residual reads equal one unchunked read.
+- `tests/ha/test_panel_traces.py` — `powerguesser/traces`: only a target's own
+  occurrences are read (an unknown `start_ms` is dropped before any buffer read),
+  aged vs partial runs, gaps, and device targets.
+- `tests/ha/test_panel_compare.py` — `powerguesser/compare`: any candidate/device
+  pair, the switched-vs-program "not comparable" step, and a missing side reading
+  n/a (never 0).
+- `tests/ha/test_panel_capture.py` — the `powerguesser/capture/*` commands: the
+  closed-set refusal codes, live start/stop/cancel, the read-only preview (writes
+  nothing), the `expect` re-snap guard, and delete/reassign.
+- `tests/ha/test_panel_devices.py` — the `powerguesser/devices/*` commands: the
+  validated-vs-split figure rules, drift "insufficient evidence", the four report
+  states, and that no entity id leaks into a payload.
+- `frontend/test/heatmap.test.ts`, `time.test.ts`, `window-select.test.ts`,
+  `chart.test.ts`, `devices-view.test.ts` and `capture-view.test.ts` — the pure
+  frontend rules: heat levels/orientation, HA-zone time helpers (run in two
+  process zones), the window-selection quantise/keys, chart geometry, the device
+  figure rules and the capture preview/Create outcomes.
+
+## Frontend suites
+
+The review panel's frontend (`frontend/`) has its own toolchain, separate from pytest:
+
+- **Typecheck:** `npm --prefix frontend run typecheck` (`tsc --noEmit`).
+- **Unit tests:** `npm --prefix frontend test` runs `node --test` over every
+  `frontend/test/*.test.ts`, so a new suite needs no registration.
+  - `contrast.test.ts`, `i18n.test.ts` and `version.test.ts` guard the UI-SPEC theme
+    tokens, the en/de string tables and the version rule.
+  - `sinks.test.ts` (D-06) fails on any unsafe HTML sink or data-driven
+    `href`/`src`/`style` binding in `frontend/src`.
+  - `network.test.ts` (SC4) fails on any external call in `frontend/src` or the
+    committed bundle.
+  - `format.test.ts` pins the display formatters against
+    `tests/fixtures/panel/golden.json`, generated and re-checked by
+    `tests/ha/test_panel_format_golden.py` from the real Python formatters.
+
+The committed bundle is a build artefact; see "Panel frontend" in DEVELOPMENT.md for the
+build command and the drift rule.
+
 ## Markers
 
 Three markers matter:
@@ -134,25 +179,28 @@ characterization snapshots and the boundary/guard tests instead.
 ## CI integration
 
 CI is **GitLab** (`.gitlab-ci.yml`). Pipelines run only for merge requests,
-version tags (`x.y.z`), and manual/web- or schedule-triggered runs — plain branch
-pushes create no pipeline.
+version tags (`x.y.z` and betas `x.y.zbN`), and manual/web- or schedule-triggered runs —
+plain branch pushes create no pipeline.
 
 The `pytest` job (stage `validate`, image `python:3.14`) runs `sh ci/pytest.sh`
-with **`parallel: 4`**: GitLab sets `CI_NODE_TOTAL=4` / `CI_NODE_INDEX=1..4` and
+with **`parallel: 6`**: GitLab sets `CI_NODE_TOTAL=6` / `CI_NODE_INDEX=1..6` and
 pytest-split executes that shard using the committed `ci/.test_durations`
 timings and `--snapshot-warn-unused`. A single failed shard can be retried on its
-own. The job has a 20-minute timeout; with current timings each shard takes
-roughly 9–10.5 minutes including the ~1.5-minute install.
+own. The job has a 30-minute timeout, sized to leave headroom for a hung shard;
+the per-shard timings drift as the suite grows, so rebalance them with the
+`pytest-durations` job below rather than trusting an old figure.
 
 After any large change to the suite's shape, run the manual `pytest-durations`
 job (`STORE_DURATIONS=1`, 45-minute timeout): it does one full unsplit pass,
 writes a fresh `ci/.test_durations` artifact (kept for one week), which you then
-download and commit so the four shards stay balanced.
+download and commit so the six shards stay balanced.
 
-Two sibling validation jobs also gate merges: `hassfest` (HA integration lint)
-and `musl-gate` (verifies the manifest stays limited to `numpy`/`scipy` and that
-both resolve for aarch64 musl). On a version tag these four validate jobs
-(`hassfest`, `musl-gate`, `pytest`, `export-dry-run`) are skipped — the MR
+Four sibling validation jobs also gate merges: `hassfest` (HA integration lint),
+`musl-gate` (verifies the manifest stays limited to `numpy`/`scipy` and that both
+resolve for aarch64 musl), `frontend` (typechecks, runs the node:test suites and
+fails on bundle drift), and `export-dry-run` (builds and leak-scans the public tree,
+so a leak is caught on the branch). On a version tag these five validate jobs
+(`hassfest`, `musl-gate`, `pytest`, `frontend`, `export-dry-run`) are skipped — the MR
 pipeline already ran them on the same tree — so the tag pipeline is just
 `release-check` (plus the inline export scan `export-github` does before it
 publishes). `export-dry-run` runs on the tag only if it is pushed with

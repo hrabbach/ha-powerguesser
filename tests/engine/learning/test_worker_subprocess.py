@@ -14,6 +14,7 @@ import pytest
 from typing import Any
 
 from custom_components.powerguesser.engine.learning import worker
+from custom_components.powerguesser.engine.learning.evidence import EVIDENCE_VERSION
 from custom_components.powerguesser.engine.learning.worker import _start_stdin_watchdog
 from tests.fixtures.learning.synth import SynthSpec, build_buffer, utc_day_bounds
 
@@ -195,6 +196,7 @@ def test_evidence_stage_subprocess_writes_evidence_json(tmp_path: Path) -> None:
         "phase_channels": {},
         "candidates": candidates,
         "now_iso": "2026-11-25T07:00:00+00:00",
+        "tz_name": "Europe/Berlin",
     }
     with open(job_path, "w", encoding="utf-8") as f:
         json.dump(job_data, f)
@@ -279,8 +281,12 @@ def test_evidence_stage_subprocess_writes_evidence_json(tmp_path: Path) -> None:
 
     assert set(evidence_map) == {"cand-2kw", "cand-9kw"}
     for entry in evidence_map.values():
-        assert entry["v"] == 1
+        assert entry["v"] == EVIDENCE_VERSION
         assert entry["source"] == "refresh"
+        # Plan 11-02 (D-10): the subprocess has the zone data, so heat is real.
+        assert entry["heat"] is not None
+        assert entry["heat"]["tz"] == "Europe/Berlin"
+        assert sum(sum(row) for row in entry["heat"]["counts"]) == entry["n_runs"]
 
     assert not list(stage_dir.glob("*.tmp")), "unexpected .tmp files left behind"
 

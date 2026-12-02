@@ -1,0 +1,55 @@
+// `pg-notice`: the neutral informational note (UI-SPEC S8 pg-notice).
+//
+// `role="note"`, a 4 px inline-start bar `--pg-control-border`, a 20 px
+// `information-outline` icon, Body text, `--pg-chip` fill, 16 px padding and an
+// 8 px radius. Never accent or danger: it informs, it never blocks (09 D-11).
+import { LitElement, css, html } from "lit";
+
+import { tokens } from "../styles/tokens.ts";
+import "./pg-icon.ts";
+
+export class PgNotice extends LitElement {
+  static properties = {
+    label: { type: String },
+  };
+
+  declare label: string;
+
+  static styles = [
+    tokens,
+    css`
+      :host {
+        display: block;
+      }
+
+      .notice {
+        box-sizing: border-box;
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+        padding: 16px;
+        border-inline-start: 4px solid var(--pg-control-border);
+        border-radius: 8px;
+        background: var(--pg-chip);
+        color: var(--pg-text);
+      }
+
+      pg-icon {
+        flex: 0 0 auto;
+        width: 20px;
+        height: 20px;
+      }
+    `,
+  ];
+
+  protected render() {
+    return html`<div class="notice" role="note">
+      <pg-icon icon="information-outline"></pg-icon>
+      <span class="pg-body">${this.label}</span>
+    </div>`;
+  }
+}
+
+if (!customElements.get("pg-notice")) {
+  customElements.define("pg-notice", PgNotice);
+}

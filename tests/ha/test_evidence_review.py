@@ -29,6 +29,7 @@ from custom_components.powerguesser.const import (
 )
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from custom_components.powerguesser.engine.learning.evidence import (
+    EVIDENCE_VERSION,
     MAX_OCCURRENCES,
     MIN_RHYTHM_RUNS,
     TOD_MIN_CONCENTRATION,
@@ -43,6 +44,9 @@ from custom_components.powerguesser.review_actions import (
     format_energy_wh,
     format_gap,
     overlay_captured,
+    pick_weekdays,
+    rhythm_view,
+    tod_window,
 )
 from tests.conftest import (
     async_confirm_candidate,
@@ -90,7 +94,7 @@ def _evidence(
     """A ready-shape evidence dict with n_runs runs (occurrences capped)."""
     occurrences = _occurrences(min(n_runs, MAX_OCCURRENCES))
     return {
-        "v": 1,
+        "v": EVIDENCE_VERSION,
         "computed_at": "2026-11-24T10:00:00+00:00",
         "source": "run",
         "window": {
@@ -261,7 +265,7 @@ async def test_tracer_run_evidence_reaches_candidate_menu(
     assert candidates
     for cand in candidates:
         evidence = cand["evidence"]
-        assert evidence["v"] == 1
+        assert evidence["v"] == EVIDENCE_VERSION
         assert evidence["source"] == "run"
         assert evidence["n_runs"] >= len(evidence["occurrences"])
     assert any(c["evidence"]["n_runs"] >= 1 for c in candidates)
@@ -462,6 +466,75 @@ def test_build_evidence_caps_stored_occurrences() -> None:
     json.dumps(result)
 
 
+def test_heat_excludes_captured_unmatched_run() -> None:
+    """D-09: heat counts only detected runs; a captured-unmatched run adds no cell.
+
+    The heat block comes from ``build_evidence`` (never a hand-written block), so
+    this pins the stored counts against the read-time ``overlay_captured``.
+    """
+    n = 30  # more than MAX_OCCURRENCES, so heat must count the full set
+    step_ms = 30_000
+    # One detected run per 30 s step: all 30 land in the same wall-clock hour.
+    start_i = np.arange(1000, 1000 + n, dtype=np.int64)
+    table: dict[str, np.ndarray] = {
+        "start_i": start_i,
+        "end_i": start_i + 10,
+        "rise_w": np.full(n, 2150.0),
+        "fall_w": np.full(n, -2150.0),
+        "dur_s": np.full(n, 660.0),
+        "plateau_w": np.full(n, 2150.0),
+        "energy_wh": np.full(n, 390.0),
+        "kind": np.zeros(n, dtype=np.int32),
+        "hour": np.zeros(n, dtype=np.int32),
+        "dow": np.zeros(n, dtype=np.int32),
+        "l1_share": np.full(n, np.nan),
+        "l2_share": np.full(n, np.nan),
+        "l3_share": np.full(n, np.nan),
+    }
+    day_bounds_ms = [_BASE_MS + d * _DAY_MS for d in range(n + 1)]
+    ev = build_evidence(
+        table,
+        {"sig-many": set(range(n))},
+        start_ms=_BASE_MS,
+        step_ms=step_ms,
+        day_bounds_ms=day_bounds_ms,
+        valid_days=list(range(n)),
+        now_iso="2026-11-24T10:00:00+00:00",
+        source="run",
+        tz_name="UTC",
+    )["sig-many"]
+
+    heat_before = copy.deepcopy(ev["heat"])
+    assert heat_before is not None
+    counts = heat_before["counts"]
+    assert sum(sum(row) for row in counts) == n == ev["n_runs"]
+
+    # A capture more than step_ms from every detected start, one hour later: its
+    # weekday-hour cell is one no detected run uses.
+    detected_start = ev["occurrences"][0]["start_ms"]
+    capture_rise = detected_start + 3_600_000
+    local = datetime.fromtimestamp(capture_rise / 1000.0, tz=timezone.utc)
+    assert counts[local.weekday()][local.hour] == 0
+
+    run = {
+        "rise_ms": capture_rise,
+        "dur_s": 120.0,
+        "step_w": 2000.0,
+        "energy_wh": 60.0,
+        "grid_s": 30.0,
+    }
+    overlaid = overlay_captured(ev, [run], step_ms)
+    assert overlaid["n_captured_unmatched"] == 1
+    assert overlaid["heat"] == heat_before
+    assert sum(sum(row) for row in overlaid["heat"]["counts"]) == n == overlaid["n_runs"]
+
+    # A capture within step_ms of a detected run is matched, so it adds no cell.
+    matched = overlay_captured(ev, [{**run, "rise_ms": detected_start + step_ms}], step_ms)
+    assert matched["n_captured_unmatched"] == 0
+    assert matched["heat"] == heat_before
+    assert sum(sum(row) for row in matched["heat"]["counts"]) == n
+
+
 # ---------------------------------------------------------------------------
 # Full evidence text: rhythm, profile, heuristic hints, states (Plan 07-05)
 # ---------------------------------------------------------------------------
@@ -507,6 +580,57 @@ def test_rhythm_weekday_pattern() -> None:
 
     flat = _rhythm(dow_counts=[3, 3, 3, 3, 3, 3, 3])
     assert "spread over the week" in evidence_text(_ready(5, rhythm=flat), "ready")
+
+
+def test_rhythm_pick_weekdays() -> None:
+    """pick_weekdays: the dominant weekday indices, count order, ties by weekday, at most three."""
+    # One dominant weekday.
+    assert pick_weekdays([0, 0, 0, 0, 5, 0, 0]) == [4]
+    # Two dominant weekdays, count order (6 before 3).
+    assert pick_weekdays([3, 0, 6, 0, 0, 0, 0]) == [2, 0]
+    # A tie breaks in weekday order.
+    assert pick_weekdays([4, 0, 4, 0, 4, 0, 0]) == [0, 2, 4]
+    # At most three, even when four clear the bar.
+    assert pick_weekdays([5, 5, 5, 5, 0, 0, 0]) == [0, 1, 2]
+    # Exactly 1.5 x the mean (3.0) clears the bar; the 2s do not.
+    assert pick_weekdays([3, 2, 2, 2, 2, 2, 1]) == [0]
+    # A flat week and an empty list pick nothing.
+    assert pick_weekdays([2, 2, 2, 2, 2, 2, 2]) == []
+    assert pick_weekdays([0, 0, 0, 0, 0, 0, 0]) == []
+    assert pick_weekdays([]) == []
+
+
+def test_rhythm_tod_window() -> None:
+    """tod_window: the (lo, hi) minute window at the concentration bar, else None (wrapping kept)."""
+    assert tod_window({"lo_min": 390, "hi_min": 410, "concentration": 0.3}) == (390, 410)
+    assert tod_window({"lo_min": 390, "hi_min": 410, "concentration": 0.29}) is None
+    assert tod_window({"lo_min": 1430, "hi_min": 10, "concentration": 0.9}) == (1430, 10)
+    assert tod_window(None) is None
+    assert tod_window({}) is None
+
+
+def test_rhythm_view_keys() -> None:
+    """rhythm_view: None for a non-mapping; else exactly the five selection keys, no raw counts."""
+    assert rhythm_view(None) is None
+
+    view = rhythm_view(
+        _rhythm(
+            lo_min=390,
+            hi_min=410,
+            concentration=0.3,
+            dow_counts=[0, 0, 0, 0, 5, 0, 0],
+            gap_median_s=86_400.0,
+        )
+    )
+    assert set(view) == {"runs_per_day", "runs_per_week", "tod", "weekdays", "gap_median_s"}
+    assert view["tod"] == {"from_min": 390, "to_min": 410}
+    assert view["weekdays"] == [4]
+    assert view["gap_median_s"] == 86_400.0
+    assert "dow_counts" not in view and "concentration" not in view
+
+    # Below the concentration bar the time of day is None; None figures stay None.
+    spread = rhythm_view({"runs_per_day": None, "runs_per_week": None, "tod": {"lo_min": 1, "hi_min": 2, "concentration": 0.29}, "dow_counts": [], "gap_median_s": None})
+    assert spread == {"runs_per_day": None, "runs_per_week": None, "tod": None, "weekdays": [], "gap_median_s": None}
 
 
 def test_profile_line_never_zero() -> None:
@@ -574,7 +698,8 @@ def test_block_line_cap() -> None:
 def test_evidence_state_transitions() -> None:
     """ready on a current-version dict, failed at the cap, pending below it."""
     assert evidence_state(_evidence(5), 0) == "ready"
-    assert evidence_state({"v": 2}, 0) == "pending"
+    assert evidence_state({"v": 1}, 0) == "pending"
+    assert evidence_state({"v": EVIDENCE_VERSION + 1}, 0) == "pending"
     assert evidence_state(None, 0) == "pending"
     assert evidence_state(None, EVIDENCE_MAX_FAILURES - 1) == "pending"
     assert evidence_state(None, EVIDENCE_MAX_FAILURES) == "failed"

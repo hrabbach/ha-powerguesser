@@ -18,6 +18,7 @@ import.
 """
 
 from collections.abc import Mapping
+import re
 from typing import Any
 
 import numpy as np
@@ -34,6 +35,29 @@ _UNAVAILABLE = "unavailable"
 
 def _align_down(value_ms: int, step_ms: int) -> int:
     return (value_ms // step_ms) * step_ms
+
+
+_DAYS_RE = re.compile(r"last\s+([0-9]+(?:\.[0-9]+)?)\s+days")
+
+
+def basis_days(basis: Any) -> float | None:
+    """The day count named inside an earlier-runs basis template, or None.
+
+    The basis string is this module's own ``_BASIS_TEMPLATE`` (``... on the last
+    {days} days``) with the covered days filled in, or the literal
+    ``"unavailable"``. The panel prints the number as the basis of the count, so
+    the value is read from the module's own template and never a second copy.
+    An unparseable or missing basis is None (never a plausible 0).
+    """
+    if not isinstance(basis, str):
+        return None
+    match = _DAYS_RE.search(basis)
+    if match is None:
+        return None
+    try:
+        return float(match.group(1))
+    except ValueError:
+        return None
 
 
 def earlier_runs(

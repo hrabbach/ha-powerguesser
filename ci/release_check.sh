@@ -4,7 +4,8 @@ set -eu
 # Release gate (Plan 06-02, D-17): fail unless the tree is a consistent release.
 # Usage: sh ci/release_check.sh <tag>
 #
-# (a) the tag equals manifest.version exactly
+# (a) the tag shape is X.Y.Z or a beta X.Y.ZbN (D-01, Phase 12), and the tag equals
+#     manifest.version exactly
 # (b) hacs.json parses, name is a non-empty string, homeassistant is the minimum HA version
 # (c) manifest documentation/issue_tracker are public GitHub URLs
 # (d) LICENSE/NOTICE/README exist, the README carries the accuracy markers and an image
@@ -12,6 +13,7 @@ set -eu
 # (f) the release notes file docs/releases/<tag>.md exists
 python3 - "$1" << 'EOF'
 import json
+import re
 import struct
 import sys
 from pathlib import Path
@@ -46,6 +48,11 @@ def png_size(path):
         fail(f"{path} does not exist")
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         fail(f"{path} does not start with the PNG signature")
+    # IN-02: guard the IHDR read. A 16-23 byte file passes the slice checks but
+    # struct.unpack would raise struct.error, failing the gate with a traceback
+    # instead of the ERROR message every other check produces.
+    if len(data) < 24:
+        fail(f"{path} is too short for an IHDR chunk")
     if data[12:16] != b"IHDR":
         fail(f"{path} has no IHDR chunk")
     return struct.unpack(">II", data[16:24])
@@ -53,7 +60,11 @@ def png_size(path):
 
 tag = sys.argv[1] if len(sys.argv) > 1 else ""
 
-# (a) the tag equals manifest.version exactly.
+# (a) the tag shape is X.Y.Z or a beta X.Y.ZbN, then it equals manifest.version
+# exactly. The shape check is the second fence behind the CI tag filters (D-01):
+# a typo tag that slipped through a looser filter still cannot reach the export.
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(b[0-9]+)?", tag):
+    fail(f"tag {tag!r} is not X.Y.Z or X.Y.ZbN")
 manifest = load_json(MANIFEST)
 version = manifest.get("version")
 if not isinstance(version, str) or not version:
@@ -104,10 +115,14 @@ for icon, expected in (("icon.png", (256, 256)), ("icon@2x.png", (512, 512))):
     if size != expected:
         fail(f"{BRAND / icon} must be {expected[0]}x{expected[1]} (got {size[0]}x{size[1]})")
 
-# (f) the release notes for this tag exist (the GitHub release workflow reads them).
+# (f) the release notes for this tag exist and carry content (the GitHub release
+# workflow reads the file verbatim as the Release body, so an empty file would
+# ship an empty release, IN-07).
 notes = Path("docs") / "releases" / f"{tag}.md"
 if not notes.is_file():
     fail(f"{notes} does not exist")
+if not notes.read_text(encoding="utf-8").strip():
+    fail(f"{notes} is empty")
 
 print(f"release_check OK for tag {tag}")
 EOF

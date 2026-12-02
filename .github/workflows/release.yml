@@ -4,26 +4,38 @@ on:
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+b[0-9]+"
 
 permissions: {}
 
 jobs:
   validate-hacs:
     runs-on: ubuntu-latest
+    # WR-02: a hung step would otherwise hold the runner to the 6-hour default.
+    timeout-minutes: 15
     steps:
-      - uses: hacs/action@main
+      # WR-01: pinned to the hacs/action 22.5.0 release commit. A branch ref
+      # (@main) runs whatever upstream holds when the tag fires, so an upstream
+      # change could alter or block a release between two runs of the same tag.
+      - uses: hacs/action@d556e736723344f83838d08488c983a15381059a # 22.5.0
         with:
           category: integration
 
   hassfest:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: home-assistant/actions/hassfest@master
+      # WR-01: pinned to the home-assistant/actions 2026.11.0 release commit
+      # (the action lives in that monorepo); @master would be unpinned.
+      - uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
 
   release:
     needs: [validate-hacs, hassfest]
     runs-on: ubuntu-latest
+    # WR-02: bound the job so a hung step cannot leave the release lingering in
+    # the half-created draft state the D-01 flow is designed to avoid.
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -33,4 +45,27 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "PowerGuesser $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+        # D-01 (owner clarification, 2026-12-01): create the release as a DRAFT with
+        # the flag the tag shape requires, assert isPrerelease matches, and only then
+        # publish it. A wrong flag never reaches the Marketplace poller: the assert
+        # fails the job while the release is still a draft. The same `*[!0-9.]*`
+        # shape test decides a beta here and in ci/export_github.sh.
+        #
+        # WR-07: the step is resumable. `gh release create` fails when a release
+        # for the tag already exists, so a re-run after a prior run died between
+        # create and publish (a failed assert, runner loss, a transient error on
+        # the edit) could never finish and the draft needed a hand-recovery. Probe
+        # first: when the release is already there, skip straight to the assert
+        # and publish, which are idempotent.
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *[!0-9.]*) FLAG="--prerelease"; WANT=true ;;
+            *)         FLAG="";             WANT=false ;;
+          esac
+          if ! GOT=$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq .isPrerelease 2>/dev/null); then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft $FLAG \
+              --title "PowerGuesser $GITHUB_REF_NAME" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+            GOT=$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq .isPrerelease)
+          fi
+          test "$GOT" = "$WANT"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -1089,6 +1089,7 @@ def compile_score(job: Mapping) -> dict:
             valid_days=valid_days,
             now_iso=job.get("now_iso"),
             source="run",
+            tz_name=job.get("tz_name"),
         )
         # Zip by index: match_identities returns to_dict() copies in the order
         # of updated_artefacts and may rewrite a signature id, so the original
@@ -1289,6 +1290,7 @@ def rescore(job: Mapping) -> dict:
             valid_days=valid_days,
             now_iso=job.get("now_iso"),
             source="rescore",
+            tz_name=job.get("tz_name"),
         )
         for sig_id, stats in per_signature.items():
             if sig_id in evidence_map:
@@ -1353,6 +1355,7 @@ def evidence(job: Mapping) -> dict:
             valid_days=[],
             now_iso=job.get("now_iso"),
             source="refresh",
+            tz_name=job.get("tz_name"),
         )
         evidence_path = stage_dir / "evidence.json"
         _write_atomic(evidence_path, canonical_json(evidence_map))
@@ -1472,6 +1475,7 @@ def evidence(job: Mapping) -> dict:
         valid_days=valid_days,
         now_iso=job.get("now_iso"),
         source="refresh",
+        tz_name=job.get("tz_name"),
     )
     evidence_path = stage_dir / "evidence.json"
     _write_atomic(evidence_path, canonical_json(evidence_map))

@@ -1,1 +1,6 @@
 *.sh text eol=lf
+custom_components/powerguesser/panel/** -text
+frontend/** text eol=lf
+# meta.json records the generator's SHA-256, so its bytes must survive a
+# checkout unchanged on a Windows working copy (core.autocrlf=true).
+tests/fixtures/upgrade/generate_fixture.py text eol=lf

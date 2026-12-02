@@ -50,6 +50,26 @@ destination host, whether it is local or remote, the scheme, the model, the toke
 estimates, and whether entity names are included. A transport downgrade (for example HTTPS to
 HTTP) requires fresh consent.
 
+## What is new in 0.4.0 (Teach & Review)
+
+Each candidate now carries the **evidence** you need to tell similar loads apart — recent
+occurrences, a rhythm summary, a power and energy profile and heuristic hints — and you can
+**teach** PowerGuesser a device run directly instead of waiting for a learning pass:
+
+- **Guided capture** — start a live "on now" run or draw a window on the past, from the panel,
+  from dashboard entities, from the options flow or from an automation (an NFC tag, a spoken
+  command or a button). Every settled capture becomes a preview candidate in Review at once, a
+  labelled example in the next learning run, and — for a confirmed device — an update proposal
+  that still needs the no-regression gate and your Accept. See [Capturing a device
+  run](docs/CAPTURE.md).
+- **A review panel** — a PowerGuesser sidebar page with the candidate list and evidence, per-run
+  **power traces** as small multiples or an overlay, a weekday-by-hour **heatmap** in your Home
+  Assistant time zone, and a side-by-side **compare** of any two candidates or devices.
+- **A devices view** — your confirmed devices read-only, with their validation figures, drift
+  status and the latest validation report.
+
+See [The PowerGuesser panel](docs/PANEL.md) for the Review, Capture and Devices tabs.
+
 ## Accuracy
 
 <!-- accuracy-table:start -->
@@ -102,9 +122,10 @@ PowerGuesser is licensed under the **Apache License, Version 2.0**. See [LICENSE
 4. Confirm the data-sharing notice, then start a learning run with the `powerguesser.learn`
    service. Learning needs at least 7 days of usable history; validated candidates appear after
    about three weeks.
-5. Review candidates under **Review device candidates** and confirm the ones you recognise.
+5. Review candidates under **Review device candidates** — in the options flow, or in the
+   PowerGuesser panel in the sidebar — and confirm the ones you recognise.
    Confirming creates a device with power and energy sensors that PowerGuesser estimates
-   locally.
+   locally. You can also **teach** a run directly: see [Capturing a device run](docs/CAPTURE.md).
 
 ## Usage examples
 
