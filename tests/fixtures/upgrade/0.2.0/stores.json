@@ -1,0 +1,964 @@
+{
+ "powerguesser.candidates": {
+  "data": {
+   "candidates": [
+    {
+     "category": "appliance",
+     "constraints": {
+      "max_concurrent": 1
+     },
+     "extraction": {
+      "edge_threshold_w": 120.0,
+      "grid_s": 30,
+      "merge_samples": 2,
+      "pair_tol": 0.25
+     },
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        },
+        "rise_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        }
+       }
+      ]
+     },
+     "kind": "switched",
+     "label": "Kettle",
+     "provenance": {},
+     "schema_version": 1,
+     "scores": {
+      "conflicts": 0,
+      "train": {
+       "n": 20,
+       "share": 0.05
+      },
+      "val": {
+       "n": 10,
+       "share": 0.045
+      },
+      "validated": true
+     },
+     "session": null,
+     "signature_id": "sig-kettle",
+     "states": [
+      {
+       "dur_s": {
+        "hi": 300,
+        "lo": 60,
+        "p50": 120
+       },
+       "fall_w": {
+        "hi": 2200.0,
+        "lo": 1800.0,
+        "p50": 2000.0
+       },
+       "name": "on",
+       "phase_share": null,
+       "plateau_w": {
+        "hi": 2200.0,
+        "lo": 1800.0,
+        "p50": 2000.0
+       },
+       "rise_w": {
+        "hi": 2200.0,
+        "lo": 1800.0,
+        "p50": 2000.0
+       }
+      }
+     ],
+     "time_prior": {
+      "dow": [
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285
+      ],
+      "hour": [
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664
+      ]
+     }
+    },
+    {
+     "category": "appliance",
+     "constraints": {
+      "max_concurrent": 1
+     },
+     "extraction": {
+      "edge_threshold_w": 120.0,
+      "grid_s": 30,
+      "merge_samples": 2,
+      "pair_tol": 0.25
+     },
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 880.0000000000001,
+         "lo": 720.0,
+         "p50": 800.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 880.0000000000001,
+         "lo": 720.0,
+         "p50": 800.0
+        },
+        "rise_w": {
+         "hi": 880.0000000000001,
+         "lo": 720.0,
+         "p50": 800.0
+        }
+       }
+      ]
+     },
+     "kind": "switched",
+     "label": "Toaster",
+     "provenance": {},
+     "schema_version": 1,
+     "scores": {
+      "conflicts": 0,
+      "train": {
+       "n": 20,
+       "share": 0.05
+      },
+      "val": {
+       "n": 10,
+       "share": 0.045
+      },
+      "validated": true
+     },
+     "session": null,
+     "signature_id": "sig-toaster",
+     "states": [
+      {
+       "dur_s": {
+        "hi": 300,
+        "lo": 60,
+        "p50": 120
+       },
+       "fall_w": {
+        "hi": 880.0000000000001,
+        "lo": 720.0,
+        "p50": 800.0
+       },
+       "name": "on",
+       "phase_share": null,
+       "plateau_w": {
+        "hi": 880.0000000000001,
+        "lo": 720.0,
+        "p50": 800.0
+       },
+       "rise_w": {
+        "hi": 880.0000000000001,
+        "lo": 720.0,
+        "p50": 800.0
+       }
+      }
+     ],
+     "time_prior": {
+      "dow": [
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285
+      ],
+      "hour": [
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664
+      ]
+     }
+    },
+    {
+     "category": "appliance",
+     "constraints": {
+      "max_concurrent": 1
+     },
+     "extraction": {
+      "edge_threshold_w": 120.0,
+      "grid_s": 30,
+      "merge_samples": 2,
+      "pair_tol": 0.25
+     },
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 1320.0,
+         "lo": 1080.0,
+         "p50": 1200.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 1320.0,
+         "lo": 1080.0,
+         "p50": 1200.0
+        },
+        "rise_w": {
+         "hi": 1320.0,
+         "lo": 1080.0,
+         "p50": 1200.0
+        }
+       }
+      ]
+     },
+     "kind": "switched",
+     "label": "Iron",
+     "provenance": {},
+     "schema_version": 1,
+     "scores": {
+      "conflicts": 0,
+      "train": {
+       "n": 20,
+       "share": 0.05
+      },
+      "val": {
+       "n": 10,
+       "share": 0.045
+      },
+      "validated": true
+     },
+     "session": null,
+     "signature_id": "sig-iron",
+     "states": [
+      {
+       "dur_s": {
+        "hi": 300,
+        "lo": 60,
+        "p50": 120
+       },
+       "fall_w": {
+        "hi": 1320.0,
+        "lo": 1080.0,
+        "p50": 1200.0
+       },
+       "name": "on",
+       "phase_share": null,
+       "plateau_w": {
+        "hi": 1320.0,
+        "lo": 1080.0,
+        "p50": 1200.0
+       },
+       "rise_w": {
+        "hi": 1320.0,
+        "lo": 1080.0,
+        "p50": 1200.0
+       }
+      }
+     ],
+     "time_prior": {
+      "dow": [
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285
+      ],
+      "hour": [
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664
+      ]
+     }
+    },
+    {
+     "category": "appliance",
+     "constraints": {
+      "max_concurrent": 1
+     },
+     "extraction": {
+      "edge_threshold_w": 120.0,
+      "grid_s": 30,
+      "merge_samples": 2,
+      "pair_tol": 0.25
+     },
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 1650.0000000000002,
+         "lo": 1350.0,
+         "p50": 1500.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 1650.0000000000002,
+         "lo": 1350.0,
+         "p50": 1500.0
+        },
+        "rise_w": {
+         "hi": 1650.0000000000002,
+         "lo": 1350.0,
+         "p50": 1500.0
+        }
+       }
+      ]
+     },
+     "kind": "switched",
+     "label": "Heater",
+     "provenance": {},
+     "schema_version": 1,
+     "scores": {
+      "conflicts": 0,
+      "train": {
+       "n": 20,
+       "share": 0.05
+      },
+      "val": {
+       "n": 10,
+       "share": 0.045
+      },
+      "validated": true
+     },
+     "session": null,
+     "signature_id": "sig-heater",
+     "states": [
+      {
+       "dur_s": {
+        "hi": 300,
+        "lo": 60,
+        "p50": 120
+       },
+       "fall_w": {
+        "hi": 1650.0000000000002,
+        "lo": 1350.0,
+        "p50": 1500.0
+       },
+       "name": "on",
+       "phase_share": null,
+       "plateau_w": {
+        "hi": 1650.0000000000002,
+        "lo": 1350.0,
+        "p50": 1500.0
+       },
+       "rise_w": {
+        "hi": 1650.0000000000002,
+        "lo": 1350.0,
+        "p50": 1500.0
+       }
+      }
+     ],
+     "time_prior": {
+      "dow": [
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285,
+       0.14285714285714285
+      ],
+      "hour": [
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664,
+       0.041666666666666664
+      ]
+     }
+    }
+   ],
+   "created": "2026-11-16T12:00:00Z",
+   "run_id": "run-test-devices",
+   "validated": true,
+   "window_end_ms": 1700000000000
+  },
+  "key": "powerguesser.candidates",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.consent": {
+  "data": {
+   "entity_names_flag": false,
+   "host": "llm.test",
+   "port": 80,
+   "scheme": "http",
+   "timestamp": "2026-11-21T23:00:00+00:00"
+  },
+  "key": "powerguesser.consent",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.device_state": {
+  "data": {
+   "detector": {
+    "attributed_seq_max": 0,
+    "devices": {
+     "54a5761773f74cd098773211cf721153": {
+      "attributed_seq": 0,
+      "edge_ts": null,
+      "on": false,
+      "on_w": 0.0,
+      "state_index": -1,
+      "unattributed": 0,
+      "unknown": false,
+      "unverified": 0
+     }
+    },
+    "energy_wh": {
+     "54a5761773f74cd098773211cf721153": 0.0
+    },
+    "forced_off": 0,
+    "grid_s": 30,
+    "joint_attributed_total": 0,
+    "last_grid_ts": null,
+    "overlap_refused_by_device": {},
+    "overlap_refused_total": 0,
+    "post_gap_armed": false,
+    "unattributed_total": 0
+   },
+   "drift": {},
+   "energy_wh": {
+    "54a5761773f74cd098773211cf721153": 1234.5
+   }
+  },
+  "key": "powerguesser.device_state",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.devices": {
+  "data": {
+   "devices": {
+    "54a5761773f74cd098773211cf721153": {
+     "active_v": 1,
+     "alias_artefacts": {},
+     "aliases": [],
+     "created_at": "2026-11-21T23:00:00+00:00",
+     "kind": "switched",
+     "last_refit": null,
+     "name": "Kettle",
+     "pending_proposal": null,
+     "pending_refit": false,
+     "preview": false,
+     "retired_into": null,
+     "signature_id": "sig-kettle",
+     "status": "confirmed",
+     "subentry_id": "01M8SVJG1WE3S9M0Y1RP5CCK1P",
+     "validation": {
+      "class": "switched_1.5_3kw_1_level"
+     },
+     "versions": [
+      {
+       "accepted_at": "2026-11-21T23:00:00+00:00",
+       "artefact": {
+        "category": "appliance",
+        "constraints": {
+         "max_concurrent": 1
+        },
+        "extraction": {
+         "edge_threshold_w": 120.0,
+         "grid_s": 30,
+         "merge_samples": 2,
+         "pair_tol": 0.25
+        },
+        "kind": "switched",
+        "label": "Kettle",
+        "provenance": {},
+        "schema_version": 1,
+        "scores": {
+         "conflicts": 0,
+         "train": {
+          "n": 20,
+          "share": 0.05
+         },
+         "val": {
+          "n": 10,
+          "share": 0.045
+         },
+         "validated": true
+        },
+        "session": null,
+        "signature_id": "sig-kettle",
+        "states": [
+         {
+          "dur_s": {
+           "hi": 300,
+           "lo": 60,
+           "p50": 120
+          },
+          "fall_w": {
+           "hi": 2200.0,
+           "lo": 1800.0,
+           "p50": 2000.0
+          },
+          "name": "on",
+          "phase_share": null,
+          "plateau_w": {
+           "hi": 2200.0,
+           "lo": 1800.0,
+           "p50": 2000.0
+          },
+          "rise_w": {
+           "hi": 2200.0,
+           "lo": 1800.0,
+           "p50": 2000.0
+          }
+         }
+        ],
+        "time_prior": {
+         "dow": [
+          0.14285714285714285,
+          0.14285714285714285,
+          0.14285714285714285,
+          0.14285714285714285,
+          0.14285714285714285,
+          0.14285714285714285,
+          0.14285714285714285
+         ],
+         "hour": [
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664,
+          0.041666666666666664
+         ]
+        }
+       },
+       "scores": {
+        "conflicts": 0,
+        "train": {
+         "n": 20,
+         "share": 0.05
+        },
+        "val": {
+         "n": 10,
+         "share": 0.045
+        },
+        "validated": true
+       },
+       "source": "confirm",
+       "trained_at": "2026-11-16T12:00:00Z",
+       "v": 1
+      }
+     ]
+    }
+   }
+  },
+  "key": "powerguesser.devices",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.learning": {
+  "data": {
+   "blocked_reason": "insufficient_data",
+   "calibration": {},
+   "last_error": null,
+   "last_run": null,
+   "model_mismatch_run": null,
+   "month": {
+    "cost": null,
+    "input": 0,
+    "key": "2026-11",
+    "output": 0
+   },
+   "rescore_failures": 0,
+   "status": "blocked",
+   "tokens_run": {
+    "input": 0,
+    "output": 0
+   },
+   "trimmed_run": 0,
+   "usable_days": {
+    "computed_at": "2026-11-21T23:00:00+00:00",
+    "value": 3.0
+   }
+  },
+  "key": "powerguesser.learning",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.profile": {
+  "data": {
+   "sources": {}
+  },
+  "key": "powerguesser.profile",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.review": {
+  "data": {
+   "decisions": {
+    "sig-iron": {
+     "aliases": [],
+     "decided_at": "2026-11-21T23:00:00+00:00",
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 1320.0,
+         "lo": 1080.0,
+         "p50": 1200.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 1320.0,
+         "lo": 1080.0,
+         "p50": 1200.0
+        },
+        "rise_w": {
+         "hi": 1320.0,
+         "lo": 1080.0,
+         "p50": 1200.0
+        }
+       }
+      ]
+     },
+     "label": "Iron",
+     "merged_into": null,
+     "name": null,
+     "status": "dismissed"
+    },
+    "sig-kettle": {
+     "aliases": [],
+     "decided_at": "2026-11-21T23:00:00+00:00",
+     "device_uuid": "54a5761773f74cd098773211cf721153",
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        },
+        "rise_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        }
+       }
+      ]
+     },
+     "label": "Kettle \u2014 5.0 % of residual energy \u2014 explained: train 5.0 % / validation 4.5 %",
+     "merged_into": null,
+     "name": "Kettle",
+     "pre_confirm_status": "named",
+     "status": "named",
+     "subentry_id": "01M8SVJG1WE3S9M0Y1RP5CCK1P"
+    },
+    "sig-toaster": {
+     "aliases": [],
+     "decided_at": "2026-11-21T23:00:00+00:00",
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 880.0000000000001,
+         "lo": 720.0,
+         "p50": 800.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 880.0000000000001,
+         "lo": 720.0,
+         "p50": 800.0
+        },
+        "rise_w": {
+         "hi": 880.0000000000001,
+         "lo": 720.0,
+         "p50": 800.0
+        }
+       }
+      ]
+     },
+     "label": "Toaster",
+     "merged_into": null,
+     "name": "Toaster",
+     "status": "named"
+    }
+   }
+  },
+  "key": "powerguesser.review",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.shadow": {
+  "data": {
+   "artefacts": [
+    {
+     "fingerprint": {
+      "kind": "switched",
+      "states": [
+       {
+        "dur_s": {
+         "hi": 300,
+         "lo": 60,
+         "p50": 120
+        },
+        "fall_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        },
+        "name": "on",
+        "phase_share": null,
+        "plateau_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        },
+        "rise_w": {
+         "hi": 2200.0,
+         "lo": 1800.0,
+         "p50": 2000.0
+        }
+       }
+      ]
+     },
+     "kind": "switched",
+     "label": "Washer",
+     "session": null,
+     "signature_id": "sig-washer",
+     "states": [
+      {
+       "dur_s": {
+        "hi": 300,
+        "lo": 60,
+        "p50": 120
+       },
+       "fall_w": {
+        "hi": 2200.0,
+        "lo": 1800.0,
+        "p50": 2000.0
+       },
+       "name": "on",
+       "phase_share": null,
+       "plateau_w": {
+        "hi": 2200.0,
+        "lo": 1800.0,
+        "p50": 2000.0
+       },
+       "rise_w": {
+        "hi": 2200.0,
+        "lo": 1800.0,
+        "p50": 2000.0
+       }
+      }
+     ]
+    }
+   ],
+   "created": "2026-11-21T23:00:00+00:00",
+   "eligible": [
+    "sensor.washer_power"
+   ],
+   "enabled_event_types": [
+    "step",
+    "cycle_shape",
+    "continuous"
+   ],
+   "grid_s": 30,
+   "holdout_days": 7,
+   "links": [
+    {
+     "channel": 4,
+     "entity_id": "sensor.washer_power",
+     "signature_id": "sig-kettle"
+    }
+   ],
+   "not_discovered": [],
+   "plugs": {
+    "sensor.washer_power": {
+     "train_mean_w": 12.5
+    }
+   },
+   "run_id": "test-shadow",
+   "schema_version": 1,
+   "train_cutoff_ms": 1794643200000
+  },
+  "key": "powerguesser.shadow",
+  "minor_version": 1,
+  "version": 1
+ },
+ "powerguesser.validation": {
+  "data": {
+   "plug_classes": {},
+   "report": {
+    "generated_at": "2026-11-21T23:00:00+00:00",
+    "reason": null,
+    "schema_version": 1,
+    "status": "ok"
+   }
+  },
+  "key": "powerguesser.validation",
+  "minor_version": 1,
+  "version": 1
+ }
+}

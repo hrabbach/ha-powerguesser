@@ -305,6 +305,8 @@ async def test_shadow_set_artefacts_carry_no_evidence(
     shadow_dir = _run_stage_dir(hass, str(last_run["run_id"])) / "shadow"
     job = json.loads((shadow_dir / "job_compile_1.json").read_text(encoding="utf-8"))
     assert job["with_evidence"] is False
+    # Plan 11-02 (D-10): an evidence-less job never carries the HA zone either.
+    assert "tz_name" not in job
 
 
 # ---------------------------------------------------------------------------

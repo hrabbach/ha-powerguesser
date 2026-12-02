@@ -1,0 +1,24 @@
+{
+ "states": [
+  {
+   "entity_registry_id": "43925ab669f2b005d2a85ec9e5142e65",
+   "extra_data": null,
+   "last_seen": "2026-11-21T23:00:00+00:00",
+   "state": {
+    "attributes": {
+     "friendly_name": "PowerGuesser Learn devices"
+    },
+    "context": {
+     "id": "01M805D1C0FN9DJX4RA95X650C",
+     "parent_id": null,
+     "user_id": null
+    },
+    "entity_id": "button.powerguesser_learn_devices",
+    "last_changed": "2026-11-21T23:00:00+00:00",
+    "last_reported": "2026-11-21T23:00:00+00:00",
+    "last_updated": "2026-11-21T23:00:00+00:00",
+    "state": "unknown"
+   }
+  }
+ ]
+}

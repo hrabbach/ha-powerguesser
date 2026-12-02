@@ -87,6 +87,8 @@ The hints describe the data behind the candidate; they are **heuristics, not an 
 
 The evidence block has four states. It is **"being computed"** in the background right after a restart or an upgrade from an earlier version — reopen Review in a few minutes. It becomes **ready** once the background `evidence` worker stage has run. After a run of failed refresh attempts it reads "**Evidence unavailable, will retry at the next learning run**". A confirmed device shows the same block, replayed from its **active learned parameters**, so it is directly comparable to the candidate it came from. Review is read-only: it never starts a learning or evidence job, and the background refresh sends nothing to the LLM endpoint.
 
+The review panel's candidate and device details show the same evidence, plus a **Weekday-and-hour heatmap**: a 7 × 24 table of how many detected runs start in each wall-clock hour, with the run count printed in every non-empty cell (so the cells always add up to the total run count). The hours are bucketed by wall clock in the **Home Assistant time zone** (correct across a clock change), so the heatmap matches the times you see in the panel; without a usable time zone the section reads **"heatmap unavailable"** rather than guessing UTC. The current evidence format is version 2: stored evidence from an earlier version is recomputed **once** in the background after the upgrade (it reads "being computed" until then), and that one-time recompute is what adds the heatmap.
+
 Plug sessions assign a plug power sensor to a candidate or device to gather validation data; a candidate-target plug reading is subtracted from the remainder while the session is active, a confirmed device's own sensors keep running. Sessions stay open until you end them or their end date passes.
 
 ## Required vs optional at a glance
@@ -124,7 +126,9 @@ example for the next learning run. Captures stay local, except that **every sett
 becomes a numeric example in the next learning run** — numbers only (step, duration, energy,
 hour, weekday and cluster). The capture's **label** is sent only when you have opted in to
 `share_entity_names` (default off). You can start, stop and review captures from the dashboard,
-the options-flow **Capture** menu, or the admin services described at the end of this section.
+the options-flow **Capture** menu, the review panel's **Capture** tab (live, or drawing a window
+on the residual chart with a read-only preview before you create), or the admin services described
+at the end of this section.
 
 ### Capture from the dashboard
 

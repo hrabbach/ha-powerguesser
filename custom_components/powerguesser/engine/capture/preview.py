@@ -34,6 +34,36 @@ def _features_value(
     return float("nan")
 
 
+# The fit's required features with their result-block fallbacks (the same
+# columns _build_table maps). fit_state_boxes' rise/fall/dur/plateau
+# percentiles are not isfinite-guarded, so one non-finite row would turn the
+# whole state's boxes NaN; an example missing a finite value for any of these
+# is dropped before the fit (WR-02).
+_REQUIRED_FEATURES: tuple[tuple[str, str], ...] = (
+    ("rise_w", "step_w"),
+    ("fall_w", "fall_w"),
+    ("dur_s", "dur_s"),
+    ("plateau_w", "plateau_w"),
+)
+
+
+def _finite_value(
+    example: Mapping[str, Any], key: str, fallback: str | None
+) -> float | None:
+    """Coerce one preview row value to a finite float, else None.
+
+    Mirrors the learning worker's ``_finite_feature`` guard: a missing,
+    non-numeric or NaN/Inf value (a hand-edited or partially written capture)
+    yields None, so the caller drops the example instead of crashing on the
+    coercion or appending a non-finite value that would poison a state's boxes.
+    """
+    try:
+        value = _features_value(example, key, fallback)
+    except (TypeError, ValueError):
+        return None
+    return value if np.isfinite(value) else None
+
+
 def _build_table(clean: Sequence[Mapping[str, Any]]) -> dict[str, np.ndarray]:
     """Build the fit_state_boxes episode table from the clean captured examples.
 
@@ -89,14 +119,27 @@ def fit_preview(
     """Fit a preview artefact dict from the clean captured examples, or None.
 
     Only examples whose ``result.verdict`` is ``"clean"`` contribute; without one
-    the function returns None. The capture ids and count are recorded in the
-    provenance so a later merge can see which captures fed the preview.
+    the function returns None. A clean example whose required fit values
+    (rise/fall/dur/plateau) are missing or non-finite — a hand-edited or
+    partially written record — is dropped rather than crashing the tolerance
+    branch or NaN-poisoning the percentile boxes (the same finite-value rule
+    the worker's ``_fit_only_table`` applies); when no usable clean example
+    remains the function returns None. The capture ids and count are recorded
+    in the provenance so a later merge can see which captures fed the preview.
     """
     clean = [
         ex
         for ex in examples
         if isinstance(ex.get("result"), Mapping)
         and ex["result"].get("verdict") == "clean"
+    ]
+    clean = [
+        ex
+        for ex in clean
+        if all(
+            _finite_value(ex, key, fallback) is not None
+            for key, fallback in _REQUIRED_FEATURES
+        )
     ]
     if not clean:
         return None
@@ -114,11 +157,12 @@ def fit_preview(
         fit = "percentile"
     else:
         # n = 1-2: fit_state_boxes collapses to near-zero-width boxes, so use the
-        # D-02 tolerance boxes spanning the captured values.
-        rise_vals = [float(r["step_w"]) for r in results]
-        fall_vals = [float(r["fall_w"]) for r in results]
-        plateau_vals = [float(r["plateau_w"]) for r in results]
-        dur_vals = [float(r["dur_s"]) for r in results]
+        # D-02 tolerance boxes spanning the captured values. The finite-value
+        # filter above guarantees these coercions neither raise nor yield NaN.
+        rise_vals = [_features_value(ex, "rise_w", "step_w") for ex in clean]
+        fall_vals = [_features_value(ex, "fall_w", "fall_w") for ex in clean]
+        plateau_vals = [_features_value(ex, "plateau_w", "plateau_w") for ex in clean]
+        dur_vals = [_features_value(ex, "dur_s", "dur_s") for ex in clean]
         state = State(
             name="on",
             rise_w=_w_box(rise_vals, threshold_w, config),
@@ -225,7 +269,7 @@ def capture_evidence(
 
     Every example with a snapped pair contributes one row on the first
     example's grid, and the whole set is claimed for the block, so
-    ``build_evidence`` renders the same v1 schema a learned candidate carries
+    ``build_evidence`` renders the same v2 schema a learned candidate carries
     (``source: "capture"``). Rhythm stays suppressed below ``MIN_RHYTHM_RUNS``.
     Every listed occurrence is marked ``captured`` and ``n_captured`` set, so
     the block reads like the read-time overlay of a learned candidate
@@ -278,6 +322,7 @@ def capture_evidence(
         valid_days=valid_days,
         now_iso=now_iso,
         source="capture",
+        tz_name=tz_name,
     )
     evidence = result["capture"]
     for occurrence in evidence["occurrences"]:

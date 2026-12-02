@@ -69,7 +69,7 @@ from .engine.intervals import (
     effective_interval,
     gate,
 )
-from .engine.model import Problem, Severity, Snapshot, SourceModel
+from .engine.model import Problem, Role, Severity, Snapshot, SourceModel
 from .engine.prefs import build_source_model
 from .engine.selfcheck import SignSelfCheck, evaluate_plausibility
 from .engine.settle import STALE_AFTER_S, ReReportDetector, SettleAligner
@@ -396,6 +396,7 @@ class PowerGuesserHub:
         channel_entities: dict[int, str] = {}
         metered_channels: set[int] = set()
         session_channels: set[int] = set()
+        solar_channels: set[int] = set()
         for spec in specs:
             key = (spec.entity_id, spec.role)
             if key in id_map:
@@ -406,6 +407,8 @@ class PowerGuesserHub:
                     metered_channels.add(ch_id)
                 elif spec.kind == KIND_SESSION:
                     session_channels.add(ch_id)
+                if spec.role == Role.SOLAR:
+                    solar_channels.add(ch_id)
 
         self._entity_channels = {e: tuple(ch_ids) for e, ch_ids in entity_channels.items()}
         self._channel_entities = channel_entities
@@ -416,6 +419,13 @@ class PowerGuesserHub:
         # stale-marked. The assignment replaces the set every rebuild, so an
         # ended session leaves held_channels here (Plan 06-06 retention contract).
         self.writer.held_channels = frozenset(metered_channels | session_channels)
+        # Solar channels get no NULL gap marker on an overflow (window.py leaves
+        # them out of its gap scan). A union, never a replacement: a channel id
+        # keeps its role for good (channels rows are never deleted), so a solar
+        # channel removed from the Energy preferences still writes no marker.
+        self.writer.gap_exempt_channels = self.writer.gap_exempt_channels | frozenset(
+            solar_channels
+        )
         self.writer.re_reporting = lambda ch: (
             self.modes[self._channel_entities[ch]].re_reporting
             if ch in self._channel_entities and self._channel_entities[ch] in self.modes

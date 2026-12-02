@@ -1,0 +1,142 @@
+[
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "button",
+  "entity_id": "button.powerguesser_learn_devices",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "powerguesser_learn",
+  "unit": null
+ },
+ {
+  "config_subentry_id": "01M8SVK5DRCMRZKFTGXZNJJ23C",
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.kettle_energy",
+  "platform": "powerguesser",
+  "state": "1.2345",
+  "unique_id": "01M8SVK3C5YP60CFHTNGJ97B3S_00c963d2a7c345d3bb4b45abeeb5fedf_energy",
+  "unit": "kWh"
+ },
+ {
+  "config_subentry_id": "01M8SVK5DRCMRZKFTGXZNJJ23C",
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.kettle_power",
+  "platform": "powerguesser",
+  "state": "0.0",
+  "unique_id": "01M8SVK3C5YP60CFHTNGJ97B3S_00c963d2a7c345d3bb4b45abeeb5fedf_power",
+  "unit": "W"
+ },
+ {
+  "config_subentry_id": "01M8SVK5DRCMRZKFTGXZNJJ23C",
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.kettle_validation_error",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "01M8SVK3C5YP60CFHTNGJ97B3S_00c963d2a7c345d3bb4b45abeeb5fedf_validation",
+  "unit": "%"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_battery_power_sample_interval",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "powerguesser_sample_interval_sensor.battery_power",
+  "unit": "s"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_bootstrapped_usable_history",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "powerguesser_bootstrapped_usable_history",
+  "unit": "d"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_detection_time_per_tick",
+  "platform": "powerguesser",
+  "state": "unavailable",
+  "unique_id": "powerguesser_detection_timing",
+  "unit": "ms"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_effective_sample_interval",
+  "platform": "powerguesser",
+  "state": "30",
+  "unique_id": "powerguesser_effective_sample_interval",
+  "unit": "s"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_grid_power_sample_interval",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "powerguesser_sample_interval_sensor.grid_power",
+  "unit": "s"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_gross_power",
+  "platform": "powerguesser",
+  "state": "unavailable",
+  "unique_id": "powerguesser_gross_power",
+  "unit": "W"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_learning_status",
+  "platform": "powerguesser",
+  "state": "blocked",
+  "unique_id": "powerguesser_learning_status",
+  "unit": null
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_remainder_power",
+  "platform": "powerguesser",
+  "state": "unavailable",
+  "unique_id": "powerguesser_remainder_power",
+  "unit": "W"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_solar_power_sample_interval",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "powerguesser_sample_interval_sensor.solar_power",
+  "unit": "s"
+ },
+ {
+  "config_subentry_id": null,
+  "disabled_by": null,
+  "domain": "sensor",
+  "entity_id": "sensor.powerguesser_washer_power_sample_interval",
+  "platform": "powerguesser",
+  "state": "unknown",
+  "unique_id": "powerguesser_sample_interval_sensor.washer_power",
+  "unit": "s"
+ }
+]

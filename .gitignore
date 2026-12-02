@@ -7,3 +7,7 @@ __pycache__/
 .ruff_cache/
 .review-diagnostics/
 spike-out*/
+frontend/node_modules/
+frontend/.npm/
+frontend/dev/ha/config/
+.planning/tmp/

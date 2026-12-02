@@ -52,6 +52,57 @@ class BufferWriter:
         self.re_reporting: Callable[[int], bool] = lambda _ch: False
         # Metered plug channels: held with no age limit (P1 D-07), never stale-marked
         self.held_channels: frozenset[int] = frozenset()
+        # Solar channels: an overflow writes no NULL gap marker on them (window.py
+        # leaves solar out of its gap scan); their kept row is written like any
+        # other channel's. A channel id keeps its role for good (channels rows are
+        # never deleted), so this set only grows — a solar channel that left the
+        # Energy preferences still writes no marker.
+        self.gap_exempt_channels: frozenset[int] = frozenset()
+        # Overflow loss records, in memory only, outside ``_pending``: channel id ->
+        # (oldest dropped timestamp, newest dropped row). At most two rows per
+        # channel (one for solar). A NULL marker at the oldest dropped timestamp is
+        # what makes a capture window across the loss refused; the newest dropped
+        # row ends the gap there instead of at the channel's next live row.
+        self._lost: dict[int, tuple[int, tuple[int, int, int | None]]] = {}
+
+    def _loss_rows(self) -> list[tuple[int, int, int | None]]:
+        """The loss rows to write before the pending rows: per channel, the NULL
+        marker (unless the channel is gap-exempt) then the newest dropped row.
+
+        Ascending channel id; the store does not depend on the order (distinct
+        keys, one transaction), only on these rows coming before the pending rows.
+        A channel that dropped a single timestamp has one row and no marker: it
+        lost no sample, so no two loss rows share a store key ``(ts, ch)``.
+        """
+        rows: list[tuple[int, int, int | None]] = []
+        for ch in sorted(self._lost):
+            oldest_ts, newest_row = self._lost[ch]
+            if ch not in self.gap_exempt_channels and oldest_ts < newest_row[0]:
+                rows.append((oldest_ts, ch, None))
+            rows.append(newest_row)
+        return rows
+
+    def _note_loss(self, dropped: Sequence[tuple[int, int, int | None]]) -> None:
+        """Record the dropped rows of one overflow, channel by channel.
+
+        A first row of a channel sets both the oldest timestamp and the newest
+        row; a later one lowers the oldest timestamp if it is older and replaces
+        the newest row when its timestamp is equal or higher, so a second overflow
+        of a streak keeps the start and moves the newest row. ``_channel_states``
+        is never touched: the latest-sample state stays the newest real row.
+        """
+        for ts, ch, w in dropped:
+            prev = self._lost.get(ch)
+            if prev is None:
+                self._lost[ch] = (ts, (ts, ch, w))
+                continue
+            oldest_ts, newest_row = prev
+            if ts < oldest_ts:
+                oldest_ts = ts
+            if ts >= newest_row[0]:
+                newest_row = (ts, ch, w)
+            self._lost[ch] = (oldest_ts, newest_row)
+
 
     @callback
     def set_active(self, channel_ids: Sequence[int] | set[int], now_ms: int) -> set[int]:
@@ -160,14 +211,24 @@ class BufferWriter:
         await self.async_close()
 
     async def async_flush(self) -> None:
-        """Flush pending buffered samples to SQLite in executor."""
+        """Flush pending buffered samples to SQLite in executor.
+
+        The loss rows (a NULL marker per non-solar channel that lost rows plus
+        each such channel's newest dropped row) go first, in the same batch as the
+        pending rows. On success the loss record is cleared. The early return on an
+        empty ``_pending`` never skips a record: after an overflow ``_pending``
+        holds ``MAX_PENDING_ROWS`` rows, and only a successful flush, which clears
+        the record, empties it.
+        """
         async with self._lock:
             if not self._pending:
                 return
             rows = self._pending
             self._pending = []
             try:
-                await self.hass.async_add_executor_job(self.db.write_batch, rows)
+                await self.hass.async_add_executor_job(
+                    self.db.write_batch, self._loss_rows() + rows
+                )
             except sqlite3.Error as err:
                 self._pending = rows + self._pending
                 if not self._flush_failing:
@@ -175,13 +236,16 @@ class BufferWriter:
                     _LOGGER.warning("Buffer write failed: %s", err)
                 if len(self._pending) > MAX_PENDING_ROWS:
                     overflow = len(self._pending) - MAX_PENDING_ROWS
+                    dropped = self._pending[:overflow]
                     del self._pending[:overflow]
+                    self._note_loss(dropped)
                     _LOGGER.warning(
                         "Dropped %d oldest pending buffer rows due to overflow",
                         overflow,
                     )
                 return
 
+            self._lost.clear()
             if self._flush_failing:
                 self._flush_failing = False
                 _LOGGER.info("Buffer write recovered successfully")

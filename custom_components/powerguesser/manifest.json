@@ -1,6 +1,10 @@
 {
   "domain": "powerguesser",
   "name": "PowerGuesser",
+  "after_dependencies": [
+    "frontend",
+    "panel_custom"
+  ],
   "categories": [
     "energy.meters_monitoring"
   ],
@@ -10,7 +14,9 @@
   "config_flow": true,
   "dependencies": [
     "energy",
-    "recorder"
+    "http",
+    "recorder",
+    "websocket_api"
   ],
   "documentation": "https://github.com/hrabbach/ha-powerguesser",
   "integration_type": "service",
@@ -21,5 +27,5 @@
     "scipy>=1.16.2,<2"
   ],
   "single_config_entry": true,
-  "version": "0.3.1"
+  "version": "0.4.0b2"
 }

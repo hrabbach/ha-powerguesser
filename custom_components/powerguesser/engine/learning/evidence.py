@@ -11,20 +11,26 @@ reads no wall-clock time (the caller passes ``now_iso``) and returns plain
 JSON-safe Python values.
 
 ``rhythm`` is a circular time-of-day summary (suppressed below
-``MIN_RHYTHM_RUNS`` runs), ``profile`` the step/duration/energy percentiles and
-the phase, and ``hints`` a list of evidence-quality *codes* (never wording).
-Every unavailable value is ``None``, never 0 (D-04); hint wording lives in the
-HA-side formatter (Plan 07-05). Evidence counts only the signature's own
-claimed rows: merged aliases are not pooled (D-20).
+``MIN_RHYTHM_RUNS`` runs), ``heat`` a 7 x 24 wall-clock count of the runs'
+start hours in the HA time zone (``None`` without a usable zone), ``profile``
+the step/duration/energy percentiles and the phase, and ``hints`` a list of
+evidence-quality *codes* (never wording). Every unavailable value is ``None``,
+never 0 (D-04); hint wording lives in the HA-side formatter (Plan 07-05).
+Evidence counts only the signature's own claimed rows: merged aliases are not
+pooled (D-20).
 """
 
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 import math
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 
 # A bump makes every stored evidence dict stale (the evidence stage recomputes).
-EVIDENCE_VERSION = 1
+# v2 adds the ``heat`` block (2026-11-29, D-08): stored v1 evidence reads
+# pending and is recomputed once by the existing evidence stage.
+EVIDENCE_VERSION = 2
 
 # Stored occurrences are capped while n_runs keeps the true total (EVID-01).
 MAX_OCCURRENCES = 25
@@ -143,6 +149,29 @@ def _build_rhythm(
     }
 
 
+def _heat(starts_ms: Sequence[int], tz_name: str | None) -> dict | None:
+    """7 x 24 wall-clock counts of run starts in ``tz_name``, or None.
+
+    Row 0 is Monday and the column is the wall-clock hour, so on a
+    spring-forward day the skipped hour holds nothing and on a fall-back day
+    the repeated hour's runs add to the one wall-clock cell (D-10). A run
+    counts once, in its start hour, so the counts sum to the run count (D-09).
+    Without a usable zone the value is None and the panel shows
+    ``heat.unavailable``; there is no UTC fallback (owner decision).
+    """
+    if not tz_name:
+        return None
+    try:
+        tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    counts = [[0] * 24 for _ in range(7)]
+    for ms in starts_ms:
+        local = datetime.fromtimestamp(int(ms) / 1000.0, tz)
+        counts[local.weekday()][local.hour] += 1
+    return {"tz": tz_name, "counts": counts}
+
+
 def _build_hints(n_runs: int, step_w: dict[str, float] | None, observed_days: int) -> list[str]:
     """Evidence-quality hint codes only, never wording (EVID-07, D-05)."""
     hints: list[str] = []
@@ -166,6 +195,7 @@ def build_evidence(
     valid_days: Sequence[int],
     now_iso: str | None,
     source: str,
+    tz_name: str | None = None,
 ) -> dict[str, dict]:
     """Build one evidence dict per claimed signature id.
 
@@ -175,7 +205,9 @@ def build_evidence(
     no occurrences). ``valid_days`` are the replayed residual's valid days
     (``split.data_days``); ``day_bounds_ms`` are the local midnights of the
     replayed residual, so ``window`` describes the same window whichever
-    source (run, stage or rescore) last wrote the evidence.
+    source (run, stage or rescore) last wrote the evidence. ``tz_name`` is the
+    HA time zone the ``heat`` cells are bucketed in; ``None`` (or an unknown
+    zone) leaves ``heat`` None.
     """
     bounds = [int(b) for b in day_bounds_ms]
     n_days = max(0, len(bounds) - 1)
@@ -285,6 +317,7 @@ def build_evidence(
             "last_ms": last_ms,
             "occurrences": occurrences[:MAX_OCCURRENCES],
             "rhythm": rhythm,
+            "heat": _heat(starts_ms, tz_name),
             "profile": {
                 "step_w": step_w_profile,
                 "dur_s": dur_profile,

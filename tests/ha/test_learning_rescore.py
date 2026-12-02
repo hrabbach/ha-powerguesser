@@ -19,6 +19,7 @@ from custom_components.powerguesser.const import (
     LEARNING_STORES_VERSION,
 )
 from custom_components.powerguesser.learning import LearningStageError
+from custom_components.powerguesser import review_actions
 from tests.conftest import (
     async_fill_synth_buffer,
     async_seed_consent,
@@ -547,3 +548,36 @@ async def test_concurrent_starts_claim_one_slot(
     release.set()
     await task
     assert supervisor.coordinator.data["running_job"] is None
+
+
+async def test_token_stable_across_identical_rescore(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict,
+    inprocess_worker: object,
+) -> None:
+    """A second rescore over the same buffer and bounds leaves every candidate_token unchanged (D-10).
+
+    The candidate carries no stored ``fingerprint`` key before or after, so the
+    token's fingerprint comes from the ``fingerprint_of`` recompute path.
+    """
+    entry, _ = await _setup_rescore_env(hass, energy_manager, std_prefs)
+    supervisor = entry.runtime_data.learning
+
+    bounds = await supervisor._async_rescore_due_bounds()
+    assert bounds is not None
+    await supervisor._async_run_rescore(bounds)
+
+    cand = supervisor.candidates[0]
+    assert "fingerprint" not in cand
+    hub = entry.runtime_data
+    t1 = review_actions.candidate_token(hub, cand)
+
+    await supervisor._async_run_rescore(bounds)
+
+    cand2 = supervisor.candidates[0]
+    t2 = review_actions.candidate_token(hub, cand2)
+    assert t2 == t1, (
+        f"token drifted: {review_actions._token_payload(hub, cand)} != "
+        f"{review_actions._token_payload(hub, cand2)}"
+    )
