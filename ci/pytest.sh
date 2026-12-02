@@ -21,7 +21,12 @@ export PIP_ROOT_USER_ACTION=ignore
 export PYTHONDONTWRITEBYTECODE=1
 
 # (d) Install pytest-homeassistant==2026.11.1 and pytest-split (CI sharding)
-python3 -m pip install --quiet "pytest-homeassistant==2026.11.1" "pytest-split"
+# WR-08: pin the harness AND the sharder. An unpinned pytest-split resolves the
+# newest release every run, so two runs of the same commit can execute different
+# test-selection code (the sharding itself would be non-reproducible). Bump the
+# pytest-split pin deliberately. The HA constraint file is not applied here: it
+# is derived from the homeassistant this line installs (see (e) below).
+python3 -m pip install --quiet "pytest-homeassistant==2026.11.1" "pytest-split==0.11.0"
 
 # (e) Resolve HA constraint file and install manifest requirements under it
 CONSTRAINT_FILE=$(python3 -c "import homeassistant.requirements as hr; print(hr.pip_kwargs()['constraints'])")
@@ -43,8 +48,8 @@ for pkg in ["homeassistant", "pytest-homeassistant", "pytest-split", "numpy", "s
 
 # (g) Run the suite, preserving the exit code (WR-15).
 #
-# CI runs this job as `parallel: 4`, so GitLab sets CI_NODE_TOTAL=4 and
-# CI_NODE_INDEX=1..4; pytest-split then selects this shard's tests. Running with
+# CI runs this job as `parallel: 6`, so GitLab sets CI_NODE_TOTAL=6 and
+# CI_NODE_INDEX=1..6; pytest-split then selects this shard's tests. Running with
 # STORE_DURATIONS=1 (the manual pytest-durations job) instead does one full,
 # unsplit pass and writes ci/.test_durations for balanced sharding.
 #

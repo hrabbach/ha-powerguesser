@@ -1,0 +1,351 @@
+// `pg-devices-tab`: the Devices tab body (UI-SPEC S12/S13, D-14, D-15).
+//
+// Presentational: the root owns the device list read, the detail read and the
+// selection, and passes them in. This element renders the list states
+// (`listView`), the two-pane layout (>= 840 px: the sticky list pane left, the
+// detail right) and the device detail. It emits `pg-select` (a row clicked,
+// device uuid), `pg-retry` (list retry), `pg-report-retry` (validation-report
+// retry) and `pg-check` (detail retry). Every string comes from the tables
+// (D-07).
+import { LitElement, css, html, nothing } from "lit";
+
+import { tokens } from "../styles/tokens.ts";
+import { t, type Lang } from "../lib/i18n.ts";
+import { listView, type ListView } from "../lib/ui-state.ts";
+import {
+  type CompareView,
+  type DeviceDetail,
+  type DeviceRow,
+  type ReportView,
+} from "../lib/api.ts";
+import "./pg-button.ts";
+import "./pg-compare.ts";
+import "./pg-device-detail.ts";
+import "./pg-device-list.ts";
+import "./pg-validation-report.ts";
+
+export class PgDevicesTab extends LitElement {
+  static properties = {
+    lang: { type: String },
+    // The HA time zone from `hass.config.time_zone` (UI-SPEC Data rules).
+    tz: { type: String },
+    wide: { type: Boolean },
+    rows: { attribute: false },
+    loading: { type: Boolean },
+    error: { type: String },
+    selected: { type: String },
+    detail: { attribute: false },
+    detailLoading: { type: Boolean },
+    detailError: { type: String },
+    report: { attribute: false },
+    reportLoading: { type: Boolean },
+    reportError: { type: String },
+    compare: { attribute: false },
+    checking: { type: Boolean },
+    disabled: { type: Boolean },
+  };
+
+  declare lang: Lang;
+  declare tz: string;
+  declare wide: boolean;
+  declare rows: DeviceRow[] | null;
+  declare loading: boolean;
+  declare error: string | null;
+  declare selected: string | null;
+  declare detail: DeviceDetail | null;
+  declare detailLoading: boolean;
+  declare detailError: string | null;
+  declare report: ReportView | null;
+  declare reportLoading: boolean;
+  declare reportError: string | null;
+  declare compare: CompareView | null;
+  declare checking: boolean;
+  declare disabled: boolean;
+
+  static styles = [
+    tokens,
+    css`
+      :host {
+        display: block;
+        container-type: inline-size;
+      }
+
+      .two-pane {
+        display: grid;
+        grid-template-columns: 360px minmax(0, 1fr);
+        gap: 24px;
+        align-items: start;
+      }
+
+      .tab-body {
+        margin-top: 32px;
+      }
+
+      .list-pane {
+        position: sticky;
+        top: 24px;
+        max-height: calc(100dvh - 56px - 48px - 48px);
+        overflow-y: auto;
+      }
+
+      .state {
+        padding: 48px 0;
+        text-align: center;
+      }
+
+      .state-body {
+        max-width: 40em;
+        margin: 8px auto 0;
+        color: var(--pg-text-2);
+      }
+
+      .skeleton {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .skeleton-row {
+        height: 64px;
+        border-radius: 4px;
+        background: var(--pg-chip);
+      }
+
+      .detail-placeholder {
+        height: 64px;
+        border-radius: 4px;
+        background: var(--pg-chip);
+      }
+
+      .detail-error {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+        color: var(--pg-text);
+      }
+
+      .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        padding: 0;
+        border: 0;
+        clip: rect(0 0 0 0);
+        clip-path: inset(50%);
+        overflow: hidden;
+        white-space: nowrap;
+      }
+    `,
+  ];
+
+  private _onRetry(): void {
+    this.dispatchEvent(
+      new CustomEvent("pg-retry", { bubbles: true, composed: true }),
+    );
+  }
+
+  private _onReportRetry = (event: Event): void => {
+    // The report's retry is not the list retry: stop the shared pg-retry
+    // pattern from swallowing it and re-emit it under its own name so the
+    // panel reloads the report (review !26).
+    event.stopPropagation();
+    this.dispatchEvent(
+      new CustomEvent("pg-report-retry", { bubbles: true, composed: true }),
+    );
+  };
+
+  private _onCheck(): void {
+    this.dispatchEvent(
+      new CustomEvent("pg-check", { bubbles: true, composed: true }),
+    );
+  }
+
+  private _renderList(lang: Lang, view: ListView<DeviceRow>) {
+    return html`<div class="list-pane" aria-busy=${view.busy ? "true" : nothing}>
+      ${view.busy
+        ? html`<span class="visually-hidden">${t(lang, "common.loading")}</span>`
+        : nothing}
+      <pg-device-list
+        .lang=${lang}
+        .rows=${view.rows}
+        .total=${view.rows.length}
+        .selected=${this.selected}
+      ></pg-device-list>
+    </div>`;
+  }
+
+  private _renderLoading(lang: Lang) {
+    return html`
+      <section class="state" aria-busy="true">
+        <span class="visually-hidden">${t(lang, "common.loading")}</span>
+        <div class="skeleton" aria-hidden="true">
+          ${[0, 1, 2, 3].map(() => html`<div class="skeleton-row"></div>`)}
+        </div>
+      </section>
+    `;
+  }
+
+  private _renderError(lang: Lang) {
+    return html`
+      <section class="state">
+        <h2 class="pg-heading">${t(lang, "dev.error_heading")}</h2>
+        <p class="state-body pg-body">${t(lang, "error.load_body")}</p>
+        <pg-button
+          variant="text"
+          .label=${t(lang, "error.retry")}
+          @click=${this._onRetry}
+        ></pg-button>
+      </section>
+    `;
+  }
+
+  private _renderNotLoaded(lang: Lang) {
+    return html`
+      <section class="state">
+        <p class="state-body pg-body">${t(lang, "error.not_loaded")}</p>
+      </section>
+    `;
+  }
+
+  private _renderForbidden(lang: Lang) {
+    return html`
+      <section class="state">
+        <h2 class="pg-heading">${t(lang, "forbidden.heading")}</h2>
+        <p class="state-body pg-body">${t(lang, "forbidden.body")}</p>
+      </section>
+    `;
+  }
+
+  private _renderEmpty(lang: Lang) {
+    return html`
+      <section class="state">
+        <h2 class="pg-heading">${t(lang, "dev.empty.heading")}</h2>
+        <p class="state-body pg-body">${t(lang, "dev.empty.body")}</p>
+      </section>
+    `;
+  }
+
+  /** The detail pane: the loaded detail, its loading placeholder, its error block
+   *  or the select-a-device message (UI-SPEC S13 states). */
+  private _renderDetail(lang: Lang) {
+    if (this.detail !== null && this.detail.device.uuid === this.selected) {
+      return html`<pg-device-detail
+        .lang=${lang}
+        .tz=${this.tz}
+        .device=${this.detail.device}
+        .validation=${this.detail.validation}
+        .drift=${this.detail.drift}
+        .evidence=${this.detail.evidence}
+        .checking=${this.checking}
+        .disabled=${this.disabled}
+      ></pg-device-detail>`;
+    }
+    if (this.detailLoading) {
+      return html`
+        <div aria-busy="true">
+          <span class="visually-hidden">${t(lang, "common.loading")}</span>
+          <div class="detail-placeholder" aria-hidden="true"></div>
+        </div>
+      `;
+    }
+    if (this.detailError !== null) {
+      return html`
+        <div class="detail-error">
+          <p class="pg-body">${t(lang, "error.generic", { code: this.detailError })}</p>
+          <pg-button
+            variant="text"
+            .label=${t(lang, "error.retry")}
+            @click=${this._onCheck}
+          ></pg-button>
+        </div>
+      `;
+    }
+    return html`<p class="pg-body">${t(lang, "dev.detail_empty")}</p>`;
+  }
+
+  private _renderPopulated(lang: Lang, view: ListView<DeviceRow>) {
+    const pane =
+      this.compare !== null
+        ? this._renderCompare(lang)
+        : this._renderDetail(lang);
+    if (this.wide) {
+      return html`
+        ${this._renderList(lang, view)}
+        <section class="detail-pane">${pane}</section>
+      `;
+    }
+    // Single pane: the detail or the comparison is the page while a row is selected.
+    if (this.compare !== null || this.selected !== null) {
+      return html`<section class="detail-pane">${pane}</section>`;
+    }
+    return this._renderList(lang, view);
+  }
+
+  /** The Comparison view (S5) the panel shows in this tab's detail pane. */
+  private _renderCompare(lang: Lang) {
+    const view = this.compare;
+    if (view === null) {
+      return nothing;
+    }
+    return html`<pg-compare
+      .lang=${lang}
+      .tz=${this.tz}
+      .a=${view.a}
+      .b=${view.b}
+      .diff=${view.diff}
+      .stepComparable=${view.stepComparable}
+      .loading=${view.loading}
+      .error=${view.error}
+      .disabled=${this.disabled}
+    ></pg-compare>`;
+  }
+
+  protected render() {
+    const lang = this.lang ?? "en";
+    const view = listView<DeviceRow>({
+      rows: this.rows,
+      loading: this.loading,
+      error: this.error,
+    });
+    let body;
+    switch (view.kind) {
+      case "loading":
+        body = this._renderLoading(lang);
+        break;
+      case "error":
+        body = this._renderError(lang);
+        break;
+      case "not_loaded":
+        body = this._renderNotLoaded(lang);
+        break;
+      case "forbidden":
+        body = this._renderForbidden(lang);
+        break;
+      case "empty":
+        body = this._renderEmpty(lang);
+        break;
+      default:
+        body = this._renderPopulated(lang, view);
+        break;
+    }
+    return html`
+      <pg-validation-report
+        .lang=${lang}
+        .tz=${this.tz}
+        .report=${this.report}
+        .loading=${this.reportLoading}
+        .error=${this.reportError}
+        @pg-report-retry=${this._onReportRetry}
+      ></pg-validation-report>
+      <div class="tab-body ${view.kind === "populated" && this.wide ? "two-pane" : ""}">
+        ${body}
+      </div>
+    `;
+  }
+}
+
+if (!customElements.get("pg-devices-tab")) {
+  customElements.define("pg-devices-tab", PgDevicesTab);
+}

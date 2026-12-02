@@ -1,0 +1,11 @@
+{
+ "buffer": "buffer.sqlite.gz",
+ "commit": "f7b65e36301b876fb3328b8e21428e999be9d1f0",
+ "device_uuid": "510537a2835a4affa874489a77ff30b9",
+ "energy_entity": "sensor.kettle_energy",
+ "generator_sha256": "5f72f71e05c2a0eec69961a2387f70b051a03e51eb0f7ddbd8574ab832aa42a1",
+ "grid_s": 30,
+ "manifest_version": "0.2.2",
+ "tag": "0.2.2",
+ "time": "2026-11-21T23:00:00+00:00"
+}

@@ -21,6 +21,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 
 from custom_components.powerguesser.const import CAPTURES_STORE_KEY
+from custom_components.powerguesser import buffer_writer as bw
 from custom_components.powerguesser.engine.capture.window import REFUSAL_CODES
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from tests.conftest import (
@@ -28,7 +29,12 @@ from tests.conftest import (
     async_set_power,
     async_setup_via_flow,
 )
-from tests.fixtures.learning.synth import ENTITY_GRID, SynthSpec
+from tests.fixtures.learning.synth import (
+    ENTITY_BATTERY,
+    ENTITY_GRID,
+    ENTITY_SOLAR,
+    SynthSpec,
+)
 
 GRID_S = 30
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -208,3 +214,141 @@ async def test_naive_window_uses_ha_time_zone(
     assert res["window"]["tz"] == "Europe/Berlin"
     assert res["window"]["start_local"].endswith("+01:00")
     assert res["window"]["start_utc"].endswith("+00:00")
+
+
+# ---------------------------------------------------------------------------
+# Folded todo: a capture window against an overflow loss, marked by the next
+# successful flush (CONTEXT Folded Todos, 2026-11-28; A-05/A-06).
+# ---------------------------------------------------------------------------
+
+
+async def _channel_ids(hass: HomeAssistant, entry: Any) -> dict[str, int]:
+    """Entity id -> channel id of the live writer's DB (channel_rows is off-loop)."""
+    def _read() -> dict[str, int]:
+        return {
+            eid: ch for ch, eid, _role, _kind in entry.runtime_data.writer.db.channel_rows()
+        }
+
+    return await hass.async_add_executor_job(_read)
+
+
+async def _overflow_loss(
+    hass: HomeAssistant,
+    entry: Any,
+    data: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    cap: int = 100,
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Delete a one-hour stretch and re-feed it so two failed flushes overflow.
+
+    Returns (marker_by_channel, kept_row_ts_by_channel) captured before the
+    recovery clears the loss record.
+    """
+    writer = entry.runtime_data.writer
+    if writer._unsub_flush is not None:
+        writer._unsub_flush()
+        writer._unsub_flush = None
+    await writer.async_flush()  # store the setup rows so nothing else is pending
+    ids = await _channel_ids(hass, entry)
+
+    grid_rows = data.rows[ENTITY_GRID]
+    dlo = grid_rows[len(grid_rows) // 2][0]
+    dhi = dlo + 3_600_000
+
+    def _delete() -> None:
+        conn = sqlite3.connect(writer.db.path)
+        try:
+            conn.execute("DELETE FROM samples WHERE ts >= ? AND ts < ?", (dlo, dhi))
+            conn.commit()
+        finally:
+            conn.close()
+
+    await hass.async_add_executor_job(_delete)
+
+    deleted = sorted(
+        (ts, ids[eid], w)
+        for eid, rows in data.rows.items()
+        if eid in ids
+        for ts, w in rows
+        if dlo <= ts < dhi
+    )
+    assert len(deleted) > 2 * cap
+
+    monkeypatch.setattr(bw, "MAX_PENDING_ROWS", cap)
+    original = writer.db.write_batch
+
+    def _fail(_rows: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    writer.db.write_batch = _fail
+    half = len(deleted) // 2
+    for batch in (deleted[:half], deleted[half:]):
+        for ts, ch, w in batch:
+            writer.record(ch, w, ts / 1000.0)
+        await writer.async_flush()  # each overflow drops part of the backlog
+
+    assert writer._lost
+    markers = {ch: rec[0] for ch, rec in writer._lost.items()}
+    kept = {ch: rec[1][0] for ch, rec in writer._lost.items()}
+    writer.db.write_batch = original
+    await writer.async_flush()  # the recovery writes the loss rows
+    assert writer._loss_rows() == []
+    return markers, kept
+
+
+async def test_capture_across_overflow_marker_refused(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window across the loss of two overflows is refused with capture_across_gap."""
+    entry, data = await _setup(hass, energy_manager, std_prefs)
+    markers, _kept = await _overflow_loss(hass, entry, data, monkeypatch)
+    grid = (await _channel_ids(hass, entry))[ENTITY_GRID]
+    grid_marker = markers[grid]
+    loss_start = min(markers.values())
+
+    cases = [
+        # Across the whole lost stretch.
+        (loss_start - 300_000, loss_start + 1_200_000),
+        # Starts before the loss and ends inside the part the second overflow dropped.
+        (loss_start - 600_000, loss_start + 900_000),
+        # Starts 60 s after the grid marker (inside the scan margin of 120 s).
+        (grid_marker + 60_000, grid_marker + 660_000),
+    ]
+    for start, end in cases:
+        before = json.dumps(_stored_captures(hass_storage), sort_keys=True)
+        with pytest.raises(ServiceValidationError) as err:
+            await _capture(hass, _iso_utc(start), _iso_utc(end))
+        assert err.value.translation_key == "capture_across_gap"
+        assert json.dumps(_stored_captures(hass_storage), sort_keys=True) == before
+
+
+async def test_capture_overflow_marker_window_inside_and_after(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window starting deep inside the loss is not refused; neither is one after the kept rows."""
+    entry, data = await _setup(hass, energy_manager, std_prefs)
+    markers, kept = await _overflow_loss(hass, entry, data, monkeypatch)
+    ids = await _channel_ids(hass, entry)
+    grid_marker = markers[ids[ENTITY_GRID]]
+
+    # Ten minutes inside the loss: more than 120 s after the marker, so it is not
+    # refused; gross is NaN there, so no run is found and nothing is taught (A-05).
+    res = await _capture(
+        hass, _iso_utc(grid_marker + 600_000), _iso_utc(grid_marker + 1_200_000)
+    )
+    assert res["state"] == "failed"
+    assert res["result"]["verdict"] == "none"
+
+    # Starts after the kept rows of grid, solar and battery: every row from there
+    # on is present, so it is accepted.
+    tracked = [ids[ENTITY_GRID], ids[ENTITY_SOLAR], ids[ENTITY_BATTERY]]
+    after = max(kept[ch] for ch in tracked if ch in kept) + 300_000
+    res2 = await _capture(hass, _iso_utc(after), _iso_utc(after + 600_000))
+    assert "result" in res2

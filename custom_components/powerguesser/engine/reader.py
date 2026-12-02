@@ -84,6 +84,42 @@ def load_gross_layout(
     ]
 
 
+def gross_bounds(conn: sqlite3.Connection) -> tuple[int, int] | None:
+    """Return ``(first_ms, last_ms)`` over the buffer's gross channels, or None.
+
+    The gross channels are the layout's non-solar channels; when every gross
+    channel is solar (a solar-only install) the solar ones are used instead
+    (engine/reader.py and engine/coverage.py both treat a NULL solar row as 0 W,
+    so solar is the last resort, never mixed in). None for an empty layout or an
+    empty buffer. Used by the capture window rules and by the panel's aged-trace
+    check, so a run that ends before the first gross sample reads as aged (D-11).
+    """
+    layout = load_gross_layout(conn)
+    roles: dict[int, str] = {}
+    for role, _transform, channels in layout:
+        for ch in channels:
+            roles[ch] = role
+    if not roles:
+        return None
+    gross_channels = list(roles)
+    all_solar = all(roles[ch] == "solar" for ch in gross_channels)
+    chosen = gross_channels if all_solar else [
+        ch for ch in gross_channels if roles[ch] != "solar"
+    ]
+    first_ms: int | None = None
+    last_ms: int | None = None
+    for ch in chosen:
+        row = conn.execute(
+            "SELECT MIN(ts), MAX(ts) FROM samples WHERE ch = ?", (ch,)
+        ).fetchone()
+        if row and row[0] is not None:
+            first_ms = row[0] if first_ms is None else min(first_ms, row[0])
+            last_ms = row[1] if last_ms is None else max(last_ms, row[1])
+    if first_ms is None or last_ms is None:
+        return None
+    return first_ms, last_ms
+
+
 def gross_on_read(
     series: Mapping[int, np.ndarray],
     layout: Sequence[tuple[str, str, tuple[int, ...]]],

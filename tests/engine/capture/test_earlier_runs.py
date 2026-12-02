@@ -111,3 +111,14 @@ def test_earlier_runs_lookback_is_bounded(tmp_path, monkeypatch) -> None:
     assert end - start <= 28 * 86_400_000 + step
     # A buffer shorter than the lookback names the span actually covered.
     assert 8.0 <= _covered_days(out28["basis"]) < 28.0
+
+
+def test_basis_days_reads_the_modules_own_template() -> None:
+    """basis_days parses the day count from this module's own basis template."""
+    assert earlier_mod.basis_days(earlier_mod._BASIS_TEMPLATE.format(days="21")) == 21.0
+    assert earlier_mod.basis_days(earlier_mod._BASIS_TEMPLATE.format(days="14.5")) == 14.5
+    # The unavailable marker and any unparseable basis are None, never a 0.
+    assert earlier_mod.basis_days("unavailable") is None
+    assert earlier_mod.basis_days(None) is None
+    assert earlier_mod.basis_days("") is None
+    assert earlier_mod.basis_days("no day count here") is None

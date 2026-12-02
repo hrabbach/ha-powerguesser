@@ -1,0 +1,78 @@
+# Dev-only Home Assistant configuration for the PowerGuesser panel end-to-end
+# checks (plan 11-08). It is mounted read-only into a throwaway container on
+# 127.0.0.1:8124 (see e2e.mjs); it is never the owner's reference install.
+#
+# The template sensors stand in for the owner's Energy-dashboard sources so the
+# integration's config flow finds a grid/solar/battery source and one metered
+# plug. Values are static; seed.py writes the 40-day buffer through the
+# integration's own channel rows.
+default_config:
+
+frontend:
+
+api:
+
+config:
+
+recorder:
+  purge_keep_days: 1
+  # The recorder database lives on the named buffer volume (the Docker VM's
+  # Linux fs), not the Windows share: a SQLite WAL database that crosses
+  # containers on the share SIGBUSes on the -shm recovery.
+  db_url: sqlite:////config/powerguesser/home-assistant_v2.db
+
+energy:
+
+template:
+  - sensor:
+      - name: "Grid Power"
+        unique_id: pgdev_grid_power
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+        state: "{{ 500 }}"
+      - name: "Grid Energy"
+        unique_id: pgdev_grid_energy
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ 0 }}"
+      - name: "Solar Power"
+        unique_id: pgdev_solar_power
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+        state: "{{ 0 }}"
+      - name: "Solar Energy"
+        unique_id: pgdev_solar_energy
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ 0 }}"
+      - name: "Battery Power"
+        unique_id: pgdev_battery_power
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+        state: "{{ 0 }}"
+      - name: "Battery Energy"
+        unique_id: pgdev_battery_energy
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ 0 }}"
+      - name: "Washer Power"
+        unique_id: pgdev_washer_power
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+        state: "{{ 200 }}"
+      - name: "Washer Energy"
+        unique_id: pgdev_washer_energy
+        unit_of_measurement: "kWh"
+        device_class: energy
+        state_class: total_increasing
+        state: "{{ 0 }}"
+
+homeassistant:
+  time_zone: Europe/Berlin

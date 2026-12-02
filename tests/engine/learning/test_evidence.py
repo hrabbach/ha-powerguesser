@@ -13,11 +13,13 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pytest
 
 from custom_components.powerguesser.engine.learning.evidence import (
+    EVIDENCE_VERSION,
     HINT_SHORT_COVERAGE_DAYS,
     MIN_RHYTHM_RUNS,
     TOD_MIN_CONCENTRATION,
@@ -343,10 +345,126 @@ def test_build_evidence_short_day_bounds() -> None:
 
 
 # --------------------------------------------------------------------------
+# Task 3 (Plan 11-02): wall-clock heat counts in the HA time zone (D-08..D-10).
+# --------------------------------------------------------------------------
+
+
+def _berlin(year: int, month: int, day: int, hour: int, minute: int = 0, fold: int = 0) -> int:
+    """An absolute ms for a Europe/Berlin wall time (``fold`` for the repeated hour)."""
+    local = datetime(year, month, day, hour, minute, fold=fold, tzinfo=ZoneInfo("Europe/Berlin"))
+    return int(local.timestamp() * 1000)
+
+
+def _heat_for(abs_starts_ms: list[int], tz_name: str | None) -> dict | None:
+    """The heat block build_evidence produces for absolute run starts."""
+    table = make_table(start_i=[ms // _STEP_MS for ms in abs_starts_ms])
+    return build_evidence(
+        table,
+        {"sig": set(range(len(abs_starts_ms)))},
+        start_ms=0,
+        step_ms=_STEP_MS,
+        day_bounds_ms=day_bounds(10),
+        valid_days=list(range(10)),
+        now_iso=_NOW,
+        source="run",
+        tz_name=tz_name,
+    )["sig"]["heat"]
+
+
+def _heat_sum(counts: list[list[int]]) -> int:
+    return sum(sum(row) for row in counts)
+
+
+def test_heat_sums_to_n_runs_spring_forward() -> None:
+    """On 2026-03-29 the skipped 02:xx hour stays empty and the cells sum to n_runs (D-10)."""
+    starts = [
+        _berlin(2026, 3, 29, 1, 30),  # CET, before the skip
+        _berlin(2026, 3, 29, 3, 30),  # CEST, right after the skip
+        _berlin(2026, 3, 29, 5, 0),
+    ]
+    heat = _heat_for(starts, "Europe/Berlin")
+    assert heat is not None and heat["tz"] == "Europe/Berlin"
+    counts = heat["counts"]
+    assert _heat_sum(counts) == len(starts) == 3
+    assert counts[6][2] == 0  # Sunday: the hour that does not exist
+    assert counts[6][1] == 1 and counts[6][3] == 1 and counts[6][5] == 1
+
+
+def test_heat_sums_to_n_runs_fall_back() -> None:
+    """On 2026-10-25 both repeated 02:xx runs land in the one wall-clock cell (D-10)."""
+    starts = [
+        _berlin(2026, 10, 25, 2, 15, fold=0),  # CEST
+        _berlin(2026, 10, 25, 2, 15, fold=1),  # CET
+        _berlin(2026, 10, 25, 5, 0),
+    ]
+    heat = _heat_for(starts, "Europe/Berlin")
+    assert heat is not None
+    counts = heat["counts"]
+    assert _heat_sum(counts) == len(starts) == 3
+    assert counts[6][2] == 2
+    assert counts[6][5] == 1
+
+
+def test_heat_none_without_zone() -> None:
+    """None, "" and an unknown zone give heat None while rhythm keeps its behaviour."""
+    starts = [
+        _berlin(2026, 3, 29, 1, 30),
+        _berlin(2026, 3, 29, 3, 30),
+        _berlin(2026, 3, 29, 5, 0),
+        _berlin(2026, 3, 29, 7, 0),
+        _berlin(2026, 3, 29, 9, 0),
+    ]
+    table = make_table(start_i=[ms // _STEP_MS for ms in starts])
+    claims = {"sig": set(range(len(starts)))}
+
+    def ev(tz: str | None) -> dict:
+        return build_evidence(
+            table, claims,
+            start_ms=0, step_ms=_STEP_MS, day_bounds_ms=day_bounds(10),
+            valid_days=list(range(10)), now_iso=_NOW, source="run", tz_name=tz,
+        )["sig"]
+
+    base = ev("Europe/Berlin")
+    assert base["heat"] is not None and base["rhythm"] is not None
+    for tz in (None, "", "No/Such_Zone"):
+        other = ev(tz)
+        assert other["heat"] is None
+        assert other["rhythm"] == base["rhythm"]
+
+
+def test_heat_other_zone() -> None:
+    """America/New_York buckets the same start into a different cell than UTC (D-10)."""
+    starts = [_berlin(2026, 6, 1, 8, 30)]  # Monday; 02:30 in New York, 06:30 in UTC
+    heat_utc = _heat_for(starts, "UTC")
+    heat_ny = _heat_for(starts, "America/New_York")
+    assert heat_utc is not None and heat_ny is not None
+    assert heat_utc["counts"] != heat_ny["counts"]
+    assert _heat_sum(heat_utc["counts"]) == _heat_sum(heat_ny["counts"]) == 1
+
+
+def test_heat_empty_claims_and_version() -> None:
+    """EVIDENCE_VERSION is 2 and an empty claim set gives zero counts, not None."""
+    assert EVIDENCE_VERSION == 2
+    table = make_table(start_i=[])
+    entry = build_evidence(
+        table,
+        {"sig": set()},
+        start_ms=0,
+        step_ms=_STEP_MS,
+        day_bounds_ms=day_bounds(2),
+        valid_days=[0, 1],
+        now_iso=_NOW,
+        source="run",
+        tz_name="UTC",
+    )["sig"]
+    assert entry["n_runs"] == 0
+    assert entry["heat"] == {"tz": "UTC", "counts": [[0] * 24 for _ in range(7)]}
+
+
+# --------------------------------------------------------------------------
 # Task 2: the worker evidence stage, the device co-replay, the run-versus-stage
 # window equality and rescore evidence.
 # --------------------------------------------------------------------------
-
 
 def extract_compile(
     tmp_path: Path,
@@ -680,6 +798,7 @@ def test_evidence_stage_too_few_day_bounds_emits_empty_entries(tmp_path: Path) -
             "stage_dir": str(stage_dir),
             "candidates": [kettle, empty],
             "now_iso": _NOW,
+            "tz_name": "Europe/Berlin",
         },
     )
 
@@ -690,3 +809,8 @@ def test_evidence_stage_too_few_day_bounds_emits_empty_entries(tmp_path: Path) -
         assert entry["n_runs"] == 0
         assert entry["occurrences"] == []
         assert entry["window"]["n_days"] == 0
+        # D-10: the early exit still carries the zone and zero counts.
+        assert entry["heat"] == {
+            "tz": "Europe/Berlin",
+            "counts": [[0] * 24 for _ in range(7)],
+        }

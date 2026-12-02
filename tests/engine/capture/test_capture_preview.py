@@ -108,6 +108,39 @@ def test_fit_preview_switches_to_percentile_at_three_clean() -> None:
     assert "c4" not in art2["provenance"]["capture_ids"]
 
 
+def test_fit_preview_drops_corrupt_clean_examples() -> None:
+    """A corrupt clean record is dropped, never crashes or NaN-poisons the fit (WR-02)."""
+    good = _three_examples()
+
+    # Tolerance branch: a missing step_w raised KeyError before the guard.
+    missing = _example("bad-missing", rise=0.0, fall=0.0, plateau=0.0, dur=0.0)
+    del missing["result"]["step_w"]
+    art = preview.fit_preview("cap_x", "Kettle", [good[0], missing])
+    assert art is not None
+    assert art["provenance"]["fit"] == "tolerance"
+    assert art["provenance"]["capture_ids"] == ["c1"]
+
+    # A non-numeric value raised TypeError/ValueError before the guard.
+    non_numeric = _example("bad-str", rise=0.0, fall=-2000.0, plateau=1980.0, dur=180.0)
+    non_numeric["result"]["step_w"] = "abc"
+    art = preview.fit_preview("cap_x", "Kettle", [good[0], non_numeric])
+    assert art is not None
+    assert art["provenance"]["capture_ids"] == ["c1"]
+
+    # Percentile branch: one NaN row turned the whole state's boxes NaN before
+    # the guard; the corrupt example is dropped and the boxes match the clean set.
+    nan_row = _example("bad-nan", rise=float("nan"), fall=-2000.0, plateau=1980.0, dur=180.0)
+    art = preview.fit_preview("cap_x", "Kettle", [*good, nan_row])
+    assert art is not None
+    assert art["provenance"]["fit"] == "percentile"
+    assert art["states"][0] == _expected_state(good)
+    assert art["scores"]["n_examples"] == 3
+    assert "bad-nan" not in art["provenance"]["capture_ids"]
+
+    # No usable clean example remains -> None, never a raise.
+    assert preview.fit_preview("cap_x", "Kettle", [missing, nan_row]) is None
+
+
 # ---------------------------------------------------------------------------
 # EVID-05: capture_evidence for a preview's own runs
 # ---------------------------------------------------------------------------
@@ -156,7 +189,7 @@ def _pair_example(
 
 
 def test_capture_evidence_shape() -> None:
-    """Three captured runs give a v1 capture-sourced block, newest first, all captured."""
+    """Three captured runs give a v2 capture-sourced block, newest first, all captured."""
     base = 1_700_000_000_000
     examples = [
         _pair_example("c1", base),
@@ -179,8 +212,32 @@ def test_capture_evidence_shape() -> None:
     assert MIN_RHYTHM_RUNS == 5
     assert ev["n_captured"] == 3
     assert ev["profile"]["step_w"]["p50"] == pytest.approx(2000.0, abs=1.0)
+    # Plan 11-02 (D-08): the capture block carries heat in the given zone.
+    assert ev["heat"] is not None and ev["heat"]["tz"] == "UTC"
+    assert sum(sum(row) for row in ev["heat"]["counts"]) == ev["n_runs"] == 3
     assert json.loads(json.dumps(ev)) == ev
 
     # No example with a pair -> None.
     no_pair = [{"capture_id": "n", "result": {"verdict": "none", "rise_ms": None}}]
     assert preview.capture_evidence(no_pair, tz_name="UTC", now_iso="x") is None
+
+
+def test_capture_evidence_unknown_zone_keeps_utc_rhythm_without_heat() -> None:
+    """An unknown zone gives heat None but keeps the UTC-midnight rhythm bounds."""
+    base = 1_700_000_000_000
+    examples = [_pair_example("c1", base), _pair_example("c2", base + 86_400_000)]
+    good = preview.capture_evidence(
+        examples, tz_name="Europe/Berlin", now_iso="2026-11-24T10:00:00+00:00"
+    )
+    bad = preview.capture_evidence(
+        examples, tz_name="No/Such_Zone", now_iso="2026-11-24T10:00:00+00:00"
+    )
+    assert good is not None and bad is not None
+    assert good["heat"] is not None and good["heat"]["tz"] == "Europe/Berlin"
+    assert bad["heat"] is None
+    # _local_midnights falls back to UTC for an unknown zone, exactly as before.
+    utc = preview.capture_evidence(
+        examples, tz_name="UTC", now_iso="2026-11-24T10:00:00+00:00"
+    )
+    assert utc is not None
+    assert bad["window"] == utc["window"]

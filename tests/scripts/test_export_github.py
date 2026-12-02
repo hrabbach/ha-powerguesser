@@ -16,6 +16,14 @@ Three things are pinned, each against the real script (never a re-implementation
   (non-zero exit) and the matched text never reaches stdout or stderr (T-06-23).
 * a planted, mixed-case private hostname and a planted PEM private-key header
   each make the export refuse, and the matched text is never printed.
+* ``publish`` runs for real against a local bare repository (git ``url.<base>.insteadOf``
+  redirects the GitHub URL to it): a stable tag moves ``main`` and creates the tag; a
+  beta tag pushes the tag only and leaves ``main`` where it was; a beta whose clone
+  fails stops with an explicit error before any commit or push; the export token and
+  its base64 header value never reach stdout or stderr (Plan 12-01 T1).
+* the public tree now carries all of ``frontend/`` while a personal-home-path class and
+  a bundle class refuse planted examples through the real script, and the ``.map`` path
+  class refuses a source-map file anywhere (Plan 12-01 T2, D-04/D-05/D-06).
 
 The planted strings are assembled at run time (``"ghp_" + "A" * 30`` and friends).
 That is load-bearing, not stylistic: this test file lives in ``tests/``, which is
@@ -32,8 +40,11 @@ The planted tree is built with git plumbing (a throwaway index via
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
@@ -55,6 +66,58 @@ pytestmark = pytest.mark.skipif(
 _TOKEN = "ghp_" + "A" * 30
 _PRIVATE_HOST = "GiTlAb." + "RaBbIt-" + "SyStEmS" + ".CoM"
 _PEM_HEADER = "-----BEGIN " + "RSA PRIVATE KEY" + "-----"
+
+# The fake export token the publish tests use. Assembled at run time like the
+# strings above: this file ships in the public tree and the scan must not fire.
+_EXPORT_TOKEN = "ex" + "port" + "token" + "0" * 12
+
+# The public GitHub handle and URL that are on purpose in the exported tree (the
+# tests assert the passing dry run keeps them) — never a leak.
+_PUBLIC_HANDLE = "hra" + "bbach"
+_PUBLIC_URL = "https://github.com/" + _PUBLIC_HANDLE + "/ha-powerguesser"
+
+# Home-path probes, one per planted form, all assembled at run time (this file is
+# exported and scanned). The seven forms: a Windows path with a single backslash,
+# with a doubled (JSON/JS-escaped) backslash, and with a forward slash; Unix
+# ``/home``; macOS ``/Users``; WSL ``/mnt/c/Users``; MSYS ``/c/Users``.
+_HOME_WIN = "C:" + "\\" + "Users" + "\\" + "bob" + "\\" + "x"
+_HOME_WIN_ESC = "C:" + "\\\\" + "Users" + "\\\\" + "bob" + "\\\\" + "x"
+_HOME_WIN_FWD = "C:" + "/" + "Users" + "/" + "bob" + "/" + "x"
+_HOME_UNIX = "/" + "home" + "/" + "alice" + "/x"
+_HOME_MAC = "/" + "Users" + "/" + "carol" + "/x"
+_HOME_WSL = "/" + "mnt" + "/" + "c" + "/" + "Users" + "/" + "dave" + "/x"
+_HOME_MSYS = "/" + "c" + "/" + "Users" + "/" + "erin" + "/x"
+
+_BUNDLE = "custom_components/powerguesser/panel/powerguesser-panel.js"
+_BUNDLE_MAP = "custom_components/powerguesser/panel/powerguesser-panel.js.map"
+
+# Samples run with grep -aE against the three bundle patterns read out of the
+# script. The first group must be matched by at least one pattern, the second by
+# none. Assembled at run time where a probe would otherwise look like a leak.
+_BUNDLE_MATCH = [
+    "/usr/lib/x",
+    "/srv/a/b",
+    "/Volumes/d/x",
+    "/private/var/x",
+    '"/api/x"',
+    "// see /app/src/x.ts",
+    "file:///usr/src/x",
+    "root=/usr/src/x",
+    "(/srv/a:1:2)",
+    'p = "' + "C:" + "/" + 'x"',
+]
+_BUNDLE_SPARE = [
+    'a.replace(/foo/g,"")',
+    "a=/b/i.test(c)",
+    "a?b:/^x/",
+    "{p:/^x/}",
+    "x/y/z",
+    "https://lit.dev/docs/x",
+    '"http://www.w3.org/2000/svg"',
+    "./a/b",
+    "../a/b",
+    "</div></span>",
+]
 
 
 def _script_copy(tmp_path: Path) -> Path:
@@ -87,14 +150,18 @@ def _dry_run(tmp_path: Path, export_ref: str | None = None) -> subprocess.Comple
     )
 
 
-def _tree_with(tmp_path: Path, rel_path: str, content: str) -> str:
-    """A tree object equal to HEAD plus one planted file, built with a throwaway index."""
+def _tree_with(tmp_path: Path, rel_path: str, content: str, base: str = "HEAD") -> str:
+    """A tree object equal to ``base`` plus one planted file, built with a throwaway index.
+
+    ``base`` defaults to HEAD; passing a tree returned by an earlier call chains a
+    second planted file onto the first without touching a ref or the working tree.
+    """
     index = tmp_path / "index"
     env = dict(os.environ)
     env["GIT_INDEX_FILE"] = str(index)
 
     read_tree = subprocess.run(
-        [_GIT, "read-tree", "HEAD"],
+        [_GIT, "read-tree", base],
         cwd=str(_REPO_ROOT),
         env=env,
         capture_output=True,
@@ -193,3 +260,472 @@ def test_planted_private_key_header_makes_the_export_refuse(tmp_path: Path) -> N
     assert "tests/key_probe.txt" in proc.stderr
     assert _PEM_HEADER not in proc.stdout
     assert _PEM_HEADER not in proc.stderr
+
+
+# --- publish (stable vs beta) against a local bare repository --------------
+#
+# git's `url.<base>.insteadOf` config redirects the script's hard-coded
+# https://github.com/<repo>.git to a local bare repository, so `publish` runs for
+# real (clone, replace, commit, push, tag) with no network and no credential.
+
+
+def _seed_bare_repo(tmp_path: Path) -> tuple[Path, str]:
+    """A bare repository with one commit on main; returns (path, main sha)."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(
+        [_GIT, "init", "-q", "--bare", "-b", "main", str(bare)],
+        check=True,
+        capture_output=True,
+    )
+    seed = tmp_path / "seed"
+    subprocess.run([_GIT, "init", "-q", "-b", "main", str(seed)], check=True, capture_output=True)
+    (seed / "SEED").write_text("seed\n", encoding="utf-8")
+    subprocess.run([_GIT, "-C", str(seed), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            _GIT, "-C", str(seed),
+            "-c", "user.name=seed", "-c", "user.email=seed@example.com",
+            "commit", "-q", "-m", "seed",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [_GIT, "-C", str(seed), "push", "-q", str(bare), "main:main"],
+        check=True,
+        capture_output=True,
+    )
+    sha = subprocess.run(
+        [_GIT, "-C", str(bare), "rev-parse", "refs/heads/main"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    return bare, sha
+
+
+def _tree_for_tag(tmp_path: Path, tag: str) -> str:
+    """A tree whose manifest.version and docs/releases/<tag>.md match the tag."""
+    manifest_path = _REPO_ROOT / "custom_components" / "powerguesser" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["version"] = tag
+    tree = _tree_with(
+        tmp_path,
+        "custom_components/powerguesser/manifest.json",
+        json.dumps(manifest, indent=2) + "\n",
+    )
+    return _tree_with(tmp_path, f"docs/releases/{tag}.md", f"# PowerGuesser {tag}\n", base=tree)
+
+
+def _publish(
+    tmp_path: Path, export_ref: str, tag: str, redirect_to: Path
+) -> subprocess.CompletedProcess[str]:
+    """Run `sh ci/export_github.sh publish` with the GitHub URL redirected locally."""
+    script = _script_copy(tmp_path)
+    env = _env_with(export_ref)
+    env["CI_COMMIT_TAG"] = tag
+    env["CI_COMMIT_SHORT_SHA"] = "abc1234"
+    env["GITHUB_REPO"] = "own/repo"
+    env["GITHUB_EXPORT_TOKEN"] = _EXPORT_TOKEN
+    env["GIT_CONFIG_COUNT"] = "1"
+    env["GIT_CONFIG_KEY_0"] = f"url.file://{redirect_to}.insteadOf"
+    env["GIT_CONFIG_VALUE_0"] = "https://github.com/own/repo.git"
+    return subprocess.run(
+        [_SH, str(script), "publish"],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _bare_ref(bare: Path, rev: str) -> str | None:
+    """`rev` in the bare repository, or None when it does not resolve."""
+    proc = subprocess.run(
+        [_GIT, "-C", str(bare), "rev-parse", "--verify", rev],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _bare_tags(bare: Path) -> list[str]:
+    proc = subprocess.run(
+        [_GIT, "-C", str(bare), "tag", "--list"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return [tag for tag in proc.stdout.splitlines() if tag]
+
+
+def _release_check_in_tag(tmp_path: Path, bare: Path, tag: str) -> subprocess.CompletedProcess[str]:
+    """Clone the push, check out the tag, and run the real release gate there."""
+    clone = tmp_path / "verify-clone"
+    subprocess.run([_GIT, "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    subprocess.run([_GIT, "-C", str(clone), "checkout", "-q", tag], check=True, capture_output=True)
+    script = clone / "ci" / "release_check.sh"
+    assert script.is_file(), "release_check.sh is missing from the exported tree"
+    env = dict(os.environ)
+    env.pop("GIT_INDEX_FILE", None)
+    return subprocess.run(
+        [_SH, str(script), tag],
+        cwd=str(clone),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _assert_token_never_printed(proc: subprocess.CompletedProcess[str]) -> None:
+    header = base64.b64encode(f"x-access-token:{_EXPORT_TOKEN}".encode()).decode()
+    combined = proc.stdout + proc.stderr
+    assert _EXPORT_TOKEN not in combined
+    assert header not in combined
+
+
+def test_stable_publish_moves_main_and_creates_the_tag(tmp_path: Path) -> None:
+    """A stable tag replaces the tree on main and creates the tag (the old behaviour)."""
+    bare, seed_sha = _seed_bare_repo(tmp_path)
+    tree = _tree_for_tag(tmp_path, "9.9.9")
+    proc = _publish(tmp_path, tree, "9.9.9", bare)
+
+    assert proc.returncode == 0, proc.stderr
+    assert _bare_tags(bare) == ["9.9.9"]
+    main = _bare_ref(bare, "refs/heads/main")
+    assert main == _bare_ref(bare, "9.9.9^{commit}")
+    assert main != seed_sha
+    _assert_token_never_printed(proc)
+
+
+def test_beta_publish_pushes_only_the_tag(tmp_path: Path) -> None:
+    """A beta pushes the tag only, leaves main untouched, and passes the gate in its tree."""
+    bare, seed_sha = _seed_bare_repo(tmp_path)
+    tree = _tree_for_tag(tmp_path, "9.9.9b1")
+    proc = _publish(tmp_path, tree, "9.9.9b1", bare)
+
+    assert proc.returncode == 0, proc.stderr
+    assert _bare_ref(bare, "refs/heads/main") == seed_sha, "beta moved public main"
+    assert _bare_tags(bare) == ["9.9.9b1"]
+
+    bundle = subprocess.run(
+        [
+            _GIT, "-C", str(bare), "cat-file", "-s",
+            "9.9.9b1:custom_components/powerguesser/panel/powerguesser-panel.js",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bundle.returncode == 0, bundle.stderr
+    assert int(bundle.stdout.strip()) > 0
+
+    gate = _release_check_in_tag(tmp_path, bare, "9.9.9b1")
+    assert gate.returncode == 0, gate.stderr
+    _assert_token_never_printed(proc)
+
+
+def test_beta_publish_with_a_failed_clone_stops_with_an_error(tmp_path: Path) -> None:
+    """A beta whose clone failed stops before any commit, tag or push."""
+    missing = tmp_path / "does-not-exist.git"
+    tree = _tree_for_tag(tmp_path, "9.9.9b1")
+    proc = _publish(tmp_path, tree, "9.9.9b1", missing)
+
+    assert proc.returncode != 0
+    assert "cloning own/repo failed" in proc.stderr
+    assert "a beta needs the existing public main branch" in proc.stderr
+    assert not missing.exists()
+
+
+def test_publish_passes_the_token_via_env_not_argv(tmp_path: Path) -> None:
+    """WR-04: the publish credential travels in git's GIT_CONFIG_* environment
+    config, never in `git -c` argv (which `ps` / /proc/<pid>/cmdline expose)."""
+    text = _script_text(tmp_path)
+    assert '-c "http.extraHeader=' not in text
+    assert "http.extraHeader=$pb_header" not in text
+    assert "GIT_CONFIG_KEY_" in text
+    assert "GIT_CONFIG_VALUE_" in text
+    assert "http.extraHeader" in text
+
+
+def test_stable_publish_is_idempotent_on_rerun(tmp_path: Path) -> None:
+    """A second stable publish of the same tag succeeds and changes nothing (WR-06)."""
+    bare, _ = _seed_bare_repo(tmp_path)
+    tree = _tree_for_tag(tmp_path, "9.9.9")
+    first = _publish(tmp_path, tree, "9.9.9", bare)
+    assert first.returncode == 0, first.stderr
+    main_after_first = _bare_ref(bare, "refs/heads/main")
+    tag_after_first = _bare_ref(bare, "refs/tags/9.9.9^{commit}")
+
+    second = _publish(tmp_path, tree, "9.9.9", bare)
+
+    assert second.returncode == 0, second.stderr
+    assert _bare_tags(bare) == ["9.9.9"]
+    assert _bare_ref(bare, "refs/heads/main") == main_after_first
+    assert _bare_ref(bare, "refs/tags/9.9.9^{commit}") == tag_after_first
+
+
+def test_stable_publish_recovers_after_a_lost_tag_push(tmp_path: Path) -> None:
+    """The partial failure WR-06 fixes: main moved but the tag push was lost. The
+    retry must not fail on "nothing to commit" and must recreate the tag on the
+    already-exported main."""
+    bare, _ = _seed_bare_repo(tmp_path)
+    tree = _tree_for_tag(tmp_path, "9.9.9")
+    assert _publish(tmp_path, tree, "9.9.9", bare).returncode == 0
+    main_after_first = _bare_ref(bare, "refs/heads/main")
+    # Simulate the tag push never landing.
+    subprocess.run(
+        [_GIT, "-C", str(bare), "tag", "-d", "9.9.9"], check=True, capture_output=True
+    )
+
+    retry = _publish(tmp_path, tree, "9.9.9", bare)
+
+    assert retry.returncode == 0, retry.stderr
+    assert _bare_tags(bare) == ["9.9.9"]
+    assert _bare_ref(bare, "refs/heads/main") == main_after_first
+    assert _bare_ref(bare, "refs/tags/9.9.9^{commit}") == main_after_first
+
+
+def test_beta_publish_is_idempotent_on_rerun(tmp_path: Path) -> None:
+    """A second beta publish succeeds, leaves main untouched, and does not move
+    the already-published tag (WR-06)."""
+    bare, seed_sha = _seed_bare_repo(tmp_path)
+    tree = _tree_for_tag(tmp_path, "9.9.9b1")
+    assert _publish(tmp_path, tree, "9.9.9b1", bare).returncode == 0
+    tag_after_first = _bare_ref(bare, "refs/tags/9.9.9b1^{commit}")
+
+    second = _publish(tmp_path, tree, "9.9.9b1", bare)
+
+    assert second.returncode == 0, second.stderr
+    assert _bare_ref(bare, "refs/heads/main") == seed_sha
+    assert _bare_tags(bare) == ["9.9.9b1"]
+    assert _bare_ref(bare, "refs/tags/9.9.9b1^{commit}") == tag_after_first
+
+
+# --- the exported frontend and the new leak-scan classes (D-04, D-05, D-06) ---
+
+
+def _tree_without(tmp_path: Path, rel_path: str) -> str:
+    """A tree object equal to HEAD minus one tracked file, via a throwaway index."""
+    index = tmp_path / "index"
+    env = dict(os.environ)
+    env["GIT_INDEX_FILE"] = str(index)
+    for argv in (
+        ["read-tree", "HEAD"],
+        ["update-index", "--force-remove", rel_path],
+        ["write-tree"],
+    ):
+        proc = subprocess.run(
+            [_GIT, *argv], cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, check=False
+        )
+        assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def _script_text(tmp_path: Path) -> str:
+    return _script_copy(tmp_path).read_text(encoding="utf-8")
+
+
+def _script_constant(text: str, name: str) -> str:
+    """The value of a sh assignment ``name=...`` in the script, unescaped by sh."""
+    match = re.search(rf"^{name}=(.*)$", text, re.MULTILINE)
+    assert match is not None, f"{name} is not defined in the script"
+    proc = subprocess.run(
+        [_SH, "-c", "printf %s " + match.group(1)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+
+def _sample_hits(pattern: str, sample: str) -> bool:
+    proc = subprocess.run(
+        [_SH, "-c", 'grep -qaE -e "$1"', "sh", pattern],
+        input=sample + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def test_dry_run_carries_the_frontend(tmp_path: Path) -> None:
+    """HEAD exports green and now lists the frontend source, tests and dev harness."""
+    proc = _dry_run(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    listed = {line for line in proc.stdout.splitlines() if line}
+
+    for wanted in (
+        "frontend/package.json",
+        "frontend/package-lock.json",
+        "frontend/src/panel.ts",
+        "frontend/dev/audit.ts",
+        "frontend/test/audit.test.ts",
+        _BUNDLE,
+    ):
+        assert wanted in listed, f"{wanted} is missing from the export"
+
+    assert not any(p.startswith("frontend/node_modules/") for p in listed)
+    assert not any(p.startswith("frontend/dev/ha/config/") for p in listed)
+    assert not any(p.endswith(".map") for p in listed)
+
+
+def test_dry_run_keeps_the_public_handle(tmp_path: Path) -> None:
+    """The exported manifest still carries the public GitHub handle and URL."""
+    proc = _dry_run(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+
+    manifest = json.loads(
+        (tmp_path / "out" / "custom_components" / "powerguesser" / "manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest["codeowners"] == ["@" + _PUBLIC_HANDLE]
+    assert manifest["documentation"] == _PUBLIC_URL
+
+
+def test_planted_home_paths_make_the_export_refuse(tmp_path: Path) -> None:
+    """Each of the seven home-path forms is reported, and no probe text is printed."""
+    forms = {
+        "tests/probe_win.txt": _HOME_WIN,
+        "tests/probe_win_esc.txt": _HOME_WIN_ESC,
+        "tests/probe_win_fwd.txt": _HOME_WIN_FWD,
+        "tests/probe_unix.txt": _HOME_UNIX,
+        "tests/probe_mac.txt": _HOME_MAC,
+        "tests/probe_wsl.txt": _HOME_WSL,
+        "tests/probe_msys.txt": _HOME_MSYS,
+    }
+    tree = "HEAD"
+    for rel_path, value in forms.items():
+        tree = _tree_with(tmp_path, rel_path, f"probe = {value}\n", base=tree)
+
+    proc = _dry_run(tmp_path, export_ref=tree)
+
+    assert proc.returncode != 0
+    assert "personal home path" in proc.stderr
+    for rel_path in forms:
+        assert rel_path in proc.stderr, f"{rel_path} was not reported"
+    both = proc.stdout + proc.stderr
+    for value in forms.values():
+        assert value not in both, "a planted home path reached the output"
+
+
+def test_missing_bundle_makes_the_export_refuse(tmp_path: Path) -> None:
+    """A tree without the committed panel bundle stops the export."""
+    tree = _tree_without(tmp_path, _BUNDLE)
+    proc = _dry_run(tmp_path, export_ref=tree)
+
+    assert proc.returncode != 0
+    assert "panel bundle missing or empty" in proc.stderr
+    assert _BUNDLE in proc.stderr
+
+
+def test_empty_bundle_makes_the_export_refuse(tmp_path: Path) -> None:
+    """A present but empty bundle stops the export."""
+    tree = _tree_with(tmp_path, _BUNDLE, "")
+    proc = _dry_run(tmp_path, export_ref=tree)
+
+    assert proc.returncode != 0
+    assert "panel bundle missing or empty" in proc.stderr
+    assert _BUNDLE in proc.stderr
+
+
+def test_bundle_and_map_findings_make_the_export_refuse(tmp_path: Path) -> None:
+    """A source-map reference, a drive-letter path and any .map file each refuse once."""
+    bundle = "const p = " + '"' + "C:" + "\\" + 'x";\n//# sourceMappingURL=x.map\n'
+    tree = _tree_with(tmp_path, _BUNDLE, bundle)
+    tree = _tree_with(tmp_path, "custom_components/powerguesser/panel/x.js.map", "x\n", base=tree)
+    tree = _tree_with(tmp_path, "frontend/deps.map", "x\n", base=tree)
+
+    proc = _dry_run(tmp_path, export_ref=tree)
+
+    assert proc.returncode != 0
+    assert f"ERROR: leak scan: source map reference in {_BUNDLE}" in proc.stderr
+    assert "absolute path in bundle" in proc.stderr
+    assert "custom_components/powerguesser/panel/x.js.map" in proc.stderr
+    assert "frontend/deps.map" in proc.stderr
+    both = proc.stdout + proc.stderr
+    assert str(tmp_path) not in both, "a host temporary path reached the output"
+
+
+def test_bundle_general_path_pattern_is_wired(tmp_path: Path) -> None:
+    """A bundle holding only a comment path under /app refuses via the general rule."""
+    tree = _tree_with(tmp_path, _BUNDLE, "// see " + "/" + "app" + "/src/x.ts\n")
+    proc = _dry_run(tmp_path, export_ref=tree)
+
+    assert proc.returncode != 0
+    assert f"ERROR: leak scan: absolute path in bundle in {_BUNDLE}" in proc.stderr
+
+
+def test_bundle_root_pattern_is_wired(tmp_path: Path) -> None:
+    """A bundle holding only `root=` then a path under /usr refuses via the root rule."""
+    tree = _tree_with(tmp_path, _BUNDLE, "root=" + "/" + "usr" + "/src/x\n")
+    proc = _dry_run(tmp_path, export_ref=tree)
+
+    assert proc.returncode != 0
+    assert f"ERROR: leak scan: absolute path in bundle in {_BUNDLE}" in proc.stderr
+
+
+def _scan_grep_function(tmp_path: Path) -> Path:
+    """The real `scan_grep` function, lifted out of the script, as a sourceable file."""
+    text = _script_text(tmp_path)
+    start = text.index("scan_grep() {")
+    end = text.index("\n}\n", start) + len("\n}\n")
+    dest = tmp_path / "scan_grep.sh"
+    dest.write_text(text[start:end], encoding="utf-8")
+    return dest
+
+
+def test_scan_grep_fails_closed_on_a_grep_error(tmp_path: Path) -> None:
+    """WR-05: a grep error (exit >= 2) is a scan failure, not a clean pass. An
+    unreadable directory makes grep exit 2; the function must refuse, not pass."""
+    if not hasattr(os, "geteuid") or os.geteuid() == 0:
+        pytest.skip("a permission-based grep error needs a non-root POSIX user")
+
+    funcs = _scan_grep_function(tmp_path)
+    tree = tmp_path / "tree"
+    locked = tree / "locked"
+    locked.mkdir(parents=True)
+    (locked / "f.txt").write_text("hello\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        proc = subprocess.run(
+            [
+                _SH,
+                "-c",
+                '. "$1"\nscan_grep "$2" "test class" "-E" "needle"\n',
+                "sh",
+                str(funcs),
+                str(tree),
+            ],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        locked.chmod(0o755)
+
+    assert proc.returncode != 0
+    assert "grep failed" in proc.stderr
+    assert "test class" in proc.stderr
+
+
+def test_bundle_patterns_match_and_spare_the_samples(tmp_path: Path) -> None:
+    """The three bundle patterns, read from the script, hit the samples listed."""
+    text = _script_text(tmp_path)
+    patterns = [
+        _script_constant(text, name)
+        for name in ("BUNDLE_DRIVE_PATTERN", "BUNDLE_PATH_PATTERN", "BUNDLE_ROOT_PATTERN")
+    ]
+    for sample in _BUNDLE_MATCH:
+        assert any(_sample_hits(p, sample) for p in patterns), f"no pattern matched {sample!r}"
+    for sample in _BUNDLE_SPARE:
+        assert not any(_sample_hits(p, sample) for p in patterns), f"a pattern matched {sample!r}"
+
+

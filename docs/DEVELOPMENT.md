@@ -2,24 +2,33 @@
 # Development
 
 How to set up a working development environment, run the tests, and land a change.
-PowerGuesser is a pure-Python Home Assistant custom integration — there is no build step,
-no package to install, and no bundler. The "build" is the test suite plus a set of CI
-gate scripts.
+PowerGuesser is a pure-Python Home Assistant custom integration. The Python code needs no
+compile or install step; the one build step in the project is the review panel's frontend
+bundle, compiled from `frontend/` with esbuild and committed to the repository (see
+"Panel frontend" below). Everything else is the test suite plus a set of CI gate scripts.
 
 ## Repository layout
 
 ```
 custom_components/powerguesser/   The integration (the only runtime artifact)
   ├─ *.py                         Home Assistant layer: config_flow, hub, sensor,
-  │                               devices, learning, validation, llm_client, ...
+  │                               devices, learning, validation, llm_client, panel_api, ...
   ├─ engine/                      HA-free computation package (never imports
   │   │                           homeassistant; also runs in the worker process)
   │   ├─ detect/                  Online detector (residual attribution)
   │   ├─ learning/                Learning pipeline stages + worker.py
   │   └─ validation/              Holdout validation, drift, metrics, reports
+  ├─ panel/                       Committed review-panel bundle (powerguesser-panel.js),
+  │                               built from frontend/ by `npm run build`
   ├─ manifest.json                Integration metadata; requirements: numpy, scipy
   ├─ strings.json + translations/ UI text
   └─ brand/                       Icons (checked by the release gate)
+frontend/                         Review-panel frontend: Lit + TypeScript source (src/),
+                                  node:test suites (test/), the esbuild build script and
+                                  the pinned lockfile. The whole tree is part of the
+                                  public export (D-04); the built bundle under
+                                  custom_components/powerguesser/panel/ is what Home
+                                  Assistant loads
 tests/
   ├─ conftest.py                  Shared fixtures and helpers (see "Test helpers")
   ├─ engine/                      Engine tests — plain pytest, no hass fixture
@@ -90,6 +99,52 @@ CI script locally.
 `core.autocrlf`, strip carriage returns before running the CI shell scripts (the local
 proof commands below do this with `sed 's/\r$//'`).
 
+### Panel frontend
+
+The review panel is a Lit + TypeScript app under `frontend/`. It needs **Node 24 or newer**
+(CI uses the `node:26-slim` image). Install from the committed lockfile and run the scripts:
+
+```bash
+npm --prefix frontend ci          # installs exactly the pinned versions (D-01)
+npm --prefix frontend run typecheck
+npm --prefix frontend test        # node:test over every frontend/test/*.test.ts
+npm --prefix frontend run build   # rebuild custom_components/powerguesser/panel/powerguesser-panel.js
+```
+
+`npm ci` is the only install command — never `npm install` — so the exact versions pinned in
+`frontend/package-lock.json` are what CI builds. The built bundle is a **committed** artefact:
+every change to a file under `frontend/src/` must be committed together with the rebuilt
+bundle, and the `frontend` CI job fails when the committed bundle does not match what the
+source builds (D-02).
+
+### Panel dev harness (`frontend/dev/`)
+
+The panel's visual and end-to-end checks run against `frontend/dev/`, never against a production
+install:
+
+- **Mock-`hass` page** (`frontend/dev/index.html`, `main.ts`, `fixtures.ts`, `serve.mjs`): serves
+  the real panel with a fake `hass` whose `callWS` answers per-scenario fixtures (theme, language,
+  width, time zone, delay). Start it with `node frontend/dev/serve.mjs` and open
+  `http://127.0.0.1:8321`. A surface is added by editing the `surfaces` registry in `fixtures.ts`.
+- **Automated audit** (`frontend/dev/audit.mjs`, `audit.ts`): `node frontend/dev/audit.mjs
+  <surface>` drives `gsd-browser` (the project's approved browser tool; not Playwright) over every
+  theme × language × width combination and fails on horizontal overflow, a target under 44 px, a
+  contrast failure, clipped text, a UI-SPEC cell probe that does not hold, or a failed row check
+  (chart contrast, heatmap integrity, phone layout, flashes, XSS).
+- **Dev HA container** (`frontend/dev/ha/`): a **throwaway** Home Assistant
+  (`ghcr.io/home-assistant/home-assistant`) on `http://127.0.0.1:8124` with its own git-ignored
+  config (`frontend/dev/ha/config/`) and a seeded 40-day buffer, for the end-to-end rows.
+  `node frontend/dev/ha/e2e.mjs up | check | stale | down` onboards a throwaway admin, seeds, and
+  asserts over the websocket; `stale` is the D-07 row-12 check (a panel tab left open across a
+  restart onto a second bundle hash, asserting the reload banner through `gsd-browser`);
+  `seed.py --report none|refused|not_passed|passed` rewrites only the report store.
+
+**Safety rule:** the dev container is never the owner's reference install and never touches its
+data. `e2e.mjs` refuses every base URL except `http://127.0.0.1:8124` and only ever manages the
+container it named (`pg-dev-ha`); no Home Assistant MCP tool is used against it. The generated
+config (which holds a throwaway admin token) stays in the git-ignored `frontend/dev/ha/config/`
+and is removed by `down`.
+
 ## Running tests
 
 pytest is configured in `pyproject.toml` (`asyncio_mode = "auto"`, `testpaths = ["tests"]`,
@@ -97,7 +152,7 @@ pytest is configured in `pyproject.toml` (`asyncio_mode = "auto"`, `testpaths = 
 
 | Command | What it runs |
 | --- | --- |
-| `pytest -q` | Full suite (~35 min unsharded; CI shards it 4 ways) |
+| `pytest -q` | Full suite (~35 min unsharded; CI shards it 6 ways) |
 | `pytest -q -m 'not slow'` | Fast local loop — deselects the `slow` marker (tests that spawn the real worker subprocess, seconds each) |
 | `pytest tests/engine -q` | Engine-only tests — plain pytest, no `hass` fixture needed |
 | `pytest tests/ha/test_setup.py -q` | A single test file |
@@ -133,14 +188,16 @@ Test helpers in `tests/conftest.py` worth knowing before writing a new test:
 
 ## Build and check commands
 
-There is no compile step. The commands below are the project's "build": the gates CI
-runs, all of which can be run locally.
+Most of the project has no compile step; the review panel's frontend bundle is the one
+build (`npm --prefix frontend run build`, see "Panel frontend" above). The commands below
+are the project's "build": the gates CI runs, all of which can be run locally.
 
 | Command | Description |
 | --- | --- |
 | `pytest -q` (venv) | Full test suite |
+| `npm --prefix frontend run typecheck && npm --prefix frontend test` | Frontend typecheck and the node:test suites (`frontend/test/*.test.ts`) |
 | `sh ci/musl_gate.sh` | Dependency gate: manifest requirements limited to numpy/scipy, real amd64 install under HA constraints, and an `aarch64-unknown-linux-musl` dry-run resolve (HAOS has no compiler, so only pure wheels are allowed) |
-| `sh ci/export_github.sh dry-run <dir>` | Build the public tree from the export allowlist, leak-scan it, and print the file list |
+| `sh ci/export_github.sh dry-run <dir>` | Build the public tree from the export allowlist (which now includes all of `frontend/`), leak-scan it for tokens, private hostnames, personal home paths, a missing/empty or non-clean panel bundle and any `.map` file, and print the file list |
 | `sh ci/release_check.sh <tag>` | Release gate: tag == `manifest.version`, `hacs.json`, brand icons, README accuracy markers, release notes exist (plus the accuracy-table drift check below) |
 | `python3 -I -S scripts/render_accuracy_table.py --check` | Fail if the README accuracy block drifted from `docs/validation/accuracy-report.json` (`--write` regenerates it) |
 | `python3 scripts/tune_offline.py <subcommand>` | Offline tuning harness — opens a copy of a real buffer read-only and prints measurements; dev-only, assigns no engine constants |
@@ -216,11 +273,12 @@ GitHub; expect code review and merges on GitLab.
 ## CI pipeline
 
 CI is GitLab (`.gitlab-ci.yml`), with two small GitHub Actions workflows on the public
-mirror. Pipelines run for merge requests, version tags (`x.y.z`), and web/scheduled
-triggers — nothing else. All jobs are interruptible except the two release jobs, so a
-newer pipeline on the same ref auto-cancels a superseded one. The heavy validate jobs
-(`hassfest`, `musl-gate`, `pytest`, `export-dry-run`) are skipped on a version tag,
-where only `release-check` and `export-github` run.
+mirror. Pipelines run for merge requests, version tags (`x.y.z`) and betas (`x.y.zbN`),
+and web/scheduled triggers — nothing else. All jobs are interruptible except the two
+release jobs, so a newer pipeline on the same ref auto-cancels a superseded one. The
+heavy validate jobs (`hassfest`, `musl-gate`, `pytest`, `frontend`, `export-dry-run`)
+are skipped on a version tag (a beta included), where only `release-check` and
+`export-github` run.
 
 Stages: `review` → `validate` → `release`.
 
@@ -229,19 +287,22 @@ Stages: `review` → `validate` → `release`.
 | `code-review` | review | MR-only, advisory (`allow_failure: true`). Runs a pinned, checksum-verified LLM review tool over the MR diff and posts the comments back. Credentials come from masked CI variables; every failure path is loud and posts nothing. |
 | `hassfest` | validate | Official `ghcr.io/home-assistant/hassfest` image — Home Assistant's integration validator. |
 | `musl-gate` | validate | `ci/musl_gate.sh` inside the HA 2026.11.1 container image: manifest requirements limited to numpy/scipy, real amd64 install under HA's constraint file, aarch64-musl dry-run resolve. |
-| `pytest` | validate | `python:3.14` image, `parallel: 4` shards via pytest-split (`ci/pytest.sh`), 20 min timeout per shard. Shard balance comes from the committed `ci/.test_durations`. |
+| `pytest` | validate | `python:3.14` image, `parallel: 6` shards via pytest-split (`ci/pytest.sh`), 30 min timeout per shard. Shard balance comes from the committed `ci/.test_durations`. |
 | `pytest-durations` | validate | Manual job that reruns the suite unsplit and uploads a fresh `ci/.test_durations` artifact. Run it after a large change in the suite's shape, then download and commit the file. |
-| `export-dry-run` | validate | `ci/export_github.sh dry-run` — builds and leak-scans the public tree on every non-tag pipeline, so a leak is caught on the branch, not at release time. |
+| `frontend` | validate | `node:26-slim`: `npm ci`, `npm run typecheck`, `npm test`; rebuilds the panel bundle and fails on any drift from the committed bundle (`git diff --exit-code` / untracked-file check) or a leak-pattern hit (D-02). |
+| `export-dry-run` | validate | `ci/export_github.sh dry-run` — builds and leak-scans the public tree (tokens, private hostnames, personal home paths, the panel bundle and any `.map` file) on every non-tag pipeline, so a leak is caught on the branch, not at release time. |
 | `release-check` | validate | Tag pipelines only (`interruptible: false`). `ci/release_check.sh "$CI_COMMIT_TAG"` — the release gate. |
 | `export-github` | release | Tag pipelines only (`interruptible: false`), after `release-check` (and, in a forced run, the other validate jobs). `ci/export_github.sh publish` pushes the public tree and tag to the GitHub mirror. |
 
-`hassfest`, `musl-gate`, `pytest` and `export-dry-run` are **skipped on version tags**
-(see Releasing below): the MR pipeline already ran them on the same tree.
+`hassfest`, `musl-gate`, `pytest`, `frontend` and `export-dry-run` are **skipped on version
+tags** (see Releasing below): the MR pipeline already ran them on the same tree.
 
 On the GitHub mirror, `.github/workflows/validate.yml` runs `hacs/action` and `hassfest`
 on pushes to `main`, PRs, a nightly schedule, and manual dispatch; `release.yml` runs on
-version tags — `hacs/action` + `hassfest`, then the release gate, then creates the
-GitHub Release from `docs/releases/<tag>.md`.
+version tags and beta tags (`x.y.z` and `x.y.zbN`) — `hacs/action` + `hassfest`, then the
+release gate, then creates the GitHub Release from `docs/releases/<tag>.md` as a **draft**,
+asserts its `isPrerelease` value against the tag shape, and only then publishes it. A
+failed check leaves the release a draft, never a wrong public release.
 
 ## Releasing
 
@@ -254,6 +315,12 @@ tag** — the MR pipeline already ran them on the same tree — so the tag pipel
 `release-check` then `export-github`, which publishes to the mirror where the GitHub
 Release workflow takes over. A direct-commit release (no MR pipeline of its own) forces
 the validate jobs back on with `git push -o ci.variable="RELEASE_VALIDATE=1" origin <tag>`.
+
+A **beta** (`x.y.zbN`, for example `0.4.0b1`) goes through the same gate but publishes a
+GitHub pre-release and pushes the tag only — public `main` keeps its stable commit, so
+stable users never see it. The beta step of the runbook
+([docs/releases/RELEASING.md](releases/RELEASING.md), "Beta releases") covers the
+pre-release check, the opt-in switch and the never-delete-a-tag rule.
 
 ## Next steps
 

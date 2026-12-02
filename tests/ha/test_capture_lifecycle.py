@@ -6,6 +6,7 @@ example between preview groups and is the only target rewrite; the Store stays
 bounded without ever dropping a taught example.
 """
 
+import asyncio
 import copy
 from datetime import datetime, timedelta, timezone
 import json
@@ -423,6 +424,95 @@ async def test_record_cap_refuses_when_only_done(
         await _capture(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
     assert full.value.translation_key == "capture_store_full"
     assert json.dumps(_stored_captures(hass_storage), sort_keys=True) == before
+
+
+async def test_record_cap_refusal_leaves_no_preview_decision(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store-full refusal fires before preview registration: no orphaned decision (WR-01)."""
+    only_done = [_record(f"done{i}", "done", "2026-11-20T00:00:00+00:00") for i in range(200)]
+    entry = await _setup(
+        hass, energy_manager, std_prefs, hass_storage, freezer, monkeypatch, seeded=only_done
+    )
+    decisions = entry.runtime_data.learning.review.decisions
+    before = dict(decisions)
+    on_ms, off_ms = _TRUTH.kettle_runs[-1]
+
+    with pytest.raises(ServiceValidationError) as full:
+        await _capture(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
+    assert full.value.translation_key == "capture_store_full"
+    # The refused capture never registered its clean preview: no name decision
+    # persists for a cap_ id that never gets a capture record.
+    assert dict(decisions) == before
+    assert not any(str(key).startswith("cap_") for key in decisions)
+
+
+async def test_concurrent_start_during_window_capture_cannot_orphan_decision(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent capture_start during the window capture's awaits cannot fill
+    the store between the cap pre-check and the append (WR-01).
+
+    The append lock serialises the check→register→append sequence: the start
+    parks on the lock and its own cap check refuses it AFTER the window capture
+    committed, so the store-full refusal can never fire after the window
+    capture's preview registration persisted its review-store decision.
+    """
+    done = [_record(f"done{i}", "done", "2026-11-20T00:00:00+00:00") for i in range(199)]
+    entry = await _setup(
+        hass, energy_manager, std_prefs, hass_storage, freezer, monkeypatch, seeded=done
+    )
+    manager = entry.runtime_data.captures
+    decisions = entry.runtime_data.learning.review.decisions
+    on_ms, off_ms = _TRUTH.kettle_runs[-1]
+
+    fill: list[asyncio.Task[Any]] = []
+    real_insight = manager._async_insight
+
+    async def _fill_during_insight(record: dict[str, Any]) -> None:
+        # A concurrent live capture fills the last free slot while the window
+        # capture is between its cap pre-check and its append.
+        if not fill:
+            fill.append(
+                asyncio.create_task(
+                    manager.async_start(
+                        label="run", target_type="new_device", target="Toaster"
+                    )
+                )
+            )
+            # Let the start run up to the append lock (or, without the lock, all
+            # the way through its append) before the window capture continues.
+            await asyncio.sleep(0)
+        await real_insight(record)
+
+    monkeypatch.setattr(manager, "_async_insight", _fill_during_insight)
+
+    res = await _capture(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
+    assert fill, "the concurrent start never ran"
+    # The start lost the race for the last slot and was refused by its OWN cap
+    # check, after the window capture committed.
+    with pytest.raises(ServiceValidationError) as full:
+        await fill[0]
+    assert full.value.translation_key == "capture_store_full"
+
+    # The window capture committed, so its registered decision is no orphan.
+    records = _stored_captures(hass_storage)
+    assert len(records) == 200
+    assert res["capture_id"] in {r["capture_id"] for r in records}
+    cap_ids = [str(key) for key in decisions if str(key).startswith("cap_")]
+    assert cap_ids, "the clean window capture registered its preview decision"
+    record_targets = {str(r.get("target_id")) for r in records}
+    assert all(cap_id in record_targets for cap_id in cap_ids)
 
 
 async def test_record_cap_enforced_on_live_start(

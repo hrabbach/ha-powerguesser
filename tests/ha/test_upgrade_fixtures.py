@@ -1,0 +1,672 @@
+"""SC1: stored data written by released code loads unchanged on this tree.
+
+Plan 12-02 (D-09, D-10). The fixtures under ``tests/fixtures/upgrade/<tag>/``
+were produced by running each released tag's own code (see
+``tests/fixtures/upgrade/README.md``); this module loads them into this tree and
+proves that candidates, devices, energy totals and captures survive, that the
+panel answers over the old data, and that the only recorded differences are the
+evidence recompute (11 D-08) and a capture still open at the restart (08 D-08).
+
+Task 1 covers 0.3.1 (the release the beta upgrades from, plan 12-04); Task 2
+extends the parametrisation to 0.2.0, 0.2.2 and 0.2.3.
+"""
+
+from __future__ import annotations
+
+import copy
+import gzip
+import hashlib
+import json
+import re
+import shutil
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from homeassistant.components import frontend
+from homeassistant.components.energy.data import EnergyManager
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import restore_state as rs
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry
+
+from custom_components.powerguesser import panel_api
+from custom_components.powerguesser.capture import _iso_to_ms
+from custom_components.powerguesser.const import (
+    BUFFER_DIR,
+    BUFFER_FILE,
+    CANDIDATES_STORE_KEY,
+    CAPTURES_STORE_KEY,
+    DOMAIN,
+)
+from custom_components.powerguesser.engine.capture.config import DEFAULT_CONFIG
+from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
+from tests.conftest import async_set_power
+
+FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "upgrade"
+
+# The four stored shapes of the six releases (research Pattern 7).
+TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1"]
+
+# git rev-parse <tag>^{commit} - recorded in meta.json and asserted here.
+COMMITS = {
+    "0.2.0": "9c20e7f8abe8b12cf1e7b0094f1b32fa4d993420",
+    "0.2.2": "f7b65e36301b876fb3328b8e21428e999be9d1f0",
+    "0.2.3": "4b1b2c5d2b8b1f1928907589dd7292449a4a6ee9",
+    "0.3.1": "fbce4a28d06c98dd56f1bec7bc64eee17ebbf3c9",
+}
+
+# The SHA-256 the four fixtures recorded for the generator that produced them.
+# The generator file has since gained the buffer-copy verification (IN-08), so its
+# live hash is no longer this value; the constant is kept so the fixtures are still
+# pinned to one known generator and the four are proven to share it (the plan's
+# "the four generator_sha256 values are one value"). Regenerating a fixture with
+# the current generator updates its meta.json to the new hash and this constant.
+_FIXTURE_GENERATOR_SHA256 = (
+    "5f72f71e05c2a0eec69961a2387f70b051a03e51eb0f7ddbd8574ab832aa42a1"
+)
+
+# Tags whose released code writes evidence (0.2.0 has none).
+EVIDENCE_TAGS = ("0.2.2", "0.2.3", "0.3.1")
+
+# Recorded key paths this tree adds to a store, per tag (D-10 additive keys).
+# The captures store, the two capture keys of the learning store and the
+# per-attempt record arrive with this tree; 0.3.0/0.3.1 already wrote them.
+ADDED_KEYS: dict[str, set[tuple[str, ...]]] = {
+    "0.2.0": {
+        ("powerguesser.captures",),
+        ("powerguesser.learning", "data", "capture_verdicts"),
+        ("powerguesser.learning", "data", "captures_left_out_run"),
+        ("powerguesser.learning", "data", "last_attempt"),
+    },
+    "0.2.2": {
+        ("powerguesser.captures",),
+        ("powerguesser.learning", "data", "capture_verdicts"),
+        ("powerguesser.learning", "data", "captures_left_out_run"),
+    },
+    "0.2.3": {
+        ("powerguesser.learning", "data", "capture_verdicts"),
+        ("powerguesser.learning", "data", "captures_left_out_run"),
+    },
+    "0.3.1": set(),
+}
+
+GRID_S = 30
+SOURCE_ENTITIES = (
+    "sensor.grid_power",
+    "sensor.solar_power",
+    "sensor.battery_power",
+    "sensor.washer_power",
+)
+
+
+def _load(tag: str, name: str) -> Any:
+    return json.loads((FIXTURE_ROOT / tag / name).read_text(encoding="utf-8"))
+
+
+def _pin_grid(entry: Any, grid_s: int = GRID_S) -> None:
+    enabled, disabled = gate(float(grid_s), False)
+    entry.runtime_data.profile_coordinator.async_set_updated_data(
+        ProfileSnapshot(
+            sources={},
+            effective_s=float(grid_s),
+            assumed=False,
+            enabled=enabled,
+            disabled=disabled,
+        )
+    )
+
+
+async def _force_saves(hass: HomeAssistant, entry: Any) -> None:
+    """Flush every store this tree keeps (delayed saves included)."""
+    hub = entry.runtime_data
+    writer = getattr(hub, "writer", None)
+    if writer is not None and hasattr(writer, "async_flush"):
+        await writer.async_flush()
+    devices = getattr(hub, "devices", None)
+    if devices is not None and hasattr(devices, "async_flush"):
+        await devices.async_flush()
+    captures = getattr(hub, "captures", None)
+    if captures is not None and hasattr(captures, "_async_save"):
+        await captures._async_save()
+    learning = getattr(hub, "learning", None)
+    if learning is not None and hasattr(learning, "_build_learning_store_data"):
+        await learning._learning_store.async_save(
+            learning._build_learning_store_data()
+        )
+    store = getattr(hub, "_profile_store", None)
+    builder = getattr(hub, "_profile_store_data", None)
+    if store is not None and builder is not None:
+        await store.async_save(builder())
+    await hass.async_block_till_done()
+
+
+def _install_fixture(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    tag: str,
+) -> None:
+    """Seed every recorded store, the buffer and the restore cache."""
+    stores = _load(tag, "stores.json")
+    for key, value in stores.items():
+        hass_storage[key] = copy.deepcopy(value)
+
+    buffer_dir = Path(hass.config.path(BUFFER_DIR))
+    buffer_dir.mkdir(parents=True, exist_ok=True)
+    with gzip.open(FIXTURE_ROOT / tag / "buffer.sqlite.gz", "rb") as src, open(
+        hass.config.path(BUFFER_DIR, BUFFER_FILE), "wb"
+    ) as dst:
+        shutil.copyfileobj(src, dst)
+
+
+def _add_entry(
+    hass: HomeAssistant, tag: str
+) -> MockConfigEntry:
+    entry_data = _load(tag, "entry.json")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        entry_id=entry_data["entry_id"],
+        title=entry_data["title"],
+        unique_id=entry_data["unique_id"],
+        data=entry_data["data"],
+        options=entry_data["options"],
+        version=entry_data["version"],
+        minor_version=entry_data["minor_version"],
+        subentries_data=[
+            {
+                "subentry_id": sub["subentry_id"],
+                "subentry_type": sub["subentry_type"],
+                "title": sub["title"],
+                "unique_id": sub["unique_id"],
+                "data": sub["data"],
+            }
+            for sub in entry_data["subentries"]
+        ],
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+def _pre_create_entities(
+    hass: HomeAssistant, entry: Any, tag: str
+) -> None:
+    """Pre-create the recorded entity-registry rows for the entry."""
+    registry = er.async_get(hass)
+    for row in _load(tag, "entities.json"):
+        reg_entry = registry.async_get_or_create(
+            domain=row["domain"],
+            platform=row["platform"],
+            unique_id=row["unique_id"],
+            config_entry=entry,
+            config_subentry_id=row["config_subentry_id"],
+        )
+        if reg_entry.entity_id != row["entity_id"]:
+            registry.async_update_entity(
+                reg_entry.entity_id, new_entity_id=row["entity_id"]
+            )
+
+
+def _load_restore_cache(hass: HomeAssistant, tag: str) -> None:
+    payload = _load(tag, "restore_state.json")["states"]
+    # Drop the recorded registry ids: they belong to the generating install.
+    # Without the key the helper re-derives it from the entity_id, which is what
+    # the pre-created registry rows in this run provide.
+    rs.async_get(hass)._async_load_stored_states(
+        [
+            {k: v for k, v in item.items() if k != "entity_registry_id"}
+            for item in payload
+        ]
+    )
+
+
+def _is_excluded(path: tuple[str, ...], tag: str) -> bool:
+    """Evidence (D-10) and the swept capture are not recorded diffs."""
+    if len(path) >= 3 and path[0] == "powerguesser.learning" and path[1] == "data":
+        if path[2] in ("device_evidence", "evidence_failures"):
+            return True
+    if path[0] == "powerguesser.candidates" and "evidence" in path:
+        return True
+    # The capture still open at the restart closes as interrupted (08 D-08);
+    # exactly these five fields change and no other capture record moves.
+    index = _open_capture_index(tag)
+    if (
+        index is not None
+        and len(path) == 5
+        and path[:4] == (CAPTURES_STORE_KEY, "data", "captures", str(index))
+    ):
+        return path[4] in SWEEP_FIELDS
+    return False
+
+
+SWEEP_FIELDS = (
+    "state",
+    "reason_code",
+    "gap_flagged",
+    "resolved_at",
+    "holdout_window_ms",
+)
+
+_OPEN_INDEX: dict[str, int | None] = {}
+
+
+def _open_capture_index(tag: str) -> int | None:
+    if tag not in _OPEN_INDEX:
+        store = _load(tag, "stores.json").get(CAPTURES_STORE_KEY)
+        records = store["data"]["captures"] if store else []
+        _OPEN_INDEX[tag] = next(
+            (
+                i
+                for i, rec in enumerate(records)
+                if rec.get("state") in ("recording", "resolving")
+            ),
+            None,
+        )
+    return _OPEN_INDEX[tag]
+
+
+def _walk(
+    expected: Any,
+    actual: Any,
+    path: tuple[str, ...],
+    diffs: list[tuple[tuple[str, ...], Any, Any]],
+    extras: list[tuple[str, ...]],
+) -> None:
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            diffs.append((path, expected, actual))
+            return
+        for key, value in expected.items():
+            if key not in actual:
+                diffs.append((path + (str(key),), value, "<missing>"))
+            else:
+                _walk(value, actual[key], path + (str(key),), diffs, extras)
+        for key in actual:
+            if key not in expected:
+                extras.append(path + (str(key),))
+        return
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            diffs.append((path, expected, actual))
+            return
+        if len(expected) != len(actual):
+            diffs.append((path + ("<len>",), len(expected), len(actual)))
+        for index, value in enumerate(expected):
+            if index < len(actual):
+                _walk(value, actual[index], path + (str(index),), diffs, extras)
+        return
+    if expected != actual:
+        diffs.append((path, expected, actual))
+
+
+def _compare(tag: str, expected: dict[str, Any], actual: dict[str, Any]) -> None:
+    diffs: list[tuple[tuple[str, ...], Any, Any]] = []
+    extras: list[tuple[str, ...]] = []
+    _walk(expected, actual, (), diffs, extras)
+    real_diffs = [d for d in diffs if not _is_excluded(d[0], tag)]
+    real_extras = sorted(e for e in extras if not _is_excluded(e, tag))
+    assert not real_diffs, "recorded keys changed:\n" + "\n".join(
+        f"  {'.'.join(p)}: recorded={e!r} now={a!r}" for p, e, a in real_diffs
+    )
+    assert real_extras == sorted(ADDED_KEYS[tag]), (
+        "unexpected added keys:\n" + "\n".join("  " + ".".join(p) for p in real_extras)
+    )
+
+
+async def _setup_fixture(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    tag: str,
+) -> Any:
+    meta = _load(tag, "meta.json")
+    freezer.move_to(datetime.fromisoformat(meta["time"]))
+    energy_manager.data = copy.deepcopy(std_prefs)
+    for entity_id in SOURCE_ENTITIES:
+        async_set_power(hass, entity_id, "unavailable")
+
+    _install_fixture(hass, hass_storage, tag)
+    entry = _add_entry(hass, tag)
+    _pre_create_entities(hass, entry, tag)
+    _load_restore_cache(hass, tag)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    _pin_grid(entry)
+    await hass.async_block_till_done()
+    return entry
+
+
+@pytest.mark.parametrize("tag", TAGS)
+async def test_old_data_loads_unchanged(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    tag: str,
+) -> None:
+    """Every recorded key survives; only evidence and the open capture change."""
+    meta = _load(tag, "meta.json")
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+
+    # (0) the normal setup: the source model is not fatal.
+    assert entry.runtime_data.model.fatal is False
+
+    # (1) provenance. The generator's recorded hash is asserted by the constant
+    # (not by hashing the live file): the generator has evolved since the fixtures
+    # were produced, so only the recorded value can be checked.
+    assert meta["manifest_version"] == tag
+    assert meta["commit"] == COMMITS[tag]
+    assert meta["generator_sha256"] == _FIXTURE_GENERATOR_SHA256
+
+    # (2a) the open capture: exactly the five writes of the restart sweep.
+    recorded_store = _load(tag, "stores.json")
+    if CAPTURES_STORE_KEY in recorded_store:
+        recorded = recorded_store[CAPTURES_STORE_KEY]["data"]["captures"]
+        now = hass_storage[CAPTURES_STORE_KEY]["data"]["captures"]
+        open_id = next(
+            rec["capture_id"]
+            for rec in recorded
+            if rec["state"] in ("recording", "resolving")
+        )
+        recorded_open = next(r for r in recorded if r["capture_id"] == open_id)
+        swept = next(r for r in now if r["capture_id"] == open_id)
+        press_start_ms = _iso_to_ms(recorded_open["press_start_ts"])
+        assert press_start_ms is not None
+        assert swept["state"] == "interrupted"
+        assert swept["reason_code"] == "restart"
+        assert swept["gap_flagged"] is True
+        assert swept["resolved_at"] == meta["time"]
+        assert swept["holdout_window_ms"] == [
+            press_start_ms,
+            press_start_ms + DEFAULT_CONFIG.live_max_open_s * 1000,
+        ]
+        for key, value in recorded_open.items():
+            if key in SWEEP_FIELDS:
+                continue
+            assert swept[key] == value, key
+
+    # (2b) a forced save of every manager, then the recorded-key comparison.
+    await _force_saves(hass, entry)
+    _compare(tag, _load(tag, "stores.json"), {
+        key: value
+        for key, value in hass_storage.items()
+        if key.startswith("powerguesser.")
+    })
+
+    # (3) entity ids, unique ids and the energy total.
+    registry = er.async_get(hass)
+    for row in _load(tag, "entities.json"):
+        reg_entry = registry.async_get(row["entity_id"])
+        assert reg_entry is not None, row["entity_id"]
+        assert reg_entry.unique_id == row["unique_id"], row["entity_id"]
+    own = er.async_entries_for_config_entry(registry, entry.entry_id)
+    assert [e.entity_id for e in own if e.entity_id.endswith("_2")] == []
+    energy_eid = meta["energy_entity"]
+    recorded_energy = next(
+        r for r in _load(tag, "entities.json") if r["entity_id"] == energy_eid
+    )
+    assert energy_eid.endswith("_2") is False
+    energy_state = hass.states.get(energy_eid)
+    assert energy_state is not None
+    assert float(energy_state.state) == pytest.approx(
+        float(recorded_energy["state"]), abs=1e-6
+    )
+
+
+# --------------------------------------------------------------------------
+# the four shapes are the four the research names, and each one is the shape
+# its own tag wrote (so a fixture from the wrong code cannot pass)
+# --------------------------------------------------------------------------
+
+
+def test_fixture_folders_are_the_four_shapes() -> None:
+    """The committed folders are exactly the four stored shapes."""
+    folders = sorted(p.name for p in FIXTURE_ROOT.iterdir() if p.is_dir())
+    assert folders == sorted(TAGS)
+
+
+def test_fixtures_share_one_generator() -> None:
+    """All four fixtures record the same generator SHA-256 (one generator made
+    them, and none was regenerated with a different one)."""
+    recorded = {_load(tag, "meta.json")["generator_sha256"] for tag in TAGS}
+    assert recorded == {_FIXTURE_GENERATOR_SHA256}
+
+
+def test_fixture_shapes_are_what_the_tag_wrote() -> None:
+    """0.2.0 has no evidence and no captures store; 0.2.2 has evidence v1 and
+    no captures store; 0.2.3 and 0.3.1 have a captures store."""
+    for tag in TAGS:
+        stores = _load(tag, "stores.json")
+        candidates = stores[CANDIDATES_STORE_KEY]["data"]["candidates"]
+        assert candidates, tag
+        if tag == "0.2.0":
+            assert all("evidence" not in c for c in candidates), tag
+            assert CAPTURES_STORE_KEY not in stores, tag
+        elif tag == "0.2.2":
+            assert all(c["evidence"]["v"] == 1 for c in candidates), tag
+            assert CAPTURES_STORE_KEY not in stores, tag
+        else:
+            assert all(c["evidence"]["v"] == 1 for c in candidates), tag
+            assert CAPTURES_STORE_KEY in stores, tag
+
+
+@pytest.mark.parametrize("tag", EVIDENCE_TAGS)
+@pytest.mark.evidence_enabled
+async def test_evidence_recompute_changes_evidence_only(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    inprocess_worker: None,
+    tag: str,
+) -> None:
+    """The one recompute (11 D-08) rewrites every evidence block to this tree's
+    version and changes nothing else; a second setup starts no further run."""
+    from custom_components.powerguesser.engine.learning.evidence import (
+        EVIDENCE_VERSION,
+    )
+
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    learning = entry.runtime_data.learning
+    task = getattr(learning, "run_task", None)
+    if task is not None:
+        await task
+    await hass.async_block_till_done()
+
+    await _force_saves(hass, entry)
+    _compare(
+        tag,
+        _load(tag, "stores.json"),
+        {
+            key: value
+            for key, value in hass_storage.items()
+            if key.startswith("powerguesser.")
+        },
+    )
+
+    candidates = hass_storage[CANDIDATES_STORE_KEY]["data"]["candidates"]
+    assert candidates
+    decisions = hass_storage["powerguesser.review"]["data"]["decisions"]
+    # Owned (confirmed to a device), merged or dismissed signatures are no longer
+    # Review targets; their stale block is not recomputed and the panel reads the
+    # device evidence instead.
+    hidden = {
+        signature_id
+        for signature_id, decision in decisions.items()
+        if decision.get("device_uuid") is not None
+        or decision.get("status") in ("merged", "dismissed")
+    }
+    for candidate in candidates:
+        signature_id = candidate["signature_id"]
+        if signature_id in hidden:
+            continue
+        assert candidate["evidence"]["v"] == EVIDENCE_VERSION, signature_id
+
+    # The confirmed device's own evidence was computed for its active version.
+    device_uuid = _load(tag, "meta.json")["device_uuid"]
+    learning_data = hass_storage["powerguesser.learning"]["data"]
+    device_evidence = learning_data.get("device_evidence") or {}
+    assert device_uuid in device_evidence, sorted(device_evidence)
+    assert device_evidence[device_uuid]["v"] == EVIDENCE_VERSION
+
+    evidence_before = json.dumps(
+        [c.get("evidence") for c in candidates], sort_keys=True
+    )
+    device_evidence_before = json.dumps(
+        learning_data.get("device_evidence"), sort_keys=True
+    )
+
+    # A second setup finds no target and starts nothing.
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    entry = hass.config_entries.async_get_entry(entry.entry_id)
+    assert entry is not None
+    assert getattr(entry.runtime_data.learning, "run_task", None) is None
+    await _force_saves(hass, entry)
+    after = hass_storage[CANDIDATES_STORE_KEY]["data"]["candidates"]
+    assert json.dumps([c.get("evidence") for c in after], sort_keys=True) == (
+        evidence_before
+    )
+    assert json.dumps(
+        hass_storage["powerguesser.learning"]["data"].get("device_evidence"),
+        sort_keys=True,
+    ) == device_evidence_before
+
+
+@pytest.mark.parametrize("tag", TAGS)
+async def test_panel_answers_over_old_data(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    hass_ws_client: Any,
+    tag: str,
+) -> None:
+    """The panel is registered and the admin commands answer over the old data."""
+    # Connect before the clock freezes: a frozen clock earlier than the access
+    # token's `iat` makes the JWT look immature and the handshake fail.
+    ws = await hass_ws_client(hass)
+    await _setup_fixture(hass, hass_storage, energy_manager, std_prefs, freezer, tag)
+
+    panels = hass.data[frontend.DATA_PANELS]
+    panel = panels[panel_api.PANEL_URL_PATH]
+    assert panel.require_admin is True
+
+    bundle = panel_api.BUNDLE_PATH.read_bytes()
+    expected_hash = hashlib.sha256(bundle).hexdigest()[: panel_api.HASH_LEN]
+
+    await ws.send_json({"id": 1, "type": "powerguesser/info"})
+    info = await ws.receive_json()
+    assert info["success"], info
+    assert info["result"]["bundle_hash"] == expected_hash
+
+    await ws.send_json({"id": 2, "type": "powerguesser/review/list"})
+    review = await ws.receive_json()
+    assert review["success"], review
+    listed = {
+        row.get("signature_id") or row.get("id")
+        for row in review["result"]["candidates"]
+    }
+    assert "sig-heater" in listed  # undecided
+    assert "sig-toaster" in listed  # named
+
+    await ws.send_json({"id": 3, "type": "powerguesser/devices/list"})
+    devices = await ws.receive_json()
+    assert devices["success"], devices
+    assert len(devices["result"]["devices"]) == 1
+
+    await ws.send_json({"id": 4, "type": "powerguesser/capture/state"})
+    capture = await ws.receive_json()
+    assert capture["success"], capture
+
+
+# --------------------------------------------------------------------------
+# (5) no machine path and no secret path in any committed fixture file
+# --------------------------------------------------------------------------
+
+POSIX_PATH = re.compile(r"(?<![A-Za-z0-9.:/_-])/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+")
+DRIVE_PATH = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]{1,2}[A-Za-z0-9._-]+")
+LEAD_ROOT = re.compile(
+    rb"(?<![A-Za-z0-9.])/(tmp|home|Users|root|mnt|builds|var|opt|workspace)/"
+)
+PYTEST_TMP = re.compile(rb"pytest-of-|pytest-\d")
+
+
+def _scan(text: str) -> list[str]:
+    findings = []
+    for match in POSIX_PATH.finditer(text):
+        findings.append(match.group(0))
+    for match in DRIVE_PATH.finditer(text):
+        findings.append(match.group(0))
+    return findings
+
+
+def _buffer_texts(path: Path) -> list[str]:
+    import sqlite3
+    import tempfile
+
+    with gzip.open(path, "rb") as src:
+        data = src.read()
+    with tempfile.NamedTemporaryFile(suffix=".sqlite") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        conn = sqlite3.connect(tmp.name)
+        try:
+            table_names = [
+                row[0]
+                for row in conn.execute(
+                    "select name from sqlite_master where type='table'"
+                )
+            ]
+            texts: list[str] = []
+            for table in table_names:
+                for row in conn.execute(f"select * from {table}"):
+                    for value in row:
+                        if isinstance(value, str):
+                            texts.append(value)
+            return texts
+        finally:
+            conn.close()
+
+
+@pytest.mark.parametrize("tag", TAGS)
+def test_fixture_files_hold_no_machine_path(tag: str) -> None:
+    """No fixture file carries a machine path (T-12-10)."""
+    folder = FIXTURE_ROOT / tag
+    findings: list[str] = []
+    for path in sorted(folder.iterdir()):
+        if path.name == "buffer.sqlite.gz":
+            texts = _buffer_texts(path)
+        else:
+            raw = path.read_bytes()
+            texts = [raw.decode("utf-8", "replace")]
+        for text in texts:
+            findings.extend(_scan(text))
+        raw = path.read_bytes()
+        for match in LEAD_ROOT.finditer(raw):
+            findings.append(f"{path.name}: root {match.group(0)!r}")
+        for match in PYTEST_TMP.finditer(raw):
+            findings.append(f"{path.name}: {match.group(0)!r}")
+    assert findings == [], findings
+
+    # The same function reports planted paths and spares an URL and an entity id.
+    probes = [
+        "/" + "tmp" + "/pg-one/two",
+        "C:" + "\\" + "Users" + "\\" + "someone" + "\\" + "x",
+    ]
+    for probe in probes:
+        assert _scan(probe), probe
+    assert _scan("http://llm.test/v1") == []
+    assert _scan("sensor.grid_power") == []

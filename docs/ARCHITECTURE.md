@@ -138,8 +138,6 @@ resulting report feeds `DeviceValidationSensor` and the accuracy table. A live d
 sessions are tracked as extra buffer channels (`KIND_SESSION`) and, for candidate targets,
 subtracted live from the remainder exactly once (hub.py).
 
-### 5. Guided capture (admin actions)
-
 ### 5. Guided capture
 
 Guided capture teaches PowerGuesser one real device run without waiting for a learning pass. It is
@@ -252,9 +250,13 @@ as `validation.last_superseded_proposal`) and Accept appends a version that roll
 | `ValidationManager` | `custom_components/powerguesser/validation.py` | Shadow/validation stores and the `run_validation` holdout pipeline. |
 | `DeviceRuntime` | `custom_components/powerguesser/devices.py` | Confirmed-device records, online-detector wiring, and per-device sensor state. |
 | `ConsentStore` | `custom_components/powerguesser/consent.py` | Persisted, destination-bound LLM consent records. |
-| `review_actions` | `custom_components/powerguesser/review_actions.py` | Shared review backend for the options flow (and the later panel): confirm / rename / dismiss / merge for candidates and devices with typed errors, plus `evidence_view` and `evidence_text`. |
-| `build_evidence` / evidence statistics | `custom_components/powerguesser/engine/learning/evidence.py` | HA-free per-candidate evidence: recent occurrences, rhythm, power/energy profile and heuristic hints. Pure, so the flow, the worker stage and the later panel reuse it. |
-| `CaptureManager` | `custom_components/powerguesser/capture.py` | Guided-capture Store (`powerguesser.captures`), the seven admin services, read-time preview candidates, capture priors and anchors for reconciliation, and the orphan Repairs issue. |
+| `review_actions` | `custom_components/powerguesser/review_actions.py` | Shared review backend for the options flow and the panel, including the expect-token stale-candidate guard: confirm / rename / dismiss / merge for candidates and devices with typed errors, plus `evidence_view` and `evidence_text`. |
+| `panel_api` | `custom_components/powerguesser/panel_api.py` | The panel's admin-gated websocket commands (`powerguesser/*`) across every family — `review/*` (list, candidate, confirm, rename, dismiss, merge), `traces`, `compare`, `capture/*` (state, start, stop, cancel, trace, delete, reassign, residual, preview, create), `devices/*` (list, detail, report) — plus panel registration, the single-file static bundle route and the content-hash cache busting. |
+| `panel_views` | `custom_components/powerguesser/panel_views.py` | Pure payload shapers for the panel: `evidence_payload`, `candidate_row`, `compare_side`/`compare_diff`, `device_row`/`device_detail`, `report_view`, `capture_view`/`preview_view`. They build new dicts from fixed key lists, so no entity id, channel number or signature id leaks, and every figure is null (never a coerced 0) when it is not a measured value. |
+| Panel frontend | `frontend/` (Lit source) → `custom_components/powerguesser/panel/powerguesser-panel.js` (committed bundle) | The panel UI: a Review / Capture / Devices tab strip (D-14) over `pg-*` Lit elements — power-trace tiles and overlay, the weekday-by-hour heatmap, the median-trace compare view, the residual chart with the armed window selection, the capture preview/Create flow and the devices/validation/drift views — with the `--pg-*` theme tokens, the en/de string tables and the display formatters that mirror the options flow. |
+| `build_evidence` / evidence statistics | `custom_components/powerguesser/engine/learning/evidence.py` | HA-free per-candidate evidence: recent occurrences, rhythm, power/energy profile, heuristic hints and, at `EVIDENCE_VERSION` 2, the `heat` block (7 x 24 wall-clock run counts in the HA time zone, bucketed by `zoneinfo`, `None` without a usable zone — never a UTC fallback). Pure, so the flow, the worker stage and the panel reuse it. |
+| `CaptureManager` | `custom_components/powerguesser/capture.py` | Guided-capture Store (`powerguesser.captures`), the seven admin services, read-time preview candidates, capture priors and anchors for reconciliation, and the orphan Repairs issue. The drawn-window flow shares one read-only `_snap_job` between the dry-run preview (`async_preview_window`, which writes nothing) and the commit (`async_capture_window` with the `expect` re-snap guard: a differing authoritative re-snap raises `CaptureResnapped` before the first write). |
+| `engine/trace.py` | `custom_components/powerguesser/engine/trace.py` | HA-free trace/residual reads: `minmax_buckets` (min/max pairs in time order, so a one-sample spike survives and an all-missing bucket is a gap), `run_window`, `read_trace`/`read_run` (one occurrence through the learner's residual), `align_stats` (per-sample median/p10/p90 across rise-aligned runs for the compare view) and `read_residual` (the day-chunked min/max residual for the chart, equal to one unchunked read). |
 | capture engine | `custom_components/powerguesser/engine/capture/` | HA-free capture snap (window, snap, preview, similar, earlier_runs, replay_check, exclusion, constants/config): retro/live window validation, the residual snap, the D-02 preview fit, the D-11 similarity/near-twin scoring, the D-12 earlier-runs replay, the D-04 read-only replay check and the D-05 holdout exclusion. |
 | Capture surfaces | `custom_components/powerguesser/sensor.py`, `button.py`, `select.py`, `text.py` | Hub capture entities (status enum sensor, Start/Stop buttons, target-kind select, label text) over one `CaptureManager` dispatcher signal (CAP-07). |
 | Capture insight & examples | `custom_components/powerguesser/engine/capture/similar.py`, `engine/capture/earlier_runs.py`, `engine/learning/examples.py` | HA-free settle-time similarity/near-twin (`similar`), the bounded earlier-runs replay (`earlier_runs`) and the labelled-example selection/trim block the learning request carries (CAP-10/11/12). |
@@ -265,11 +267,14 @@ as `validation.last_superseded_proposal`) and Accept appends a version that roll
 custom_components/powerguesser/        Home Assistant integration package
 ├── __init__.py                        Setup/unload, admin services (learn, preview_learning_payload, run_validation, capture_window/start/stop/cancel/list/delete/reassign)
 ├── config_flow.py                     Config/options flow and device subentries
+├── panel_api.py                       Panel websocket commands, registration, static bundle route
+├── panel/powerguesser-panel.js        The committed review-panel bundle (built from frontend/)
 ├── hub.py, buffer_writer.py           Runtime coordinator and buffer write path
 ├── learning.py, validation.py         Supervisors for the worker subprocess pipelines
 ├── capture.py                         Guided capture: captures Store, admin services, previews
 ├── devices.py, review_store.py        Confirmed devices and candidate review state
 ├── review_actions.py                  Shared review backend (confirm/rename/dismiss/merge, evidence view)
+├── panel_views.py                     Pure panel payload shapers (evidence, compare, devices, report, capture)
 ├── llm_client.py, consent.py          LLM transport and consent (learning phase only)
 ├── sensor.py, button.py, select.py, text.py  Entity platforms
 ├── repairs.py, issues.py              Repairs issue reconciliation
@@ -278,6 +283,7 @@ custom_components/powerguesser/        Home Assistant integration package
     ├── buffer.py, reader.py, coverage.py   SQLite storage, reads/resampling, coverage math
     ├── prefs.py, model.py, hierarchy.py    Energy-prefs → SourceModel, device hierarchy
     ├── settle.py, intervals.py             Alignment and sample-interval profiling
+    ├── trace.py                            Min/max trace buckets, run alignment stats, residual reads
     ├── compute.py, selfcheck.py, phases.py Snapshot math, plausibility, phase checks
     ├── llm_wire.py                         LLM wire formats and probe strategy (pure)
     ├── worker_entry.py                     Standalone subprocess entrypoint
@@ -293,6 +299,9 @@ tests/                Test suites mirroring the layer split
 └── scripts/          Test tooling
 
 ci/                   Release and CI helper scripts (driven by .gitlab-ci.yml)
+frontend/             Review panel source (Lit + TypeScript). Published in the public
+                      tree (D-04); the built bundle under custom_components/
+                      powerguesser/panel/ is what Home Assistant loads
 docs/                 Release notes and release-process documentation
 scripts/              Developer helper scripts
 ```

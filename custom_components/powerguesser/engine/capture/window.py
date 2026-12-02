@@ -13,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..learning.episodes import MAX_PAIR_S
-from ..reader import load_gross_layout, open_readonly, read_range
+from ..reader import gross_bounds, load_gross_layout, open_readonly, read_range
 from .config import DEFAULT_CONFIG, CaptureConfig
 
 # Every refusal code a retroactive window can raise (SC1). The admin service maps
@@ -160,25 +160,15 @@ def resolve_window(
             raise CaptureRefused("outside_buffer", {"buffer_start": "", "buffer_end": ""})
 
         gross_channels = list(roles)
-        all_solar = all(roles[ch] == "solar" for ch in gross_channels)
-        chosen = (
-            gross_channels
-            if all_solar
-            else [ch for ch in gross_channels if roles[ch] != "solar"]
-        )
-        gap_channels = [ch for ch in chosen if roles[ch] != "solar"]
+        # The gap scan keeps its own channel list (the non-solar gross channels);
+        # the buffer bounds come from the shared reader rule (reader.gross_bounds)
+        # so the panel's aged-trace check and this refusal agree on the edges.
+        gap_channels = [ch for ch in gross_channels if roles[ch] != "solar"]
 
-        first_ms: int | None = None
-        last_ms: int | None = None
-        for ch in chosen:
-            row = conn.execute(
-                "SELECT MIN(ts), MAX(ts) FROM samples WHERE ch = ?", (ch,)
-            ).fetchone()
-            if row and row[0] is not None:
-                first_ms = row[0] if first_ms is None else min(first_ms, row[0])
-                last_ms = row[1] if last_ms is None else max(last_ms, row[1])
-        if first_ms is None or last_ms is None:
+        bounds = gross_bounds(conn)
+        if bounds is None:
             raise CaptureRefused("outside_buffer", {"buffer_start": "", "buffer_end": ""})
+        first_ms, last_ms = bounds
         if start_ms < first_ms or end_ms > last_ms + grid_ms:
             raise CaptureRefused(
                 "outside_buffer",

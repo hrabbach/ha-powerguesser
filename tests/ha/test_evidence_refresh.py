@@ -28,6 +28,7 @@ from custom_components.powerguesser.const import (
     LEARNING_STORE_KEY,
     LEARNING_STORES_VERSION,
 )
+from custom_components.powerguesser.engine.learning.evidence import EVIDENCE_VERSION
 from custom_components.powerguesser.learning import (
     LearningStageError,
     LearningSupervisor,
@@ -68,7 +69,7 @@ def _evidence_map(
     ts = computed_at or dt_util.utcnow().isoformat()
     return {
         str(sig): {
-            "v": 1,
+            "v": EVIDENCE_VERSION,
             "computed_at": ts,
             "source": source,
             "window": {
@@ -239,7 +240,7 @@ async def test_upgrade_candidates_gain_evidence_without_llm(
         for cand in visible:
             evidence = cand.get("evidence")
             assert isinstance(evidence, dict)
-            assert evidence["v"] == 1
+            assert evidence["v"] == EVIDENCE_VERSION
             assert evidence["source"] == "refresh"
 
         stored = await new_supervisor._candidates_store.async_load()
@@ -687,16 +688,16 @@ async def test_merge_does_not_clobber_good_candidate_evidence(
     entry = await _setup_env(hass, energy_manager, std_prefs)
     supervisor = entry.runtime_data.learning
     cands = await _seed_evidence_less(supervisor)
-    good = {"v": 1, "source": "refresh", "n_runs": 4}
+    good = {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 4}
     cands[0]["evidence"] = good
 
     await supervisor._merge_evidence(
-        {"sig-kettle": {"v": 1, "source": "refresh", "n_runs": 0}}, ()
+        {"sig-kettle": {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 0}}, ()
     )
     assert supervisor.candidates[0]["evidence"] is good
     assert supervisor.candidates[0]["evidence"]["n_runs"] == 4
 
-    fresh = {"v": 1, "source": "refresh", "n_runs": 7}
+    fresh = {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 7}
     await supervisor._merge_evidence({"sig-kettle": fresh}, ())
     assert supervisor.candidates[0]["evidence"]["n_runs"] == 7
 
@@ -705,14 +706,18 @@ async def test_merge_does_not_clobber_good_candidate_evidence(
     # without bound (MR !17 notes 4917/4922).
     supervisor.candidates[0]["evidence"] = {"v": 0, "source": "refresh", "n_runs": 4}
     await supervisor._merge_evidence(
-        {"sig-kettle": {"v": 1, "source": "refresh", "n_runs": 0}}, ()
+        {"sig-kettle": {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 0}}, ()
     )
-    assert supervisor.candidates[0]["evidence"]["v"] == 1
+    assert supervisor.candidates[0]["evidence"]["v"] == EVIDENCE_VERSION
     assert supervisor.candidates[0]["evidence"]["n_runs"] == 0
 
-    supervisor.candidates[0]["evidence"] = {"v": 1, "source": "rescore", "n_runs": 4}
+    supervisor.candidates[0]["evidence"] = {
+        "v": EVIDENCE_VERSION,
+        "source": "rescore",
+        "n_runs": 4,
+    }
     await supervisor._merge_evidence(
-        {"sig-kettle": {"v": 1, "source": "refresh", "n_runs": 0}}, ()
+        {"sig-kettle": {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 0}}, ()
     )
     assert supervisor.candidates[0]["evidence"]["source"] == "refresh"
 
@@ -731,17 +736,17 @@ async def test_merge_does_not_clobber_good_device_evidence(
         s for s in entry.get_subentries_of_type("device") if s.title == "Kettle"
     )
     device_uuid = str(sub.data["device_uuid"])
-    good = {"v": 1, "source": "refresh", "n_runs": 3, "active_v": 9}
+    good = {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 3, "active_v": 9}
     supervisor._device_evidence[device_uuid] = good
 
     await supervisor._merge_evidence(
-        {f"device:{device_uuid}": {"v": 1, "source": "refresh", "n_runs": 0}},
+        {f"device:{device_uuid}": {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 0}},
         ({"uuid": device_uuid, "active_v": 9},),
     )
     assert supervisor._device_evidence[device_uuid] is good
     assert supervisor._device_evidence[device_uuid]["n_runs"] == 3
 
-    fresh = {"v": 1, "source": "refresh", "n_runs": 6}
+    fresh = {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 6}
     await supervisor._merge_evidence(
         {f"device:{device_uuid}": fresh},
         ({"uuid": device_uuid, "active_v": 9},),
@@ -752,13 +757,13 @@ async def test_merge_does_not_clobber_good_device_evidence(
     # replaced even by an empty one, or _device_evidence_targets stays true and
     # the success path re-runs the stage without bound (MR !17 notes 4917/4921).
     supervisor._device_evidence[device_uuid] = {
-        "v": 1,
+        "v": EVIDENCE_VERSION,
         "source": "refresh",
         "n_runs": 3,
         "active_v": 8,
     }
     await supervisor._merge_evidence(
-        {f"device:{device_uuid}": {"v": 1, "source": "refresh", "n_runs": 0}},
+        {f"device:{device_uuid}": {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 0}},
         ({"uuid": device_uuid, "active_v": 9},),
     )
     assert supervisor._device_evidence[device_uuid]["active_v"] == 9
@@ -771,10 +776,10 @@ async def test_merge_does_not_clobber_good_device_evidence(
         "active_v": 9,
     }
     await supervisor._merge_evidence(
-        {f"device:{device_uuid}": {"v": 1, "source": "refresh", "n_runs": 0}},
+        {f"device:{device_uuid}": {"v": EVIDENCE_VERSION, "source": "refresh", "n_runs": 0}},
         ({"uuid": device_uuid, "active_v": 9},),
     )
-    assert supervisor._device_evidence[device_uuid]["v"] == 1
+    assert supervisor._device_evidence[device_uuid]["v"] == EVIDENCE_VERSION
 
 
 async def test_unconfirmed_device_rows_are_not_candidate_targets(
@@ -1260,11 +1265,11 @@ async def test_device_evidence_for_confirmed_and_unconfirmed_devices(
     for uuid in (kettle_uuid, oven_uuid):
         evidence = new_supervisor.device_evidence(uuid)
         assert isinstance(evidence, dict)
-        assert evidence["v"] == 1
+        assert evidence["v"] == EVIDENCE_VERSION
         assert evidence["source"] == "refresh"
         assert set(evidence.keys()) == {
             "v", "computed_at", "source", "window", "n_runs", "first_ms",
-            "last_ms", "occurrences", "rhythm", "profile", "hints", "active_v",
+            "last_ms", "occurrences", "rhythm", "heat", "profile", "hints", "active_v",
         }
         assert evidence["active_v"] == devices.record(uuid)["active_v"]
 
@@ -1437,3 +1442,116 @@ async def test_device_evidence_read_time_fallback(
     }
     supervisor._device_evidence[uuid] = stored_entry
     assert supervisor.device_evidence(uuid) == stored_entry
+
+
+# --- Plan 11-02: the HA time zone reaches every evidence job (D-10) --------
+
+
+async def test_every_evidence_job_carries_tz_name(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    aioclient_mock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production compile, rescore and evidence jobs all carry the HA zone (D-10)."""
+    tz = str(dt_util.get_default_time_zone())
+    entry = await _setup_env(hass, energy_manager, std_prefs, washer=True)
+    supervisor = entry.runtime_data.learning
+    await _seed_evidence_less(supervisor)
+
+    jobs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        LearningSupervisor, "_async_run_stage", _delegating_stage(hass, jobs=jobs)
+    )
+
+    # 1) The production compile round opts into evidence and the zone.
+    mock_llm(aioclient_mock, "http://llm.test/v1", proposal_responder(1))
+    await supervisor.async_request_run("service")
+    assert supervisor.run_task is not None
+    await supervisor.run_task
+    compile_jobs = [job for stage, job in jobs if stage == "compile_score"]
+    assert compile_jobs, "the run writes a compile job"
+    assert all(job.get("with_evidence") is True for job in compile_jobs)
+    assert all(job.get("tz_name") == tz for job in compile_jobs)
+
+    # 2) The rescore job (a preview record with >= 21 usable days).
+    record = supervisor._candidates_record
+    assert record is not None
+    record["validated"] = False
+    record["window_end_ms"] = int(
+        round(
+            (dt_util.start_of_local_day(dt_util.now()) - timedelta(days=8)).timestamp()
+            * 1000
+        )
+    )
+    monkeypatch.setattr(
+        LearningSupervisor,
+        "_async_get_usable_days",
+        lambda self: asyncio.sleep(0, result=22.0),
+    )
+    await supervisor._async_maybe_rescore()
+    await _drain(supervisor)
+    rescore_jobs = [job for stage, job in jobs if stage == "rescore"]
+    assert rescore_jobs and all(job.get("tz_name") == tz for job in rescore_jobs)
+
+    # 3) The evidence stage job (recompute something so a stage target exists).
+    for cand in supervisor.candidates:
+        cand.pop("evidence", None)
+    await supervisor._async_maybe_evidence()
+    await _drain(supervisor)
+    evidence_jobs = [job for stage, job in jobs if stage == "evidence"]
+    assert evidence_jobs and all(job.get("tz_name") == tz for job in evidence_jobs)
+
+
+async def test_v1_evidence_recomputes_once_to_v2(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-08/T-11-06: stored v1 evidence reads pending, is recomputed ONCE, then reads ready with heat."""
+    from custom_components.powerguesser import panel_api, review_actions
+
+    entry = await _setup_env(hass, energy_manager, std_prefs)
+    supervisor = entry.runtime_data.learning
+    v1 = {"v": 1, "source": "refresh", "n_runs": 5, "computed_at": "2026-11-20T00:00:00+00:00"}
+    kettle = make_switched_candidate("sig-kettle", "Kettle")
+    kettle["evidence"] = dict(v1)
+    oven = make_switched_candidate("sig-oven", "Oven")
+    await _seed_record(supervisor, [kettle, oven])
+
+    # A confirmed device with stored v1 device evidence (a different signature).
+    await async_confirm_candidate(hass, entry, "sig-oven", "Oven")
+    devices = entry.runtime_data.devices
+    uuid = next(
+        s for s in entry.get_subentries_of_type("device") if s.title == "Oven"
+    ).data["device_uuid"]
+    supervisor._device_evidence[uuid] = {**v1, "active_v": devices.record(uuid)["active_v"]}
+
+    # While v1: the candidate and the device both read pending and list runs is null.
+    assert review_actions.evidence_state(kettle["evidence"], 0) == "pending"
+    assert review_actions.evidence_state(supervisor._device_evidence[uuid], 0) == "pending"
+    assert panel_api.candidate_row(supervisor.hub, kettle, {})["runs"] is None
+
+    jobs: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        LearningSupervisor, "_async_run_stage", _delegating_stage(hass, jobs=jobs)
+    )
+    await supervisor._async_maybe_evidence()
+    await _drain(supervisor)
+
+    # Recomputed exactly once (T-11-06 single-flight evidence stage).
+    assert len([job for stage, job in jobs if stage == "evidence"]) == 1
+
+    ready = kettle["evidence"]
+    assert ready["v"] == EVIDENCE_VERSION
+    assert ready["source"] == "refresh"
+    assert ready["heat"] is not None
+    device_ready = supervisor.device_evidence(uuid)
+    assert device_ready is not None
+    assert device_ready["v"] == EVIDENCE_VERSION
+    assert device_ready["heat"] is not None
+
+    assert review_actions.evidence_state(ready, 0) == "ready"
+    assert panel_api.candidate_row(supervisor.hub, kettle, {})["runs"] is not None

@@ -5,6 +5,7 @@ Store: RESEARCH Pitfall 7) and turns an admin ``capture_window`` call into a
 snapped capture record plus a read-time preview candidate for Review.
 """
 
+import asyncio
 from collections.abc import Callable, Mapping
 import copy
 import functools
@@ -39,6 +40,7 @@ from .engine.capture.constants import (
     OPEN_STATES,
     PREVIEW_ID_PREFIX,
     TERMINAL_STATES,
+    TRACE_PAD_S,
 )
 from .engine.capture.preview import capture_evidence, fit_preview
 from .engine.capture.replay_check import replay_check
@@ -47,6 +49,7 @@ from .engine.capture.similar import similar
 from .engine.capture.window import CaptureRefused
 from .engine.learning.artefact import SignatureArtefact
 from .engine.learning.identity import similar_dismissed
+from .engine.trace import TRACE_BUCKETS, read_trace
 from .review_store import normalise_name, resolve_session_target
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,12 +90,23 @@ def _match_key(value: Any) -> str:
     return " ".join(unicodedata.normalize("NFC", value).split()).casefold()
 
 
+class CaptureResnapped(Exception):
+    """The authoritative re-snap differs from the previewed rise/fall (D-02).
+
+    Raised by :meth:`CaptureManager.async_capture_window` when the buffer changed
+    between the read-only preview and the commit, so nothing is saved and the
+    panel is handed a fresh preview to accept (T-11-29). Similar and verdict
+    differences never raise it.
+    """
+
+
 def _insight_job(
     capture: Mapping[str, Any],
     pool: list[dict[str, Any]],
     context: Mapping[str, Any] | None,
     *,
     config: Any = DEFAULT_CONFIG,
+    with_earlier: bool = True,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[str]]:
     """Run the per-settle similarity and earlier-runs work in one executor job.
 
@@ -103,6 +117,10 @@ def _insight_job(
     ``earlier_runs`` each run in their own ``try/except`` so a failure of one
     leaves the other's value intact. Returns ``(similar, earlier_runs, errors)``
     where ``errors`` is the debug text for ``_async_insight`` to log.
+
+    ``with_earlier`` False skips the earlier-runs work entirely (the preview is
+    read-only and never counts earlier runs, D-01): ``earlier_runs`` comes back as
+    None and its function is never called.
     """
     errors: list[str] = []
     similar_result: dict[str, Any] | None = None
@@ -110,6 +128,9 @@ def _insight_job(
         similar_result = similar(capture, pool, config=config)
     except Exception as err:  # noqa: BLE001 - advisory only, never blocks the capture
         errors.append(f"similar: {err!r}")
+
+    if not with_earlier:
+        return similar_result, None, errors
 
     if context is None:
         earlier_value: dict[str, Any] = {"n": None, "basis": "unavailable"}
@@ -135,6 +156,13 @@ class CaptureManager:
             hass, CAPTURES_STORE_VERSION, CAPTURES_STORE_KEY
         )
         self._records: list[dict[str, Any]] = []
+        # Serialises every check-and-append against the store cap (WR-01): the
+        # window capture holds it from its pure cap pre-check through the append,
+        # so a concurrent live start (or a second window capture) cannot fill the
+        # store between the check and the append and turn the second check into a
+        # capture_store_full refusal after the preview registration already
+        # persisted its review-store decision.
+        self._append_lock = asyncio.Lock()
         # Live-capture timers, owned by this manager and cancelled on unload
         # (RESEARCH Pitfall 7 / T-08-09).
         self._unsub_expiry: Callable[[], None] | None = None
@@ -304,6 +332,7 @@ class CaptureManager:
         target: str,
         device_id: str | None,
         allow_unnamed: bool = False,
+        visible: list[Mapping[str, Any]] | None = None,
     ) -> tuple[str, str, str | None]:
         """Resolve a service target once (CAP-03) to ``(target_kind, target_id, name)``.
 
@@ -317,6 +346,9 @@ class CaptureManager:
         ``(DOMAIN, uuid)`` and requires a confirmed PowerGuesser record; without one
         it matches the confirmed records by exact uuid then by casefolded name, so a
         confirmed device whose registry entry is gone stays targetable.
+
+        ``visible`` lets a caller pass the one ``visible_candidates()`` read it
+        already took (the preview reads it once and reuses it here, T-11-20).
         """
         if target_type == "new_device":
             if allow_unnamed and not (target or "").strip():
@@ -325,20 +357,22 @@ class CaptureManager:
             return ("candidate", PREVIEW_ID_PREFIX + uuid4().hex[:28], name)
 
         if target_type == "candidate":
-            visible = self.hub.learning.visible_candidates()
-            for cand in visible:
+            candidates = (
+                visible if visible is not None else self.hub.learning.visible_candidates()
+            )
+            for cand in candidates:
                 if cand.get("signature_id") == target:
                     return ("candidate", target, None)
             key = _match_key(target)
             matches = [
                 cand
-                for cand in visible
+                for cand in candidates
                 if _match_key(self.hub.learning._display_name(cand)) == key
             ]
             if not matches:
                 names = [
                     self.hub.learning._display_name(c)
-                    for c in visible
+                    for c in candidates
                 ]
                 raise self._target_unknown(target, names)
             if len(matches) > 1:
@@ -536,9 +570,12 @@ class CaptureManager:
         }
         # Same cap as the retroactive path (T-08-18): after target resolution and
         # immediately before the append, so a refusal leaves the store untouched.
-        self._enforce_record_cap()
-        self._records.append(record)
-        await self._async_save()
+        # The append lock serialises this check-and-append against a window
+        # capture's check→register→append sequence (WR-01).
+        async with self._append_lock:
+            self._enforce_record_cap()
+            self._records.append(record)
+            await self._async_save()
         self._arm_expiry(capture_id)
         return {"capture_id": capture_id, "state": "recording", "started_at": created_at}
 
@@ -966,7 +1003,11 @@ class CaptureManager:
 
     # --- settle insight (Plan 09-02, CAP-11/CAP-12, D-11/D-12) -----------
 
-    def _similar_pool(self, record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _similar_pool(
+        self,
+        record: Mapping[str, Any],
+        visible: list[Mapping[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Build the plain-data similarity pool for one capture (on the loop).
 
         Every visible candidate and every confirmed device's active artefact as
@@ -974,13 +1015,19 @@ class CaptureManager:
         so the executor job never aliases live records. The record's own
         read-time resolved target is dropped (a capture never lists its own
         target). Only candidate/device ids and display labels travel.
+
+        ``visible`` lets the preview pass the one ``visible_candidates()`` read it
+        already took, so a preview reads the candidate list exactly once per call.
         """
         decisions = self.hub.learning.review.decisions
         own = resolve_session_target(record, decisions, self._device_lookup)
         own_id = str(own[1]) if own is not None else None
 
         pool: list[dict[str, Any]] = []
-        for cand in self.hub.learning.visible_candidates():
+        candidates = (
+            visible if visible is not None else self.hub.learning.visible_candidates()
+        )
+        for cand in candidates:
             sig_id = str(cand.get("signature_id", ""))
             if not sig_id or sig_id == own_id:
                 continue
@@ -1080,6 +1127,127 @@ class CaptureManager:
 
     # --- capture_window -------------------------------------------------
 
+    # --- capture_window / preview (Plan 11-07, D-01/D-02) ----------------
+
+    @staticmethod
+    def _window_refused(err: CaptureRefused) -> ServiceValidationError:
+        """Turn a CaptureRefused into the existing typed ServiceValidationError."""
+        return ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="capture_" + err.code,
+            translation_placeholders=err.details,
+        )
+
+    def _snap_job(self, start: Any, end: Any) -> dict[str, Any]:
+        """Resolve a window and snap its pair, read-only, in one executor job.
+
+        Shared by the preview (D-01) and the commit (D-02) so the two can never
+        drift: it resolves ``start``/``end`` through ``window.resolve_window``
+        (raising :class:`CaptureRefused` on a refusal) and runs ``snap.snap_run``
+        over the resulting rise/fall ranges. Writes nothing and mutates nothing.
+        ``resolve_window`` and ``snap_run`` (through ``_load_job_residual``) each
+        open their own read-only SQLite connection on purpose: both run inside
+        this one executor job, the reads are bounded (a window of at most 6 h
+        plus 25 h of context), and no connection object is shared across helpers
+        or across the executor boundary.
+        """
+        context = self.hub.learning.build_context_job()
+        context["tz_name"] = str(dt_util.get_default_time_zone())
+        w_start_ms, w_end_ms = window.resolve_window(
+            start,
+            end,
+            tz_name=context["tz_name"],
+            now_ms=int(round(dt_util.utcnow().timestamp() * 1000)),
+            grid_s=int(context.get("grid_s", 30)),
+            enabled_event_types=context.get("enabled_event_types", []),
+            buffer_path=context["buffer_path"],
+            config=DEFAULT_CONFIG,
+        )
+        w_rise_range, w_fall_range = snap.retro_ranges(w_start_ms, w_end_ms)
+        snapped = snap.snap_run(
+            context,
+            rise_range_ms=w_rise_range,
+            fall_range_ms=w_fall_range,
+            ref_start_ms=w_start_ms,
+            ref_end_ms=w_end_ms,
+        )
+        return {
+            "context": context,
+            "snapped": snapped,
+            "start_ms": w_start_ms,
+            "end_ms": w_end_ms,
+        }
+
+    async def async_preview_window(
+        self,
+        *,
+        start: Any,
+        end: Any,
+        target_type: str,
+        target: str,
+    ) -> dict[str, Any]:
+        """Dry-run the snap of a drawn window and write nothing (D-01, PANEL-04).
+
+        Resolves the target with ``allow_unnamed=True`` (the name is required only
+        at Create) and no ``normalise_name`` call, so a preview with an empty
+        new-device name works. Builds the similarity pool from a pseudo-record
+        ``{target_kind, target_id}`` (so the target never lists as its own near
+        twin) and runs one executor job: the shared ``_snap_job``, then
+        ``read_trace`` over the pair plus ``TRACE_PAD_S`` each side, then
+        ``_insight_job`` with ``with_earlier=False``. It never touches the Store,
+        the review store, a record, the holdout windows, the issue registry, the
+        event bus or ``earlier_runs`` (T-11-28). Returns
+        ``{"result", "features", "trace", "similar", "start_ms", "end_ms"}``.
+        """
+        visible = self.hub.learning.visible_candidates()
+        target_kind, target_id, _new_device_name = self._resolve_target(
+            target_type, target, None, allow_unnamed=True, visible=visible
+        )
+
+        # Make sure the off-edge is flushed to SQLite before the read-only snap
+        # connection (RESEARCH anti-pattern: the writer batches 60 s).
+        writer = getattr(self.hub, "writer", None)
+        if writer is not None:
+            await writer.async_flush()
+
+        pseudo: dict[str, Any] = {"target_kind": target_kind, "target_id": target_id}
+        pool = self._similar_pool(pseudo, visible=visible)
+
+        def _job() -> dict[str, Any]:
+            job_out = self._snap_job(start, end)
+            context = job_out["context"]
+            snapped = job_out["snapped"]
+            result = snapped["result"]
+            rise = result.get("rise_ms")
+            fall = result.get("fall_ms")
+            trace: dict[str, Any] | None = None
+            if rise is not None and fall is not None:
+                trace = read_trace(
+                    context,
+                    int(rise) - TRACE_PAD_S * 1000,
+                    int(fall) + TRACE_PAD_S * 1000,
+                    TRACE_BUCKETS,
+                )
+            preview_record = {**pseudo, "result": result}
+            similar_result, _earlier, errors = _insight_job(
+                preview_record, pool, None, with_earlier=False
+            )
+            for message in errors:
+                _LOGGER.debug("Capture %s preview insight note: %s", target_id, message)
+            return {
+                "result": result,
+                "features": snapped["features"],
+                "trace": trace,
+                "similar": similar_result,
+                "start_ms": job_out["start_ms"],
+                "end_ms": job_out["end_ms"],
+            }
+
+        try:
+            return await self.hass.async_add_executor_job(_job)
+        except CaptureRefused as err:
+            raise self._window_refused(err) from err
+
     async def async_capture_window(
         self,
         *,
@@ -1089,11 +1257,18 @@ class CaptureManager:
         target_type: str,
         target: str,
         device_id: str | None = None,
+        expect: tuple[int | None, int | None] | None = None,
     ) -> dict[str, Any]:
         """Snap a retroactive window to its real rise/fall pair and store a record.
 
         Returns the new record's ``list_view`` entry: every stored record key
         (replay included) plus the read-time target resolution and window echo.
+
+        ``expect`` carries the previewed ``(rise_ms, fall_ms)`` (D-02): when the
+        authoritative re-snap differs on either time, nothing is written and
+        :class:`CaptureResnapped` is raised before the first write (T-11-29). A
+        difference only in the similarity/near-twin result or the verdict never
+        raises it.
         """
         try:
             norm_label = normalise_name(label)
@@ -1120,56 +1295,30 @@ class CaptureManager:
         if writer is not None:
             await writer.async_flush()
 
-        def _job() -> dict[str, Any]:
-            context = self.hub.learning.build_context_job()
-            context["tz_name"] = str(dt_util.get_default_time_zone())
-            # resolve_window and snap_run (through _load_job_residual) each open
-            # their own read-only SQLite connection on purpose: both run inside
-            # this one executor job, the reads are bounded (a window of at most
-            # 6 h plus 25 h of context), and no connection object is shared
-            # across helpers or across the executor boundary.
-            w_start_ms, w_end_ms = window.resolve_window(
-                start,
-                end,
-                tz_name=context["tz_name"],
-                now_ms=int(round(dt_util.utcnow().timestamp() * 1000)),
-                grid_s=int(context.get("grid_s", 30)),
-                enabled_event_types=context.get("enabled_event_types", []),
-                buffer_path=context["buffer_path"],
-                config=DEFAULT_CONFIG,
-            )
-            w_rise_range, w_fall_range = snap.retro_ranges(w_start_ms, w_end_ms)
-            snapped = snap.snap_run(
-                context,
-                rise_range_ms=w_rise_range,
-                fall_range_ms=w_fall_range,
-                ref_start_ms=w_start_ms,
-                ref_end_ms=w_end_ms,
-            )
-            replay = self._replay_for(
-                context, is_device, device_artefact, snapped["result"]
-            )
-            return {
-                "snapped": snapped,
-                "start_ms": w_start_ms,
-                "end_ms": w_end_ms,
-                "replay": replay,
-            }
-
         try:
-            job_out = await self.hass.async_add_executor_job(_job)
+            job_out = await self.hass.async_add_executor_job(
+                lambda: self._snap_job(start, end)
+            )
         except CaptureRefused as err:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="capture_" + err.code,
-                translation_placeholders=err.details,
-            ) from err
+            raise self._window_refused(err) from err
         snapped = job_out["snapped"]
         start_ms = job_out["start_ms"]
         end_ms = job_out["end_ms"]
-        replay = job_out["replay"]
+        context = job_out["context"]
         result = snapped["result"]
         verdict = result["verdict"]
+
+        # D-02 / T-11-29: the commit carries the previewed rise and fall; a
+        # differing authoritative re-snap refuses before the first write.
+        if expect is not None and (result.get("rise_ms"), result.get("fall_ms")) != (
+            expect[0],
+            expect[1],
+        ):
+            raise CaptureResnapped()
+
+        replay = await self.hass.async_add_executor_job(
+            self._replay_for, context, is_device, device_artefact, result
+        )
 
         created_at = dt_util.utcnow().isoformat()
         grid_s = int(result.get("grid_s") or 30)
@@ -1208,32 +1357,46 @@ class CaptureManager:
             "earlier_runs": None,
         }
 
-        # The user's name wins over a later learned label (SC5, Pattern 3). The
-        # decision carries the fitted preview's fingerprint so a later run's
-        # identity match can reconcile with it.
-        if verdict == "clean":
-            await self._register_clean_preview(record)
+        # The cap's refusal runs BEFORE the preview registration: a clean
+        # new-device capture's registration persists a review-store name
+        # decision, and a capture_store_full refusal after it would orphan that
+        # decision for a cap_ id that never gets a capture record (WR-01). The
+        # check is pure (it only inspects self._records); the prune itself is
+        # assigned at the append below. The whole check→register→append sequence
+        # runs under the append lock: a concurrent live start or window capture
+        # appends under the same lock, so the store cannot fill between the
+        # pre-check and the append and turn the second check into a refusal
+        # after the registration persisted its decision.
+        async with self._append_lock:
+            self._records_with_room()
 
-        # The insight step (CAP-11/CAP-12, D-11/D-12): computed once at settle and
-        # stored on the record, advisory only, never blocking.
-        await self._async_insight(record)
+            # The user's name wins over a later learned label (SC5, Pattern 3). The
+            # decision carries the fitted preview's fingerprint so a later run's
+            # identity match can reconcile with it.
+            if verdict == "clean":
+                await self._register_clean_preview(record)
 
-        # Prune only once the capture is known to be storable AND the preview
-        # registration above has not raised: the prune and the append must be
-        # atomic with respect to a failure in preview registration, or the
-        # in-memory records would be pruned while the Store is never saved (the
-        # WR-02 memory/Store divergence). A refusal above
-        # (capture_invalid_name / capture_target_* / CaptureRefused) never
-        # reaches here either, so it cannot prune without saving (T-08-18,
-        # WR-02).
-        self._enforce_record_cap()
-        # D-09/CAP-13 (T-09-26): the terminal commit re-stamps resolved_at after
-        # the preview and insight awaits, so a capture that settles while a
-        # learning run snapshots is never stored with a resolved_at earlier than
-        # that run's snapshot (it stays eligible for the next run).
-        record["resolved_at"] = dt_util.utcnow().isoformat()
-        self._records.append(record)
-        await self._async_save()
+            # The insight step (CAP-11/CAP-12, D-11/D-12): computed once at settle and
+            # stored on the record, advisory only, never blocking.
+            await self._async_insight(record)
+
+            # Prune only once the capture is known to be storable AND the preview
+            # registration above has not raised: the prune and the append must be
+            # atomic with respect to a failure in preview registration, or the
+            # in-memory records would be pruned while the Store is never saved (the
+            # WR-02 memory/Store divergence). The store-full refusal already ran
+            # (pure) before the preview write, and a refusal above
+            # (capture_invalid_name / capture_target_* / CaptureRefused) never
+            # reaches here either, so neither can prune without saving (T-08-18,
+            # WR-01, WR-02).
+            self._records = self._records_with_room()
+            # D-09/CAP-13 (T-09-26): the terminal commit re-stamps resolved_at after
+            # the preview and insight awaits, so a capture that settles while a
+            # learning run snapshots is never stored with a resolved_at earlier than
+            # that run's snapshot (it stays eligible for the next run).
+            record["resolved_at"] = dt_util.utcnow().isoformat()
+            self._records.append(record)
+            await self._async_save()
         self._fire_finished(record)
         self._refresh_orphan_issue()
         return self._list_view_entry(record)
@@ -1246,8 +1409,21 @@ class CaptureManager:
         the new capture is refused with ``capture_store_full`` and nothing is
         removed (never drop a taught example, PITFALLS 21).
         """
+        self._records = self._records_with_room()
+
+    def _records_with_room(self) -> list[dict[str, Any]]:
+        """``self._records`` with room for one more record, or raise the refusal.
+
+        Pure: returns the pruned list without mutating, so the
+        ``capture_store_full`` refusal can run ahead of the preview
+        registration's review-store write (WR-01) while the assignment stays at
+        the append, atomic with the save (WR-02). Only ``failed``/``cancelled``/
+        ``interrupted`` records are ever dropped; when only ``done`` (teaching)
+        records remain at the cap nothing is removed and the capture is refused
+        (never drop a taught example, PITFALLS 21).
+        """
         if len(self._records) < MAX_CAPTURE_RECORDS:
-            return
+            return self._records
         work = list(self._records)
         while len(work) >= MAX_CAPTURE_RECORDS:
             drop_index = next(
@@ -1265,7 +1441,7 @@ class CaptureManager:
                     translation_placeholders={"limit": str(MAX_CAPTURE_RECORDS)},
                 )
             del work[drop_index]
-        self._records = work
+        return work
 
     # --- delete / reassign / orphan issue (CAP-05, D-06) ----------------
 
@@ -1626,8 +1802,8 @@ class CaptureManager:
             view["started_at"] = open_rec.get("press_start_ts")
         return view
 
-    def _last_result(self) -> dict[str, Any] | None:
-        """Summarise the newest terminal capture (D-03), or None."""
+    def _newest_terminal(self) -> dict[str, Any] | None:
+        """The newest terminal capture record (D-03), or None when none finished."""
         terminal = [
             rec
             for rec in self._records
@@ -1635,7 +1811,25 @@ class CaptureManager:
         ]
         if not terminal:
             return None
-        rec = max(terminal, key=lambda r: str(r.get("resolved_at")))
+        return max(terminal, key=lambda r: str(r.get("resolved_at")))
+
+    def latest_view(self) -> dict[str, Any] | None:
+        """The newest terminal capture's list_view entry (D-03), or None.
+
+        Whichever surface opened it: the panel's Latest capture card shows the
+        newest capture in a terminal state from any surface, so it survives a
+        reload (owner Q3, F15 — a window capture too).
+        """
+        rec = self._newest_terminal()
+        if rec is None:
+            return None
+        return self._list_view_entry(rec)
+
+    def _last_result(self) -> dict[str, Any] | None:
+        """Summarise the newest terminal capture (D-03), or None."""
+        rec = self._newest_terminal()
+        if rec is None:
+            return None
         result = rec.get("result")
         if not isinstance(result, Mapping):
             result = {}

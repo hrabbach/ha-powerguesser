@@ -1,0 +1,1614 @@
+"""Admin-gated websocket API and sidebar panel for PowerGuesser.
+
+The single place every ``powerguesser/*`` websocket command is registered
+(:func:`async_register_commands`), plus the panel registration/removal and the
+content-hashed static bundle route. HA-bound and flat, like ``learning.py``.
+
+References: PANEL-01, PANEL-06; D-01, D-02, D-03, D-04, D-05, D-09.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
+import hashlib
+import logging
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.components import frontend, panel_custom, websocket_api
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.util import dt as dt_util
+from homeassistant.util.hass_dict import HassKey
+
+from . import review_actions
+from .capture import CaptureResnapped
+from .const import DOMAIN
+from .engine.capture.constants import LIVE_MAX_OPEN_S, TRACE_PAD_S
+from .engine.learning.evidence import EVIDENCE_VERSION
+from .engine.learning.identity import similar_dismissed
+from .engine.reader import gross_bounds, open_readonly
+from .engine.trace import (
+    RESIDUAL_BUCKETS,
+    TILE_BUCKETS,
+    TRACE_BUCKETS,
+    align_stats,
+    read_residual,
+    read_run,
+    read_trace,
+    run_window,
+)
+from .panel_views import (
+    NAME_SEND_MAX,
+    OCCURRENCES_SENT,
+    PLACEHOLDER_NAMES,
+    _plain_name,
+    _safe_name,
+    capture_targets,
+    capture_view,
+    compare_diff,
+    compare_side,
+    device_detail,
+    device_row,
+    evidence_payload,
+    preview_view,
+    report_view,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+API_VERSION = 1
+
+PANEL_URL_PATH = "powerguesser"
+WEBCOMPONENT = "powerguesser-panel"
+SIDEBAR_TITLE = "PowerGuesser"
+SIDEBAR_ICON = "mdi:home-lightning-bolt-outline"
+STATIC_URL = "/powerguesser_static/powerguesser-panel.js"
+BUNDLE_PATH = Path(__file__).parent / "panel" / "powerguesser-panel.js"
+HASH_LEN = 12
+
+# The list cap (RESEARCH A2): each row costs one candidate token, i.e. one
+# canonical JSON plus sha256 plus a fingerprint, computed synchronously on the
+# event loop, so the cap is not raised without measuring (review L140@bb5ab4c).
+# The visible list is cut to this before any row is built, so a request over a
+# long candidate list never pays for a row it does not send.
+MAX_LIST_ROWS = 100
+# The signature_id length bound (T-10-16), used by the SIG schema below.
+ID_MAX = 128
+
+# The signature_id schema bound (T-10-16).
+SIG = vol.All(str, vol.Length(min=1, max=ID_MAX))
+# The expect token schema: exactly review_actions.TOKEN_LEN hex characters. The
+# length is read from review_actions, the single source of the token length, so a
+# changed token length cannot leave this schema behind (review L182@bb5ab4c).
+EXPECT = vol.All(str, vol.Length(min=review_actions.TOKEN_LEN, max=review_actions.TOKEN_LEN))
+# The merge source list (T-10-30): each entry carries the source's signature id
+# and its expect token, both bounded by the same SIG/EXPECT pieces the target uses
+# (so a source token can never be longer or shorter than review_actions.TOKEN_LEN).
+# At least one and at most 50 sources; an empty list is refused as invalid_format
+# before any action runs (the plan's must_have). Extra keys on an entry are
+# refused by the dict schema.
+SOURCES = vol.All(
+    [{vol.Required("signature_id"): SIG, vol.Required("expect"): EXPECT}],
+    vol.Length(min=1, max=50),
+)
+# A raw name over this many code points is refused as InvalidName before any
+# action runs (T-10-22). A schema length would answer HA's untyped invalid_format
+# instead, so the bound lives in _raw_name, not in the schema; normalise_name
+# stays the authoritative name rule and the panel has no copy of it.
+NAME_RAW_MAX = 256
+
+# The trace request bounds (T-11-03): at most 8 starts per request, each a
+# non-negative millisecond epoch no later than 2100-01-01.
+TRACE_START_MAX_MS = 4_102_444_800_000
+TRACE_STARTS = vol.All(
+    [vol.All(int, vol.Range(min=0, max=TRACE_START_MAX_MS))],
+    vol.Length(min=1, max=8),
+)
+# A traces target: a candidate signature id or a confirmed device uuid (D-11).
+TARGET = vol.Schema(
+    {
+        vol.Required("kind"): vol.In(("candidate", "device")),
+        vol.Required("id"): SIG,
+    },
+    extra=vol.PREVENT_EXTRA,
+)
+
+# The residual chart's closed range set (D-07, T-11-24): 1 h, 6 h, 24 h and 7 d.
+# A value outside it is refused by the schema (invalid_format) before any read.
+RESIDUAL_RANGES = (3600, 21600, 86400, 604800)
+RESIDUAL_RANGE = vol.In(RESIDUAL_RANGES)
+# The buffer retention window: nothing earlier than now - this is ever read
+# (T-11-25). Mirrors engine.buffer.RETENTION_DAYS (90).
+RETENTION_MS = 90 * 86_400_000
+
+# The closed set of capture refusal codes the panel can name (PANEL-04, T-11-19).
+# The manager raises ``ServiceValidationError`` with ``translation_key``
+# ``"capture_<code>"``; only a code in this set is forwarded, and the refusal
+# carries numeric placeholders only (min_seconds, max_hours), never a target name,
+# a buffer bound or the exception text.
+CAPTURE_CODES = frozenset(
+    {
+        "invalid_name",
+        "invalid_window",
+        "future_end",
+        "window_too_long",
+        "too_short_for_rate",
+        "interval_too_coarse",
+        "outside_buffer",
+        "across_gap",
+        "ambiguous_local_time",
+        "nonexistent_local_time",
+        "already_open",
+        "not_open",
+        "not_found",
+        "target_unknown",
+        "target_ambiguous",
+        "busy",
+        "store_full",
+        "label_required",
+    }
+)
+# The capture target kinds the S6 select sends (owner Q6): new_device carries the
+# typed name as its target; candidate/device carry the id (the stored label).
+CAPTURE_TARGET = vol.In(("new_device", "candidate", "device"))
+# The numeric refusal placeholders that may leave the server (T-11-19).
+_CAPTURE_DETAIL_KEYS = ("min_seconds", "max_hours")
+
+
+def _iso_time(value: Any) -> str:
+    """A bounded ISO-8601 time string for the capture start/end fields (T-11-30).
+
+    The schema is the only shape judge: at most 40 characters, parseable by
+    ``datetime.fromisoformat`` and with a year in 2000..2100, else ``vol.Invalid``
+    (which HA answers as ``invalid_format``). ``resolve_window`` remains the only
+    judge of whether the window is *usable*; this only bounds what reaches it.
+    """
+    if not isinstance(value, str) or len(value) > 40:
+        raise vol.Invalid("invalid time")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as err:
+        raise vol.Invalid("invalid time") from err
+    if not 2000 <= parsed.year <= 2100:
+        raise vol.Invalid("invalid time")
+    return value
+
+
+ISO_TIME = _iso_time
+# An expected rise/fall millisecond epoch from a preview, or null (verdict none).
+EXPECT_MS = vol.Any(
+    None, vol.All(int, vol.Range(min=0, max=TRACE_START_MAX_MS))
+)
+
+
+DATA_STATIC: HassKey[bool] = HassKey("powerguesser_static_registered")
+DATA_BUNDLE_HASH: HassKey[str] = HassKey("powerguesser_bundle_hash")
+
+
+def admin_command(schema: dict) -> Callable:
+    """Return a decorator making a handler an admin-only websocket command (D-05).
+
+    The decorator order (``websocket_command`` outermost, then ``require_admin``,
+    then ``async_response``) is the one HA core itself uses for
+    ``frontend/update_panel``. ``require_admin`` raises ``Unauthorized`` before
+    ``async_response`` schedules anything.
+    """
+
+    def decorate(func: Callable) -> Callable:
+        return websocket_api.websocket_command(schema)(
+            websocket_api.require_admin(websocket_api.async_response(func))
+        )
+
+    return decorate
+
+
+def bundle_hash(path: Path = BUNDLE_PATH) -> str:
+    """Return the first HASH_LEN hex chars of sha256 over the bundle bytes.
+
+    Blocking: only ever called through ``hass.async_add_executor_job`` (never on
+    the event loop).
+    """
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:HASH_LEN]
+
+
+def loaded_hub(hass: HomeAssistant) -> Any | None:
+    """Return the runtime_data of the first loaded entry, else None."""
+    entries = hass.config_entries.async_loaded_entries(DOMAIN)
+    if not entries:
+        return None
+    return entries[0].runtime_data
+
+
+def _raw_name(value: Any) -> str:
+    """The caller's name exactly as sent, or ``InvalidName`` above ``NAME_RAW_MAX`` (T-10-22).
+
+    No trimming and no normalising here: the server's ``normalise_name`` is the
+    only judge of a name, and the panel sends the name exactly as typed. An
+    over-long paste is refused like every other bad name, so the answer is the
+    typed ``name_invalid`` (a schema length limit would answer HA's untyped
+    ``invalid_format`` instead).
+    """
+    text = value if isinstance(value, str) else ""
+    if len(text) > NAME_RAW_MAX:
+        raise review_actions.InvalidName(
+            f"Name is longer than {NAME_RAW_MAX} characters"
+        )
+    return text
+
+
+async def _run_action(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[None]],
+) -> None:
+    """Resolve the loaded hub, run one guarded action and map its typed errors (D-08, D-10).
+
+    Error mapping, in this order: ``InvalidName`` -> ``name_invalid``;
+    ``PreviewNeedsRuns`` -> ``preview_needs_runs``; ``CandidateGone``,
+    ``StaleCandidate`` and ``InvalidSource`` -> ``conflict``; any other
+    ``ValueError`` -> ``invalid_request``; no loaded entry -> ``not_loaded``.
+    Messages are fixed short English texts, never ``str(exception)`` (T-10-24).
+
+    ``preview_needs_runs`` carries no data because the panel already holds the
+    row's gate ``{n, required}``. That gate cannot be stale: ``n_examples`` is
+    hashed into the candidate token and the token is compared before the gate, so
+    a changed example count answers ``conflict`` first (review L186@bb5ab4c).
+    The ``ValueError`` branch also catches the documented latent ``ValueError``
+    of ``async_merge_candidate`` (plan 10-08 routes it here), which must not
+    become ``unknown_error``.
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        await action(hub)
+    except review_actions.InvalidName:
+        connection.send_error(msg["id"], "name_invalid", "Invalid name")
+    except review_actions.PreviewNeedsRuns:
+        connection.send_error(
+            msg["id"], "preview_needs_runs", "Confirm anyway is required"
+        )
+    except (
+        review_actions.CandidateGone,
+        review_actions.StaleCandidate,
+        review_actions.InvalidSource,
+    ):
+        connection.send_error(
+            msg["id"], "conflict", "Candidate changed or is no longer available"
+        )
+    except ValueError:
+        connection.send_error(msg["id"], "invalid_request", "Invalid request")
+    else:
+        connection.send_result(msg["id"], None)
+
+
+def _capture_refusal_details(err: ServiceValidationError) -> dict[str, int]:
+    """The numeric refusal placeholders (min_seconds, max_hours) as ints (T-11-19).
+
+    Only these two names are ever read from the exception's placeholders; a
+    target name, a buffer bound or the exception text never leaves the server.
+    A value that is not an int is dropped rather than coerced.
+    """
+    placeholders = getattr(err, "translation_placeholders", None) or {}
+    out: dict[str, int] = {}
+    for name in _CAPTURE_DETAIL_KEYS:
+        value = placeholders.get(name)
+        if value is None:
+            continue
+        try:
+            out[name] = int(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _capture_code(err: ServiceValidationError) -> str:
+    """Map a capture ``ServiceValidationError`` to a closed-set code (T-11-19).
+
+    The manager raises ``translation_key`` ``"capture_<code>"``; a key outside
+    ``CAPTURE_CODES`` (or a missing one) becomes ``invalid_request`` so an
+    unexpected refusal can never name a code the panel does not know.
+    """
+    key = getattr(err, "translation_key", None) or ""
+    code = key[len("capture_") :] if key.startswith("capture_") else ""
+    return code if code in CAPTURE_CODES else "invalid_request"
+
+
+async def _run_capture(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[Mapping[str, Any] | None]],
+) -> None:
+    """Run one capture action and answer ``{ok, ...}`` or ``{ok: false, refused}``.
+
+    A typed ``ServiceValidationError`` becomes a refusal carrying a closed-set
+    ``code`` and numeric ``details`` only (T-11-19); any other ``ValueError`` is
+    ``invalid_request``; no loaded entry is ``not_loaded``. Success merges the
+    action's own mapping (e.g. ``{capture_id, state}``) beside ``ok: true``.
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        result = await action(hub)
+    except ServiceValidationError as err:
+        connection.send_result(
+            msg["id"],
+            {
+                "ok": False,
+                "refused": {
+                    "code": _capture_code(err),
+                    "details": _capture_refusal_details(err),
+                },
+            },
+        )
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": "invalid_request", "details": {}}},
+        )
+    else:
+        payload = dict(result) if isinstance(result, Mapping) else {}
+        connection.send_result(msg["id"], {"ok": True, **payload})
+
+
+def _target_payload(target: Any) -> dict[str, Any] | None:
+    """A capture open-state target as ``{kind, id, name|null}`` (S7)."""
+    if not isinstance(target, Mapping):
+        return None
+    return {
+        "kind": str(target.get("kind") or ""),
+        "id": str(target.get("id") or ""),
+        "name": _safe_name(target.get("name")),
+    }
+
+
+def _share(mapping: Any) -> float | None:
+    """The ``share`` of a scores sub-mapping, or None (never 0) when absent."""
+    if not isinstance(mapping, Mapping) or mapping.get("share") is None:
+        return None
+    return float(mapping["share"])
+
+
+def candidate_row(
+    hub: Any, cand: Mapping[str, Any], decisions: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Build one review/list (and review/candidate) row (D-08, SC2).
+
+    Codes, numbers, booleans and plain names only: the frontend composes every
+    sentence. The name is the decision record's name when set, else the
+    candidate label unless it is empty or a backend placeholder, else None. The
+    options-flow selector label (``candidate_label``) is never built or
+    forwarded, and ``str(exception)`` never reaches a payload.
+    """
+    learning = hub.learning
+    sig = str(cand.get("signature_id") or "")
+    origin = str(cand.get("origin") or "")
+    scores = cand.get("scores") if isinstance(cand.get("scores"), Mapping) else {}
+    train = scores.get("train") if isinstance(scores.get("train"), Mapping) else None
+    val = scores.get("val") if isinstance(scores.get("val"), Mapping) else None
+
+    record = decisions.get(sig) if isinstance(decisions, Mapping) else None
+    decision = record if isinstance(record, Mapping) else {}
+
+    decision_name = decision.get("name")
+    if decision_name:
+        name = _plain_name(decision_name)
+    else:
+        label = cand.get("label")
+        name = None if not label or label in PLACEHOLDER_NAMES else _plain_name(label)
+
+    first_label = cand.get("first_label")
+    if first_label and first_label != name and first_label not in PLACEHOLDER_NAMES:
+        first_label_out = _plain_name(first_label)
+    else:
+        first_label_out = None
+
+    if origin == "capture":
+        status = "capture_preview"
+    elif review_actions.candidate_is_preview(hub, cand):
+        status = "preview"
+    else:
+        status = "validated"
+
+    examples = int(scores.get("n_examples") or 0) if origin == "capture" else None
+
+    # A run count only exists while the stored evidence is the current version.
+    evidence = cand.get("evidence")
+    runs = (
+        int(evidence.get("n_runs") or 0)
+        if isinstance(evidence, Mapping) and evidence.get("v") == EVIDENCE_VERSION
+        else None
+    )
+
+    gate_pair = review_actions.capture_gate(cand)
+    gate = {"n": gate_pair[0], "required": gate_pair[1]} if gate_pair else None
+
+    aliases = decision.get("aliases")
+    aliases_count = len(aliases) if isinstance(aliases, (list, tuple)) else 0
+
+    ident = cand.get("identity") if isinstance(cand.get("identity"), Mapping) else {}
+    overlaps_sig = ident.get("overlaps")
+    overlaps = None
+    if overlaps_sig:
+        devices = getattr(hub, "devices", None)
+        owner = devices.owner_name(str(overlaps_sig)) if devices is not None else None
+        overlaps = {"device": _plain_name(owner)}
+
+    return {
+        "signature_id": sig,
+        "kind": str(cand.get("kind") or ""),
+        "origin": cand.get("origin"),
+        "name": name,
+        "first_label": first_label_out,
+        "status": status,
+        "share_train": _share(train),
+        "share_val": _share(val),
+        "examples": examples,
+        "runs": runs,
+        "gate": gate,
+        "confirmable": str(cand.get("kind") or "") in ("switched", "program"),
+        "aliases_count": aliases_count,
+        "overlaps": overlaps,
+        "similar_dismissed": bool(
+            origin == "capture" and similar_dismissed(cand, decisions) is not None
+        ),
+        "plug_session_active": bool(learning.session_target_active("candidate", sig)),
+        "expect": review_actions.candidate_token(hub, cand),
+    }
+
+
+@admin_command({vol.Required("type"): "powerguesser/info"})
+async def ws_info(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Report the API version and the served bundle hash (D-09).
+
+    ``bundle_hash`` is ``None`` when an earlier setup could not read the bundle
+    file: the value is never a stale hash of a bundle the server can no longer
+    read (plan 10-03's ``reloadRequired`` handles the null).
+    """
+    if loaded_hub(hass) is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    connection.send_result(
+        msg["id"],
+        {
+            "api_version": API_VERSION,
+            "bundle_hash": hass.data.get(DATA_BUNDLE_HASH),
+        },
+    )
+
+
+@admin_command({vol.Required("type"): "powerguesser/review/list"})
+async def ws_review_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The admin's candidate list: rows in server order, with total/truncated/orphans (D-08).
+
+    ``visible_candidates()`` is read exactly once (it re-fits capture previews on
+    every call) and the list is cut to MAX_LIST_ROWS *before* any row is built,
+    so no candidate token is computed for a row that is not sent (T-10-14).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    visible = hub.learning.visible_candidates()
+    decisions = hub.learning.review.decisions
+    rows = [
+        candidate_row(hub, cand, decisions) for cand in visible[:MAX_LIST_ROWS]
+    ]
+    captures = getattr(hub, "captures", None)
+    orphan_count = len(captures.orphans()) if captures is not None else 0
+    connection.send_result(
+        msg["id"],
+        {
+            "candidates": rows,
+            "total": len(visible),
+            "truncated": len(visible) > MAX_LIST_ROWS,
+            "orphan_count": orphan_count,
+        },
+    )
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/review/candidate",
+        vol.Required("signature_id"): vol.All(str, vol.Length(min=1, max=ID_MAX)),
+    }
+)
+async def ws_review_candidate(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """One candidate's row plus its evidence view (D-08, D-12).
+
+    The evidence dict is shallow-copied (the stored dict is never mutated): the
+    occurrences are cut to OCCURRENCES_SENT, ``n_total`` sizes the more-runs
+    line, and the rhythm is the backend's selection (``rhythm_view``) with
+    ``rhythm_min_runs`` for the panel to print. An unknown signature_id answers a
+    typed ``conflict`` (T-10-16), never a lookup error.
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    visible = hub.learning.visible_candidates()
+    cand = review_actions.find_candidate(hub, msg["signature_id"], visible=visible)
+    if cand is None:
+        connection.send_error(
+            msg["id"], "conflict", "Candidate changed or is no longer available"
+        )
+        return
+    row = candidate_row(hub, cand, hub.learning.review.decisions)
+    evidence, state = review_actions.evidence_view(hub, cand=cand)
+    connection.send_result(
+        msg["id"],
+        {"candidate": row, "evidence": evidence_payload(evidence, state)},
+    )
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/review/confirm",
+        vol.Required("signature_id"): SIG,
+        vol.Required("expect"): EXPECT,
+        vol.Required("name"): str,
+        vol.Optional("override", default=False): bool,
+    }
+)
+async def ws_review_confirm(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Confirm a candidate as a device (D-14, D-03 override, D-10 guard).
+
+    Exists exactly like the options-flow Confirm: it calls the same
+    ``review_actions.async_confirm_candidate`` the flow calls, so the visible
+    list, the decision records and the device records after it are identical to
+    the options-flow path on the same store (SC2). ``override`` is the panel's
+    ``Confirm anyway``; ``expect`` is the row's token and a mismatch answers
+    ``conflict`` and writes nothing.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_confirm_candidate(
+            hub,
+            msg["signature_id"],
+            _raw_name(msg["name"]),
+            override=msg["override"],
+            expect=msg["expect"],
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/review/rename",
+        vol.Required("signature_id"): SIG,
+        vol.Required("expect"): EXPECT,
+        vol.Required("name"): str,
+    }
+)
+async def ws_review_rename(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Rename a candidate (D-14, D-10 guard).
+
+    Calls the same ``review_actions.async_rename_candidate`` the options-flow
+    Rename calls. The name is sent exactly as typed: ``normalise_name`` on the
+    server is the only judge of it, and a refused name answers ``name_invalid``.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_rename_candidate(
+            hub, msg["signature_id"], _raw_name(msg["name"]), expect=msg["expect"]
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/review/dismiss",
+        vol.Required("signature_id"): SIG,
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_review_dismiss(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Dismiss a candidate (D-14, D-10 guard).
+
+    Calls the same ``review_actions.async_dismiss_candidate`` the options flow
+    calls, so the visible list and the decision records after it are identical to
+    the options-flow path on the same store (SC2). ``expect`` is the row's token
+    read from ``review/list``; a missing, merged-away or token-mismatched
+    candidate answers ``conflict`` and writes nothing (D-10).
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_dismiss_candidate(
+            hub, msg["signature_id"], expect=msg["expect"]
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/review/merge",
+        vol.Required("signature_id"): SIG,
+        vol.Required("expect"): EXPECT,
+        vol.Required("sources"): SOURCES,
+    }
+)
+async def ws_review_merge(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Merge source candidates into a candidate target (D-14, D-10 guard).
+
+    Calls the same ``review_actions.async_merge_candidate`` the options flow
+    calls, carrying the target's ``expect`` and a ``source_expects`` map for
+    every source. Before any write, a source that equals the target or a repeated
+    source refuses the whole action as ``invalid_request`` (nothing written,
+    PANEL-01 adjacency); ``review_actions`` then re-resolves the target and every
+    source from one under-lock ``visible_candidates()`` read and token-checks
+    each, so a stale or missing source answers ``conflict`` and writes nothing for
+    the target or any source (D-10, T-10-30). An empty ``sources`` list fails
+    schema validation (``invalid_format``) before this handler runs.
+    """
+
+    async def action(hub: Any) -> None:
+        source_ids = [entry["signature_id"] for entry in msg["sources"]]
+        if msg["signature_id"] in source_ids:
+            raise ValueError("A merge source must not be the target")
+        if len(set(source_ids)) != len(source_ids):
+            raise ValueError("Merge sources must be unique")
+        source_expects = {
+            entry["signature_id"]: entry["expect"] for entry in msg["sources"]
+        }
+        await review_actions.async_merge_candidate(
+            hub,
+            msg["signature_id"],
+            source_ids,
+            expect=msg["expect"],
+            source_expects=source_expects,
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+def _target_evidence(
+    hub: Any,
+    target: Mapping[str, Any],
+    visible: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[Any, str] | None:
+    """The evidence value and D-12 state for a traces target, or None when gone.
+
+    A candidate is resolved from one ``visible_candidates()`` read plus
+    ``find_candidate`` (D-14); ``visible`` lets a caller (``powerguesser/compare``)
+    reuse the one list it already read for both sides. A device is resolved from
+    its in-memory record and must be ``confirmed``. ``None`` means the target is
+    gone and the caller answers ``conflict``.
+    """
+    kind = str(target.get("kind") or "")
+    ident = str(target.get("id") or "")
+    if kind == "candidate":
+        candidates = (
+            hub.learning.visible_candidates() if visible is None else visible
+        )
+        cand = review_actions.find_candidate(hub, ident, visible=candidates)
+        if cand is None:
+            return None
+        return review_actions.evidence_view(hub, cand=cand)
+    if kind == "device":
+        devices = getattr(hub, "devices", None)
+        record = devices.record(ident) if devices is not None else None
+        if record is None or record.get("status") != "confirmed":
+            return None
+        return review_actions.evidence_view(hub, dev_uuid=ident)
+    return None
+
+
+def _read_traces_job(
+    hub: Any,
+    starts: list[int],
+    by_start: Mapping[int, Mapping[str, Any]],
+    now_ms: int,
+) -> list[dict[str, Any]]:
+    """Read each known start's trace in one executor job (D-11, T-11-03).
+
+    ``build_context_job`` runs once (executor only) and ``read_trace`` once per
+    run with the tile bucket count. The buffer's gross bounds are read once: a run
+    whose window ends at or before the first gross sample (or an empty buffer) is
+    ``aged`` with a null trace. A per-run SQLite/parse failure becomes a ``state``
+    ``error`` with a null trace, so one bad run never loses the rest.
+    """
+    try:
+        context = hub.learning.build_context_job()
+        bounds = _buffer_bounds(context["buffer_path"])
+    except (sqlite3.Error, ValueError):
+        # The context/bounds reads hit the same buffer as the per-run reads: a
+        # locked/corrupt buffer fails every run, never the whole job (T-11-03).
+        return [
+            {
+                "start_ms": start,
+                "state": "error",
+                "dur_s": by_start[start].get("dur_s"),
+                "trace": None,
+            }
+            for start in starts
+        ]
+    grid_s = int(context.get("grid_s", 30) or 30)
+    step_ms = grid_s * 1000
+    first_ms = bounds[0] if bounds is not None else None
+    out: list[dict[str, Any]] = []
+    for start in starts:
+        occurrence = by_start[start]
+        dur_s = occurrence.get("dur_s")
+        _w_start, w_end = run_window(start, dur_s, step_ms, now_ms)
+        if first_ms is None or w_end <= first_ms:
+            out.append(
+                {"start_ms": start, "state": "aged", "dur_s": dur_s, "trace": None}
+            )
+            continue
+        try:
+            trace = read_trace(context, start, w_end, TILE_BUCKETS)
+        except (sqlite3.Error, ValueError):
+            out.append(
+                {"start_ms": start, "state": "error", "dur_s": dur_s, "trace": None}
+            )
+        else:
+            out.append(
+                {"start_ms": start, "state": "ok", "dur_s": dur_s, "trace": trace}
+            )
+    return out
+
+
+def _buffer_bounds(buffer_path: str) -> tuple[int, int] | None:
+    """The buffer's gross bounds, or None when the buffer is empty (executor only).
+
+    Only the open is guarded (an unreadable file answers like an empty buffer);
+    a ``gross_bounds`` failure (a locked/corrupt database) propagates so the
+    caller's own ``sqlite3.Error`` guard answers its typed error state instead
+    of silently passing the corruption off as an empty buffer."""
+    try:
+        conn = open_readonly(buffer_path)
+    except sqlite3.Error:
+        return None
+    try:
+        return gross_bounds(conn)
+    finally:
+        conn.close()
+
+
+def _side_occurrences(evidence: Any) -> list[Mapping[str, Any]]:
+    """The up-to-25 stored occurrences of one compare side (D-13)."""
+    if not isinstance(evidence, Mapping):
+        return []
+    raw = evidence.get("occurrences")
+    if not isinstance(raw, list):
+        return []
+    return [occ for occ in raw[:OCCURRENCES_SENT] if isinstance(occ, Mapping)]
+
+
+def _compare_traces_job(
+    hub: Any,
+    occ_a: list[Mapping[str, Any]],
+    occ_b: list[Mapping[str, Any]],
+    now_ms: int,
+) -> list[dict[str, Any] | None]:
+    """Read both sides' runs and align their statistics in ONE executor job (D-13).
+
+    ``build_context_job`` runs once (executor only). Each side reads its stored
+    runs over :func:`run_window` and takes the per-sample median/p10/p90 across
+    them with :func:`align_stats`. A run whose window ends at or before the first
+    gross sample (or an empty buffer) is skipped; a per-run read error drops that
+    run. A side with no usable run returns a null trace while its stored figures
+    remain (the aged case). T-11-15: at most 25 narrow reads per side, one job.
+    """
+    try:
+        context = hub.learning.build_context_job()
+        bounds = _buffer_bounds(context["buffer_path"])
+    except (sqlite3.Error, ValueError):
+        # A locked/corrupt buffer leaves both sides without a usable run: the
+        # stored figures remain and the traces are null (the aged shape), never
+        # an exception out of the websocket handler (T-11-15).
+        return [None, None]
+    grid_s = int(context.get("grid_s", 30) or 30)
+    step_ms = grid_s * 1000
+    first_ms = bounds[0] if bounds is not None else None
+    out: list[dict[str, Any] | None] = []
+    for occurrences in (occ_a, occ_b):
+        values: list[Any] = []
+        for occurrence in occurrences:
+            start = occurrence.get("start_ms")
+            if start is None:
+                continue
+            start = int(start)
+            _w_start, w_end = run_window(start, occurrence.get("dur_s"), step_ms, now_ms)
+            if first_ms is None or w_end <= first_ms:
+                continue
+            try:
+                values.append(read_run(context, start, w_end))
+            except (sqlite3.Error, ValueError):
+                continue
+        stats = align_stats(values, TRACE_BUCKETS)
+        out.append(None if stats is None else {"step_ms": int(step_ms), **stats})
+    return out
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/traces",
+        vol.Required("target"): TARGET,
+        vol.Required("starts"): TRACE_STARTS,
+    }
+)
+async def ws_traces(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The power traces of the requested occurrences of one candidate or device (D-11).
+
+    Only the target's own stored occurrences are read: a requested ``start_ms``
+    that is not one of them is dropped here, before any buffer read (T-11-02). An
+    unknown or non-confirmed target answers ``conflict``; evidence that is not
+    ready answers ``{"state": <state>, "traces": []}``. Every read runs in one
+    executor job over narrow windows (T-11-03).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    found = _target_evidence(hub, msg["target"])
+    if found is None:
+        connection.send_error(
+            msg["id"], "conflict", "Candidate changed or is no longer available"
+        )
+        return
+    evidence, state = found
+    if state != "ready" or not isinstance(evidence, Mapping):
+        connection.send_result(msg["id"], {"state": state, "traces": []})
+        return
+
+    occurrences = list(evidence.get("occurrences") or [])[:OCCURRENCES_SENT]
+    by_start: dict[int, Mapping[str, Any]] = {}
+    for occurrence in occurrences:
+        if not isinstance(occurrence, Mapping):
+            continue
+        start = occurrence.get("start_ms")
+        if start is None:
+            continue
+        by_start[int(start)] = occurrence
+    known = [int(start) for start in msg["starts"] if int(start) in by_start]
+    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+    traces = await hass.async_add_executor_job(
+        _read_traces_job, hub, known, by_start, now_ms
+    )
+    connection.send_result(msg["id"], {"state": "ready", "traces": traces})
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/compare",
+        vol.Required("a"): TARGET,
+        vol.Required("b"): TARGET,
+    }
+)
+async def ws_compare(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Two candidates or devices side by side (D-12, D-13).
+
+    Any pair is allowed: candidate or device on either side, switched or program.
+    The two targets resolve at read time against one ``visible_candidates()`` read
+    (T-11-17): an unknown side answers ``conflict``; the same item twice answers
+    ``invalid_request``. Each side carries the stored evidence's figures (null
+    unless ready, never 0) and its name and state; ``diff`` is ``b - a`` with a
+    null wherever either side lacks a value. ``step_comparable`` is false for a
+    switched/program pair, so the step difference is null and the panel reads
+    ``compare.not_comparable`` (the switch-on step and the plateau are different
+    quantities). Read-only: no store is written.
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    target_a = msg["a"]
+    target_b = msg["b"]
+    if target_a == target_b:
+        connection.send_error(
+            msg["id"], "invalid_request", "An item cannot be compared with itself"
+        )
+        return
+    visible = hub.learning.visible_candidates()
+    found_a = _target_evidence(hub, target_a, visible=visible)
+    found_b = _target_evidence(hub, target_b, visible=visible)
+    if found_a is None or found_b is None:
+        connection.send_error(
+            msg["id"], "conflict", "Candidate changed or is no longer available"
+        )
+        return
+    evidence_a, state_a = found_a
+    evidence_b, state_b = found_b
+    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+    traces = await hass.async_add_executor_job(
+        _compare_traces_job,
+        hub,
+        _side_occurrences(evidence_a),
+        _side_occurrences(evidence_b),
+        now_ms,
+    )
+    side_a = compare_side(
+        hub, target_a, evidence_a, state_a, visible=visible, trace=traces[0]
+    )
+    side_b = compare_side(
+        hub, target_b, evidence_b, state_b, visible=visible, trace=traces[1]
+    )
+    step_comparable = side_a["type"] == side_b["type"]
+    connection.send_result(
+        msg["id"],
+        {
+            "a": side_a,
+            "b": side_b,
+            "diff": compare_diff(side_a, side_b, step_comparable=step_comparable),
+            "step_comparable": step_comparable,
+        },
+    )
+
+
+@admin_command({vol.Required("type"): "powerguesser/devices/list"})
+async def ws_devices_list(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The confirmed-device list of the Devices tab (PANEL-05, D-15, owner Q5).
+
+    Read-only: one row per confirmed device in ``confirmed_entries`` order
+    (retired and unconfirmed devices are absent), each with its one honest
+    validation chip and its drift flag. No store is written (T-11-13).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    entries = hub.devices.confirmed_entries()
+    rows = [device_row(hub, str(entry.get("device_uuid") or "")) for entry in entries]
+    connection.send_result(msg["id"], {"devices": rows, "total": len(rows)})
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/detail",
+        vol.Required("uuid"): SIG,
+    }
+)
+async def ws_devices_detail(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """One confirmed device's detail, read-only (PANEL-05; D-15, D-16).
+
+    A retired, unknown or unconfirmed uuid answers a typed ``conflict``. The
+    payload is the row plus the validation figures, the drift block and the
+    device's evidence view (``powerguesser/traces`` reads the traces). Nothing is
+    written (T-11-13).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    uuid = str(msg["uuid"])
+    record = hub.devices.record(uuid)
+    if record is None or record.get("status") != "confirmed":
+        connection.send_error(
+            msg["id"], "conflict", "Device changed or is no longer available"
+        )
+        return
+    detail = device_detail(hub, uuid)
+    evidence, state = review_actions.evidence_view(hub, dev_uuid=uuid)
+    detail["evidence"] = evidence_payload(evidence, state)
+    connection.send_result(msg["id"], detail)
+
+
+@admin_command({vol.Required("type"): "powerguesser/devices/report"})
+async def ws_devices_report(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The latest run_validation report as the panel shows it (PANEL-05, D-17).
+
+    Read-only: it never triggers a run and carries no plug entity id, channel
+    number or signature id (T-11-10). No store is written (T-11-13).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    connection.send_result(msg["id"], report_view(hub))
+
+
+def _capture_state_payload(hub: Any) -> dict[str, Any]:
+    """The ``powerguesser/capture/state`` payload (S6/S7, PANEL-04).
+
+    ``open`` mirrors the server's one open capture (from any surface), ``latest``
+    is the newest terminal capture's CaptureView (owner Q3) or null,
+    ``max_open_min`` is the auto-stop limit in whole minutes and ``targets`` is
+    the S6 option set (one ``visible_candidates()`` read per request).
+    """
+    captures = hub.captures
+    visible = hub.learning.visible_candidates()
+    open_rec = captures._open_record()
+    open_view = None
+    if open_rec is not None:
+        entry = captures._list_view_entry(open_rec)
+        open_view = {
+            "capture_id": open_rec.get("capture_id"),
+            "state": open_rec.get("state"),
+            "started_ms": _iso_to_ms(open_rec.get("press_start_ts")),
+            "target": _target_payload(entry.get("target")),
+        }
+    latest_entry = captures.latest_view()
+    return {
+        "open": open_view,
+        "latest": capture_view(hub, latest_entry) if latest_entry is not None else None,
+        "max_open_min": int(round(LIVE_MAX_OPEN_S / 60)),
+        "targets": capture_targets(hub, visible),
+    }
+
+
+def _iso_to_ms(value: Any) -> int | None:
+    """A stored ISO timestamp as epoch milliseconds, or None."""
+    if value is None:
+        return None
+    parsed = dt_util.parse_datetime(str(value))
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.UTC)
+    return int(round(parsed.timestamp() * 1000))
+
+
+@admin_command({vol.Required("type"): "powerguesser/capture/state"})
+async def ws_capture_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The Capture tab's server-mirrored state (PANEL-04; D-03, D-14).
+
+    Read-only: no store is written. It mirrors the server's one open capture and
+    the newest terminal capture, so the card follows a capture opened on any
+    surface (owner Q3, Pitfall 18).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    connection.send_result(msg["id"], _capture_state_payload(hub))
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/start",
+        vol.Required("target_type"): CAPTURE_TARGET,
+        vol.Required("target"): str,
+    }
+)
+async def ws_capture_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a live capture from the Capture tab (PANEL-04, owner Q6).
+
+    The handler passes ``label=target`` and ``target=target``: for an existing
+    target the stored label is the target id, never its display name (the label
+    can reach the LLM prompt under the names opt-in, T-11-20); for a new device
+    the target text is the typed name.
+    """
+
+    async def action(hub: Any) -> Mapping[str, Any] | None:
+        return await hub.captures.async_start(
+            label=msg["target"],
+            target_type=msg["target_type"],
+            target=msg["target"],
+        )
+
+    await _run_capture(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/stop",
+        vol.Optional("capture_id"): SIG,
+    }
+)
+async def ws_capture_stop(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Stop the panel's open live capture; answers ``resolving`` (owner Q2)."""
+
+    async def action(hub: Any) -> Mapping[str, Any] | None:
+        return await hub.captures.async_stop(msg.get("capture_id"))
+
+    await _run_capture(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/cancel",
+        vol.Optional("capture_id"): SIG,
+    }
+)
+async def ws_capture_cancel(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Cancel the panel's open live capture (owner Q2); idempotent."""
+
+    async def action(hub: Any) -> Mapping[str, Any] | None:
+        return await hub.captures.async_cancel(msg.get("capture_id"))
+
+    await _run_capture(hass, connection, msg, action)
+
+
+def _capture_trace_job(
+    hub: Any, record: Mapping[str, Any], now_ms: int
+) -> dict[str, Any]:
+    """Read a settled capture's trace over its run plus TRACE_PAD_S each side (D-11).
+
+    One executor job: ``build_context_job`` once, then ``read_trace`` over
+    ``rise - 300 s .. fall + 300 s`` (clamped to ``now``) with TRACE_BUCKETS. A
+    record with no snapped pair is ``none``; a window that ends at or before the
+    buffer's first gross sample (or an empty buffer) is ``aged`` with a null trace.
+    """
+    try:
+        context = hub.learning.build_context_job()
+    except (sqlite3.Error, ValueError):
+        return {"state": "error", "trace": None}
+    result = record.get("result")
+    result = result if isinstance(result, Mapping) else {}
+    rise = result.get("rise_ms")
+    fall = result.get("fall_ms")
+    if rise is None or fall is None:
+        return {"state": "none", "trace": None}
+    start_ms = int(rise) - TRACE_PAD_S * 1000
+    end_ms = min(int(fall) + TRACE_PAD_S * 1000, now_ms)
+    try:
+        bounds = _buffer_bounds(context["buffer_path"])
+    except (sqlite3.Error, ValueError):
+        return {"state": "error", "trace": None}
+    first_ms = bounds[0] if bounds is not None else None
+    if first_ms is None or end_ms <= first_ms:
+        return {"state": "aged", "trace": None}
+    try:
+        trace = read_trace(context, start_ms, end_ms, TRACE_BUCKETS)
+    except (sqlite3.Error, ValueError):
+        return {"state": "error", "trace": None}
+    return {"state": "ok", "trace": trace}
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/trace",
+        vol.Required("capture_id"): SIG,
+    }
+)
+async def ws_capture_trace(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The settled capture's trace over its run plus 300 s each side (S8).
+
+    Read-only. An unknown id is refused as ``not_found``; a record without a
+    snapped pair answers ``{"state": "none", "trace": null}``; a window that aged
+    out of the buffer answers ``aged`` and the stored values stay (S8 aged-out).
+    One narrow read runs in one executor job (T-11-15).
+    """
+    capture_id = str(msg["capture_id"])
+
+    async def action(hub: Any) -> Mapping[str, Any] | None:
+        record = hub.captures._find(capture_id)
+        if record is None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="capture_not_found",
+                translation_placeholders={"capture_id": capture_id},
+            )
+        now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+        return await hass.async_add_executor_job(
+            _capture_trace_job, hub, record, now_ms
+        )
+
+    await _run_capture(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/delete",
+        vol.Required("capture_id"): SIG,
+    }
+)
+async def ws_capture_delete(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Delete a capture record (S11, CAP-05, D-03); idempotent on an unknown id."""
+
+    async def action(hub: Any) -> Mapping[str, Any] | None:
+        return await hub.captures.async_delete(str(msg["capture_id"]))
+
+    await _run_capture(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/reassign",
+        vol.Required("capture_id"): SIG,
+        vol.Required("target_type"): CAPTURE_TARGET,
+        vol.Required("target"): str,
+    }
+)
+async def ws_capture_reassign(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Re-target a capture (S11, CAP-05, D-03).
+
+    The handler passes ``target`` as the target text: for an existing target the
+    stored label is the target id, never a display name (owner Q6, T-11-20).
+    """
+
+    async def action(hub: Any) -> Mapping[str, Any] | None:
+        return await hub.captures.async_reassign(
+            str(msg["capture_id"]),
+            target_type=msg["target_type"],
+            target=msg["target"],
+        )
+
+    await _run_capture(hass, connection, msg, action)
+
+
+def _residual_job(
+    hub: Any, range_ms: int, end_ms: int | None, now_ms: int
+) -> dict[str, Any]:
+    """Read the residual chart's window and the buffer bounds in one job (D-07).
+
+    The server decides the window (Pattern 3): without ``end_ms`` the newest page
+    ends at the server's ``now``; a supplied ``end_ms`` is clamped to ``now`` and,
+    together with ``range_ms``, to the 90-day retention floor so nothing earlier
+    than ``now - 90 d`` is ever read (T-11-25). ``start`` is aligned down to the
+    learner grid and then floored at the retention edge, so a caller can never
+    reach past the buffer. ``range_ms`` is one of the four closed-set values.
+
+    A locked/corrupt buffer (the context build, the residual read or the bounds
+    read raising ``sqlite3.Error``/``ValueError``) answers ``state`` ``error``
+    with a null trace — the chart's typed error payload — never an exception
+    out of the websocket handler.
+    """
+    context: dict[str, Any] | None
+    try:
+        context = hub.learning.build_context_job()
+    except (sqlite3.Error, ValueError):
+        context = None
+    grid_s = int(context.get("grid_s", 30) or 30) if context is not None else 30
+    step_ms = max(1, grid_s * 1000)
+    if end_ms is None:
+        end = int(now_ms)
+    else:
+        end = min(int(end_ms), int(now_ms))
+    floor_end = int(now_ms) - RETENTION_MS + int(range_ms)
+    if end < floor_end:
+        end = floor_end
+    start = end - int(range_ms)
+    start = (start // step_ms) * step_ms
+    retention_floor = int(now_ms) - RETENTION_MS
+    if start < retention_floor:
+        start = retention_floor
+    trace: dict[str, Any] | None = None
+    bounds: tuple[int, int] | None = None
+    state = "ok"
+    if context is None:
+        state = "error"
+    else:
+        try:
+            trace = read_residual(context, start, end, RESIDUAL_BUCKETS)
+            bounds = _buffer_bounds(context["buffer_path"])
+        except (sqlite3.Error, ValueError):
+            state = "error"
+            trace = None
+            bounds = None
+    return {
+        "state": state,
+        "start_ms": int(start),
+        "end_ms": int(end),
+        "grid_s": int(grid_s),
+        "trace": trace,
+        "buffer_start_ms": None if bounds is None else int(bounds[0]),
+        "newest_ms": None if bounds is None else int(bounds[1]),
+        "loaded_at_ms": int(now_ms),
+    }
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/residual",
+        vol.Required("range_s"): RESIDUAL_RANGE,
+        vol.Optional("end_ms"): vol.All(int, vol.Range(min=0, max=TRACE_START_MAX_MS)),
+    }
+)
+async def ws_capture_residual(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """The unexplained power over one of the four ranges for the residual chart (D-07).
+
+    Read-only. Without ``end_ms`` the newest page ends at the server's ``now`` and
+    the writer is flushed first, so the chart is not up to 60 s behind (Pitfall 4,
+    A8); a paged read (with ``end_ms``) flushes nothing. ``range_s`` is a closed
+    set; the window is clamped to the 90-day buffer and the server's now. The read
+    is capped at RESIDUAL_BUCKETS min/max buckets in one executor job (T-11-24).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+    requested_end = msg.get("end_ms")
+    if requested_end is None:
+        writer = getattr(hub, "writer", None)
+        if writer is not None:
+            await writer.async_flush()
+    payload = await hass.async_add_executor_job(
+        _residual_job,
+        hub,
+        int(msg["range_s"]) * 1000,
+        None if requested_end is None else int(requested_end),
+        now_ms,
+    )
+    connection.send_result(msg["id"], payload)
+
+
+def _capture_refusal_result(
+    msg: dict[str, Any], err: ServiceValidationError
+) -> dict[str, Any]:
+    """The ``{ok: false, refused}`` answer for a typed capture refusal (T-11-19)."""
+    return {
+        "ok": False,
+        "refused": {
+            "code": _capture_code(err),
+            "details": _capture_refusal_details(err),
+        },
+    }
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/preview",
+        vol.Required("start"): ISO_TIME,
+        vol.Required("end"): ISO_TIME,
+        vol.Required("target_type"): CAPTURE_TARGET,
+        vol.Required("target"): str,
+    }
+)
+async def ws_capture_preview(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Read-only dry-run of a drawn window (S8 preview, D-01, PANEL-04).
+
+    Writes nothing at all (T-11-28); the answer is ``{"ok": true, "preview":
+    PreviewView}``. A window refusal answers the usual typed refusal; a target
+    that no longer resolves answers the Phase 10 ``conflict`` (UI-SPEC
+    Interaction: preview against a replaced target reloads the list).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        out = await hub.captures.async_preview_window(
+            start=msg["start"],
+            end=msg["end"],
+            target_type=msg["target_type"],
+            target=msg["target"],
+        )
+    except ServiceValidationError as err:
+        if _capture_code(err) == "target_unknown":
+            connection.send_error(
+                msg["id"], "conflict", "Target changed or is no longer available"
+            )
+        else:
+            connection.send_result(msg["id"], _capture_refusal_result(msg, err))
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": "invalid_request", "details": {}}},
+        )
+    else:
+        connection.send_result(
+            msg["id"], {"ok": True, "preview": preview_view(hub, out)}
+        )
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/capture/create",
+        vol.Required("start"): ISO_TIME,
+        vol.Required("end"): ISO_TIME,
+        vol.Required("target_type"): CAPTURE_TARGET,
+        vol.Required("target"): str,
+        vol.Required("expect_rise_ms"): EXPECT_MS,
+        vol.Required("expect_fall_ms"): EXPECT_MS,
+    }
+)
+async def ws_capture_create(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Commit a previewed drawn window (S8 Create, D-02, PANEL-04).
+
+    Carries the previewed rise/fall ms (D-02). When the authoritative re-snap
+    differs on either time, nothing is saved and the answer is
+    ``{"ok": false, "refused": {"code": "resnap"}, "preview": PreviewView}`` with a
+    fresh preview to accept (T-11-29). Success answers
+    ``{"ok": true, "capture": CaptureView}``; the label is the target text (owner
+    Q6), exactly as ``capture/start``.
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    expect = (msg.get("expect_rise_ms"), msg.get("expect_fall_ms"))
+    try:
+        entry = await hub.captures.async_capture_window(
+            start=msg["start"],
+            end=msg["end"],
+            label=msg["target"],
+            target_type=msg["target_type"],
+            target=msg["target"],
+            expect=expect,
+        )
+    except CaptureResnapped:
+        try:
+            out = await hub.captures.async_preview_window(
+                start=msg["start"],
+                end=msg["end"],
+                target_type=msg["target_type"],
+                target=msg["target"],
+            )
+        except ServiceValidationError as err:
+            connection.send_result(msg["id"], _capture_refusal_result(msg, err))
+            return
+        connection.send_result(
+            msg["id"],
+            {
+                "ok": False,
+                "refused": {"code": "resnap", "details": {}},
+                "preview": preview_view(hub, out),
+            },
+        )
+    except ServiceValidationError as err:
+        connection.send_result(msg["id"], _capture_refusal_result(msg, err))
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": "invalid_request", "details": {}}},
+        )
+    else:
+        connection.send_result(
+            msg["id"], {"ok": True, "capture": capture_view(hub, entry)}
+        )
+
+
+@callback
+def async_register_commands(hass: HomeAssistant) -> None:
+    """Register every ``powerguesser/*`` command.
+
+    This is the only place commands are registered. Called once per process from
+    ``async_setup``.
+    """
+    websocket_api.async_register_command(hass, ws_info)
+    websocket_api.async_register_command(hass, ws_review_list)
+    websocket_api.async_register_command(hass, ws_review_candidate)
+    websocket_api.async_register_command(hass, ws_review_confirm)
+    websocket_api.async_register_command(hass, ws_review_rename)
+    websocket_api.async_register_command(hass, ws_review_dismiss)
+    websocket_api.async_register_command(hass, ws_review_merge)
+    websocket_api.async_register_command(hass, ws_traces)
+    websocket_api.async_register_command(hass, ws_compare)
+    websocket_api.async_register_command(hass, ws_devices_list)
+    websocket_api.async_register_command(hass, ws_devices_detail)
+    websocket_api.async_register_command(hass, ws_devices_report)
+    websocket_api.async_register_command(hass, ws_capture_state)
+    websocket_api.async_register_command(hass, ws_capture_start)
+    websocket_api.async_register_command(hass, ws_capture_stop)
+    websocket_api.async_register_command(hass, ws_capture_cancel)
+    websocket_api.async_register_command(hass, ws_capture_trace)
+    websocket_api.async_register_command(hass, ws_capture_residual)
+    websocket_api.async_register_command(hass, ws_capture_preview)
+    websocket_api.async_register_command(hass, ws_capture_create)
+    websocket_api.async_register_command(hass, ws_capture_delete)
+    websocket_api.async_register_command(hass, ws_capture_reassign)
+
+
+async def async_setup_panel(hass: HomeAssistant, entry: Any) -> None:
+    """Register the static bundle route (once per process) and the panel (D-09).
+
+    Guarded (D-04): a broken install where the bundle cannot be read, or where a
+    duplicate panel path raises, must never fail integration setup.
+    """
+    # Drop an earlier setup's hash first, so ``powerguesser/info`` never reports
+    # bytes that can no longer be read (D-09).
+    hass.data.pop(DATA_BUNDLE_HASH, None)
+    try:
+        hash_value = await hass.async_add_executor_job(bundle_hash)
+        hass.data[DATA_BUNDLE_HASH] = hash_value
+        if not hass.data.get(DATA_STATIC):
+            # Single bundle FILE, never the directory (Pitfall 12): nothing else
+            # is exposed and no directory index exists.
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(STATIC_URL, str(BUNDLE_PATH), cache_headers=False)]
+            )
+            hass.data[DATA_STATIC] = True
+        # Clear a stale registration (idempotent even after a failed unload).
+        frontend.async_remove_panel(hass, PANEL_URL_PATH, warn_if_unknown=False)
+        await panel_custom.async_register_panel(
+            hass,
+            frontend_url_path=PANEL_URL_PATH,
+            webcomponent_name=WEBCOMPONENT,
+            sidebar_title=SIDEBAR_TITLE,
+            sidebar_icon=SIDEBAR_ICON,
+            module_url=f"{STATIC_URL}?v={hash_value}",
+            require_admin=True,
+        )
+    except (ValueError, RuntimeError, OSError) as err:
+        _LOGGER.warning("PowerGuesser panel not registered: %s", err)
+
+
+@callback
+def async_remove_panel(hass: HomeAssistant) -> None:
+    """Remove the PowerGuesser sidebar panel (D-09)."""
+    frontend.async_remove_panel(hass, PANEL_URL_PATH, warn_if_unknown=False)

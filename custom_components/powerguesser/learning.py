@@ -1433,6 +1433,14 @@ class LearningSupervisor:
         """
         return self._display_name(candidate)
 
+    def session_target_active(self, kind: str, ident: str) -> bool:
+        """Public alias of ``_session_target_active`` for the panel read side (D-09, D-11).
+
+        A thin public wrapper so ``panel_api`` does not call a private name; the
+        read-time rule itself is documented on the private method.
+        """
+        return self._session_target_active(kind, ident)
+
     def _display_name(self, candidate: dict[str, Any]) -> str:
         """Display name without merge info: decision name, else label.
 
@@ -2798,6 +2806,11 @@ class LearningSupervisor:
             # job keeps its exact shape (the trigger is holdout_windows()).
             if capture_windows:
                 job_compile["capture_windows"] = capture_windows
+            # Plan 11-02 (D-10): only an evidence-carrying compile job needs the
+            # HA time zone for its heat counts, so the Plan 04-13 golden job and
+            # the shadow pass (with_evidence False) keep their exact shape.
+            if with_evidence:
+                job_compile["tz_name"] = str(dt_util.get_default_time_zone())
             job_compile_path = stage_dir / f"job_compile_{round_num}.json"
             job_compile_path.write_text(
                 json.dumps(job_compile, indent=2), encoding="utf-8"
@@ -3353,6 +3366,8 @@ class LearningSupervisor:
                     # and the computed_at stamp the HA-free engine reads.
                     "with_evidence": True,
                     "now_iso": dt_util.utcnow().isoformat(),
+                    # Plan 11-02 (D-10): the HA time zone for the heat counts.
+                    "tz_name": str(dt_util.get_default_time_zone()),
                 }
                 job_path = stage_dir / "job_rescore.json"
                 job_path.write_text(json.dumps(job_rescore, indent=2), encoding="utf-8")
@@ -3881,11 +3896,15 @@ class LearningSupervisor:
                 for source in device_sources
             ]
             now_iso = dt_util.utcnow().isoformat()
+            # Plan 11-02 (D-10): the HA time zone reaches the evidence stage so
+            # its heat counts bucket in the same zone the panel names.
+            tz_name = str(dt_util.get_default_time_zone())
 
             def _prepare_evidence(
                 cand_artefacts: list[dict[str, Any]],
                 device_artefacts: list[dict[str, Any]],
                 now_iso: str,
+                tz_name: str,
             ) -> tuple[Path, Path]:
                 new_dir = Path(tempfile.mkdtemp(prefix="powerguesser-evidence-"))
                 # Only job_extract is used, and never via shadow=True: the shadow
@@ -3899,13 +3918,14 @@ class LearningSupervisor:
                     "stage_dir": str(new_dir),
                     "candidates": cand_artefacts + device_artefacts,
                     "now_iso": now_iso,
+                    "tz_name": tz_name,
                 }
                 job_path = new_dir / "job_evidence.json"
                 job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
                 return new_dir, job_path
 
             stage_dir, job_path = await self.hass.async_add_executor_job(
-                _prepare_evidence, cand_artefacts, device_artefacts, now_iso
+                _prepare_evidence, cand_artefacts, device_artefacts, now_iso, tz_name
             )
             res = _require_outputs(
                 "evidence", await self._async_run_stage("evidence", job_path)
