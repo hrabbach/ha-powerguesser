@@ -7,11 +7,13 @@
 // Starts the dev server, then drives `gsd-browser` (the project's approved
 // browser tool; not Playwright) once per theme x language x width. Each page load
 // runs every scenario of the surface and returns one `__pgAudit` line per
-// scenario, so a surface stays under 60 browser calls. One screenshot per page
-// load (and each failing combination) is written to frontend/node_modules/.cache/
-// audit/. Exits 1 on any FAIL line, on a surface that is not registered, on zero
-// combinations, or when the surface probed fewer cells than it declares (with a
-// 9-cell floor).
+// scenario. A surface at the default two widths stays under 60 browser calls; a
+// surface that declares its own `widths` (the merge surface's three) probes
+// 4 themes x 2 languages x its widths. No assertion caps calls. One screenshot
+// per page load (and each failing combination) is written to frontend/
+// node_modules/.cache/audit/. Exits 1 on any FAIL line, on a surface that is not
+// registered, on zero combinations, or when the surface probed fewer cells than
+// it declares (with a 9-cell floor).
 import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -118,6 +120,9 @@ const declaredCells = new Set(
   surfaces[surface].scenarios.flatMap((scenario) => Object.keys(scenario.cells)),
 ).size;
 const minCells = Math.max(MIN_CELLS, declaredCells);
+// A surface may declare its own widths (the merge surface's 360 / 768 / 1280 px);
+// every other surface keeps the default two.
+const surfaceWidths = surfaces[surface].widths ?? WIDTHS;
 
 let failures = 0;
 let lines = 0;
@@ -127,7 +132,7 @@ const cells = new Set();
 try {
   for (const theme of THEMES) {
     for (const lang of LANGS) {
-      for (const [width, height] of WIDTHS) {
+      for (const [width, height] of surfaceWidths) {
         combinations += 1;
         const combo = `${theme}/${lang}/${width}`;
         // One `cfg` parameter keeps the URL free of `&` (a cmd.exe separator on

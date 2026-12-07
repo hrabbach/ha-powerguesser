@@ -26,13 +26,13 @@ import {
   formatWeekdays,
   formatWhen,
 } from "../lib/format.ts";
-import { type Evidence } from "../lib/api.ts";
+import { type BelowMin, type DismissedRun, type Evidence } from "../lib/api.ts";
 import { heatState, type Heat } from "../lib/heatmap.ts";
 import "./pg-button.ts";
 import "./pg-chip.ts";
 import "./pg-heatmap.ts";
 import "./pg-runs-table.ts";
-import { type Occurrence } from "./pg-runs-table.ts";
+import { type Occurrence, type PgRunsTable } from "./pg-runs-table.ts";
 
 /** The evidence payload keys this card reads (the server's structured object). */
 interface EvidenceData {
@@ -63,6 +63,13 @@ interface EvidenceData {
     phase?: string | null;
   } | null;
   hints?: string[];
+  // The dismissal read model (DISM-04); absent when nothing applies.
+  dismissed?: DismissedRun[];
+  // The D-15 below-minimum flag of the read model (DISM-06).
+  below_min?: BelowMin | null;
+  // True while the stored figures are being refreshed after a dismissal or
+  // restore (Plan 07); absent means false (D-18a).
+  recomputing?: boolean;
 }
 
 export class PgEvidence extends LitElement {
@@ -72,12 +79,25 @@ export class PgEvidence extends LitElement {
     tz: { type: String },
     evidence: { attribute: false },
     checking: { type: Boolean },
+    // `"kind:id"` of the open detail, forwarded to the runs table so its
+    // `Show all` expands only within one target (UI-SPEC S17/S21).
+    targetKey: { type: String },
+    // The start_ms whose dismissal is in flight, forwarded to the runs table.
+    pendingStart: { type: Number },
+    // The tombstone id whose restore is in flight, forwarded to the S21 list.
+    pendingRestoreId: { type: String },
+    // Offline: forwarded so the Dismiss buttons are aria-disabled.
+    offline: { type: Boolean },
   };
 
   declare lang: Lang;
   declare tz: string;
   declare evidence: Evidence | null;
   declare checking: boolean;
+  declare targetKey: string;
+  declare pendingStart: number | null;
+  declare pendingRestoreId: string | null;
+  declare offline: boolean;
 
   static styles = [
     tokens,
@@ -178,6 +198,14 @@ export class PgEvidence extends LitElement {
         margin: 0;
         color: var(--pg-text-2);
       }
+
+      /* The S22 item 3 recompute line: a neutral Label line between Recent runs
+         and Rhythm, never dimming the sections below (Phase 10 rule). */
+      .recompute {
+        margin: 0;
+        color: var(--pg-text-2);
+        overflow-wrap: anywhere;
+      }
     `,
   ];
 
@@ -196,6 +224,30 @@ export class PgEvidence extends LitElement {
     this.dispatchEvent(
       new CustomEvent("pg-check", { bubbles: true, composed: true }),
     );
+  }
+
+  private _runsTable(): PgRunsTable | null {
+    return this.renderRoot.querySelector("pg-runs-table");
+  }
+
+  /** Forward focus to the runs table (UI-SPEC S17: the next row's button). */
+  focusRun(startMs: number): void {
+    this._runsTable()?.focusRun(startMs);
+  }
+
+  /** Forward focus to the runs heading (UI-SPEC S17: no row left). */
+  focusHeading(): void {
+    this._runsTable()?.focusHeading();
+  }
+
+  /** Forward focus to a dismissed row's Restore button (UI-SPEC S21). */
+  focusRestore(id: string): void {
+    this._runsTable()?.focusRestore(id);
+  }
+
+  /** Forward focus to the dismissed list's disclosure button (UI-SPEC S21). */
+  focusDisclosure(): void {
+    this._runsTable()?.focusDisclosure();
   }
 
   private _overview(lang: Lang, data: EvidenceData | null) {
@@ -395,7 +447,7 @@ export class PgEvidence extends LitElement {
           class="check"
           variant="text"
           .label=${t(lang, "evidence.pending_action")}
-          .disabled=${this.checking}
+          .disabled=${this.checking || this.offline}
           @click=${this._onCheck}
         ></pg-button>
       `;
@@ -411,8 +463,27 @@ export class PgEvidence extends LitElement {
               .tz=${this.tz}
               .occurrences=${data.occurrences ?? []}
               .nTotal=${data.n_total ?? (data.occurrences?.length ?? 0)}
+              .targetKey=${this.targetKey}
+              .dismissedCount=${data.dismissed?.length ?? 0}
+              .dismissed=${data.dismissed ?? []}
+              .belowMin=${data.below_min ?? null}
+              .pendingRestoreId=${this.pendingRestoreId}
+              .pendingStart=${this.pendingStart}
+              .offline=${this.offline}
             ></pg-runs-table>
           </section>
+          ${data.recomputing === true
+            ? html`<p class="recompute pg-label">
+                ${t(lang, "evidence.recomputing")}
+                <pg-button
+                  variant="text"
+                  focus="inset"
+                  .label=${t(lang, "evidence.pending_action")}
+                  .disabled=${this.checking || this.offline}
+                  @click=${this._onCheck}
+                ></pg-button>
+              </p>`
+            : nothing}
           <section>
             <h4 class="pg-heading">${t(lang, "rhythm.heading")}</h4>
             ${this._rhythm(lang, data)}

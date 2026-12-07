@@ -16,6 +16,7 @@ import {
   type CompareView,
   type DeviceDetail,
   type DeviceRow,
+  type MergeUndo,
   type ReportView,
 } from "../lib/api.ts";
 import "./pg-button.ts";
@@ -43,6 +44,15 @@ export class PgDevicesTab extends LitElement {
     compare: { attribute: false },
     checking: { type: Boolean },
     disabled: { type: Boolean },
+    proposalPending: { type: String },
+    proposalError: { type: String },
+    offline: { type: Boolean },
+    // The undoable or blocked merge forwarded to the detail (D-15, S29).
+    mergeUndo: { attribute: false },
+    // The start_ms whose occurrence dismissal is in flight (UI-SPEC S17).
+    pendingStart: { type: Number },
+    // The tombstone id whose occurrence restore is in flight (UI-SPEC S21).
+    pendingRestoreId: { type: String },
   };
 
   declare lang: Lang;
@@ -61,6 +71,12 @@ export class PgDevicesTab extends LitElement {
   declare compare: CompareView | null;
   declare checking: boolean;
   declare disabled: boolean;
+  declare proposalPending: "accept" | "discard" | null;
+  declare proposalError: string | null;
+  declare offline: boolean;
+  declare mergeUndo: MergeUndo | null;
+  declare pendingStart: number | null;
+  declare pendingRestoreId: string | null;
 
   static styles = [
     tokens,
@@ -240,6 +256,14 @@ export class PgDevicesTab extends LitElement {
         .evidence=${this.detail.evidence}
         .checking=${this.checking}
         .disabled=${this.disabled}
+        .proposal=${this.detail.proposal}
+        .proposalPending=${this.proposalPending}
+        .proposalError=${this.proposalError}
+        .offline=${this.offline}
+        .pendingMerge=${this.detail.pending_merge}
+        .mergeUndo=${this.detail.merge_undo}
+        .pendingStart=${this.pendingStart}
+        .pendingRestoreId=${this.pendingRestoreId}
       ></pg-device-detail>`;
     }
     if (this.detailLoading) {

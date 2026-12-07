@@ -6,6 +6,11 @@ import assert from "node:assert/strict";
 import {
   driftView,
   figureKey,
+  mergeRange,
+  outcomeReasonKey,
+  proposalBasisKey,
+  proposalScores,
+  proposalSourceKey,
   reportBodyKey,
   reportChipKey,
   reportDetailsOffered,
@@ -33,6 +38,8 @@ function row(overrides: Partial<DeviceRow>): DeviceRow {
     error_pct: null,
     split_pct: null,
     drift: false,
+    update_available: false,
+    merge_pending: false,
     ...overrides,
   };
 }
@@ -134,5 +141,87 @@ test("the report state maps to its chip, body and details rule (UI-SPEC S14)", (
   assert.equal(reportDetailsOffered("refused"), true);
   assert.equal(reportDetailsOffered("not_passed"), true);
   assert.equal(reportDetailsOffered("passed"), true);
+});
+
+test("proposalScores returns the active/proposed pair and the rounded change (S15, D-25)", () => {
+  assert.deepEqual(proposalScores({ active_S: 0.81, proposed_S: 0.8178 }), {
+    active: 0.81,
+    proposed: 0.8178,
+    change: 0.0078,
+  });
+  // Equal scores change by exactly 0 (the card renders it unsigned 0.0000).
+  assert.deepEqual(proposalScores({ active_S: 0.5, proposed_S: 0.5 }), {
+    active: 0.5,
+    proposed: 0.5,
+    change: 0,
+  });
+  // A missing score makes the change null, never 0.
+  assert.deepEqual(proposalScores({ active_S: null, proposed_S: 0.8178 }), {
+    active: null,
+    proposed: 0.8178,
+    change: null,
+  });
+  assert.deepEqual(proposalScores({ active_S: 0.81, proposed_S: null }), {
+    active: 0.81,
+    proposed: null,
+    change: null,
+  });
+});
+
+test("proposalSourceKey names the three known sources and falls back to unknown", () => {
+  assert.equal(proposalSourceKey("learning"), "prop.source.learning");
+  assert.equal(proposalSourceKey("capture"), "prop.source.capture");
+  assert.equal(proposalSourceKey("merge"), "prop.source.merge");
+  assert.equal(proposalSourceKey("weird"), "prop.source.unknown");
+  assert.equal(proposalSourceKey(null), "prop.source.unknown");
+});
+
+test("proposalBasisKey names the learning-split basis and falls back to unknown", () => {
+  assert.equal(proposalBasisKey("learning_split_val"), "prop.score_note");
+  assert.equal(proposalBasisKey("weird_basis"), "prop.score_basis_unknown");
+  assert.equal(proposalBasisKey(null), "prop.score_basis_unknown");
+});
+
+test("proposalBasisKey maps merge_holdout to its note (S28, D-11)", () => {
+  assert.equal(proposalBasisKey("merge_holdout"), "prop.score_note.merge_holdout");
+});
+
+// --- Phase 14 merge rules (S28, S30) ----------------------------------------
+
+test("mergeRange prints one date for a same-day span, else the range (L480@3fab1ca)", () => {
+  const day = Date.UTC(2026, 11, 1);
+  // Two runs at 06:00 and 21:00 of one local day: one date, never "to" itself.
+  assert.equal(
+    mergeRange("en", day + 6 * 3_600_000, day + 21 * 3_600_000, "UTC"),
+    "2026-12-01",
+  );
+  // Two local days: the range.
+  assert.equal(
+    mergeRange("en", Date.UTC(2026, 11, 1), Date.UTC(2026, 11, 2), "UTC"),
+    "2026-12-01 to 2026-12-02",
+  );
+  // A missing last day prints the first alone.
+  assert.equal(mergeRange("en", Date.UTC(2026, 11, 1), null, "UTC"), "2026-12-01");
+  // A missing first returns null (the card prints only the run count).
+  assert.equal(mergeRange("en", null, Date.UTC(2026, 11, 2), "UTC"), null);
+});
+
+test("outcomeReasonKey names the nine known codes and falls back to unknown (S30, D-02)", () => {
+  const known = [
+    "gate_failed",
+    "ab_failed",
+    "retention_failed",
+    "refit_error",
+    "discarded",
+    "target_gone",
+    "run_dismissed",
+    "undone",
+    "insufficient_data",
+  ];
+  for (const code of known) {
+    assert.equal(outcomeReasonKey(code), `mrg.out.reason.${code}`);
+  }
+  assert.equal(outcomeReasonKey("weird_code"), "mrg.out.reason.unknown");
+  assert.equal(outcomeReasonKey(null), "mrg.out.reason.unknown");
 });
 

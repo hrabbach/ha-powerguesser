@@ -10,7 +10,7 @@
 import { LitElement, css, html, nothing } from "lit";
 
 import { tokens } from "../styles/tokens.ts";
-import { t, type Lang } from "../lib/i18n.ts";
+import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatDecimal, formatRange, formatWhen } from "../lib/format.ts";
 import { reportBodyKey, reportChipKey, reportDetailsOffered } from "../lib/devices-view.ts";
 import { type ReportClass, type ReportSession, type ReportView } from "../lib/api.ts";
@@ -82,6 +82,12 @@ export class PgValidationReport extends LitElement {
       }
 
       .run-at {
+        color: var(--pg-text-2);
+      }
+
+      /* The excluded-from-learning line (S22): Label --pg-text-2, matching the
+         device-detail copy (review round 2, #20). */
+      .excluded {
         color: var(--pg-text-2);
       }
 
@@ -545,6 +551,11 @@ export class PgValidationReport extends LitElement {
             </p>`
           : nothing}
         ${this._body(lang, report)}
+        ${report.excluded_total >= 1
+          ? html`<p class="excluded pg-label">
+              ${tn(lang, "val.excluded", report.excluded_total)}
+            </p>`
+          : nothing}
         ${offered
           ? html`<button
               class="toggle"

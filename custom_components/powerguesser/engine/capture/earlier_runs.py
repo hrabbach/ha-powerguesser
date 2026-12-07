@@ -27,14 +27,11 @@ from ..detect.replay import replay_online
 from ..learning.worker import _load_job_residual
 from . import preview as preview_mod
 from .config import DEFAULT_CONFIG, CaptureConfig
+from .grid import align_down
 
 _MS_PER_DAY = 86_400_000
 _BASIS_TEMPLATE = "this capture's tolerance box on the last {days} days"
 _UNAVAILABLE = "unavailable"
-
-
-def _align_down(value_ms: int, step_ms: int) -> int:
-    return (value_ms // step_ms) * step_ms
 
 
 _DAYS_RE = re.compile(r"last\s+([0-9]+(?:\.[0-9]+)?)\s+days")
@@ -85,8 +82,8 @@ def earlier_runs(
     if not artefact:
         return {"n": None, "basis": _UNAVAILABLE}
 
-    end_ms = _align_down(int(rise_ms), step_ms)
-    start_ms = _align_down(
+    end_ms = align_down(int(rise_ms), step_ms)
+    start_ms = align_down(
         int(rise_ms) - config.earlier_runs_lookback_days * _MS_PER_DAY, step_ms
     )
 

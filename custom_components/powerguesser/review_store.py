@@ -1,6 +1,6 @@
 """Review store and normalisation for PowerGuesser candidates."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 import logging
 from typing import Any
@@ -488,4 +488,78 @@ class ReviewStore:
                 "decided_at": now,
                 "fingerprint": dict(s_fp or {}),
             }
+        await self._store.async_save({"decisions": self._decisions})
+
+    async def async_set_merge_outcome(
+        self, sig_id: str, outcome: Mapping[str, Any]
+    ) -> None:
+        """Write the user-visible merge outcome on a record and save (D-02, S30).
+
+        Key-preserving ({**rec}): the outcome lives beside the record's other
+        keys and never changes its status (no new review status value, D-01). A
+        record that does not exist yet starts empty, exactly like
+        ``async_record_confirm_override``. Readers tolerate an absent or
+        non-Mapping ``merge_outcome`` (a hand-edited Store must not raise).
+        """
+        rec = self._decisions.get(sig_id, {})
+        self._decisions[sig_id] = {**rec, "merge_outcome": dict(outcome)}
+        await self._store.async_save({"decisions": self._decisions})
+
+    async def async_clear_merge_outcomes(
+        self, sigs: Iterable[str] | None = None
+    ) -> None:
+        """Clear merge outcomes on the named records, or on every record (S30).
+
+        A candidate's merge outcome is cleared when that candidate is merged
+        again, confirmed, or when a learning run stores a new candidate list
+        (``sigs is None``). Key-preserving and no-op-safe: only the
+        ``merge_outcome`` key is removed and the Store is saved only when some
+        record actually carried one.
+        """
+        targets = list(self._decisions) if sigs is None else [str(s) for s in sigs]
+        changed = False
+        for sig_id in targets:
+            rec = self._decisions.get(sig_id)
+            if isinstance(rec, Mapping) and "merge_outcome" in rec:
+                self._decisions[sig_id] = {
+                    k: v for k, v in rec.items() if k != "merge_outcome"
+                }
+                changed = True
+        if changed:
+            await self._store.async_save({"decisions": self._decisions})
+
+    async def async_restore_merged(
+        self,
+        target_id: str,
+        restores: Mapping[str, Mapping[str, Any] | None],
+    ) -> None:
+        """Undo the Review half of a merge: remove the sources, restore their records (D-15).
+
+        ``restores`` maps a source signature id to its pre-merge decision record
+        (or None). Exactly those keys are removed from the target record's
+        ``aliases`` — every other alias stays (an alias a later D-04 retire or a
+        later merge appended survives, review consensus L671@3fab1ca). Each
+        source record is set to exactly its pre-merge record, or removed when
+        ``pre_merge`` is None. Unlike :meth:`async_merge` there is no target
+        alias snapshot to restore (Plan 14-01 provenance). One immediate save.
+        """
+        if not restores:
+            return
+        keys = {str(k) for k in restores}
+        t_rec = self._decisions.get(target_id)
+        if isinstance(t_rec, Mapping):
+            self._decisions[target_id] = {
+                **t_rec,
+                "aliases": [
+                    alias
+                    for alias in (t_rec.get("aliases") or [])
+                    if str(alias) not in keys
+                ],
+            }
+        for sig, pre_merge in restores.items():
+            sig = str(sig)
+            if pre_merge is None:
+                self._decisions.pop(sig, None)
+            else:
+                self._decisions[sig] = dict(pre_merge)
         await self._store.async_save({"decisions": self._decisions})

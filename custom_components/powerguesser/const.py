@@ -77,6 +77,14 @@ LEARNING_STORES_VERSION = 1
 SESSIONS_STORE_KEY = "powerguesser.review_sessions"
 SESSIONS_STORE_VERSION = 1
 
+# Occurrence dismissals (Plan 13-04, DISM-03, D-04): tombstones keyed by the
+# run's physical time live in their own Store, so no ReviewStore decision writer
+# can erase them and no candidate id or index ever names a dismissed run. The key
+# and version are the v1 contract the read side (this plan), the worker (Plan 05)
+# and the back-fill job side (Plan 07) share.
+DISMISSALS_STORE_KEY = "powerguesser.dismissals"
+DISMISSALS_STORE_VERSION = 1
+
 # Capture records (Plan 08-01, D-05): captures live in their own Store so a
 # ReviewStore decision writer can never erase them (RESEARCH Pitfall 7). The
 # record schema and this v1 key are consumed by Phase 9 learning and the Phase
@@ -159,6 +167,12 @@ STAGE_TIMEOUT_S = 3600
 MIN_LEARNING_DAYS = 7.0
 VALIDATED_DAYS = 21.0
 USABLE_DAYS_REFRESH = timedelta(hours=6)
+
+# D-24 (Plan 14-03): a pending-merge marker older than this — with no queued
+# refit, no pending proposal carrying its merge_id and no running job — is
+# returned at startup: its candidates go back to Review with the refit_error
+# outcome. INITIAL VALUE, to be tuned on reference data.
+MERGE_MARKER_STALE_HOURS = 24
 
 # Evidence refresh failure cap (D-12/D-12a): shared by the refresh stage
 # (Plan 07-04) and the Review text (Plan 07-05). Persisted beside

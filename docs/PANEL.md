@@ -86,7 +86,7 @@ is in [Capturing a device run](CAPTURE.md).
 
 ## Devices
 
-The **Devices** tab is **read-only**. It lists your confirmed devices and, for each, shows:
+The **Devices** tab lists your confirmed devices with their validation and drift status and, for each, shows:
 
 - the **validation** figure and its basis, or the word **Unvalidated** with the explanation that no
   plug measurement has confirmed the device yet and its estimates are provisional — either way the
@@ -98,8 +98,133 @@ The **Devices** tab is **read-only**. It lists your confirmed devices and, for e
   the per-class figures and the plug sessions. No report yet reads as such, and a refused report
   names its reason.
 
-Nothing on this tab changes a device; accepting an update proposal stays in the options flow
-(*Configure → Review candidates → the device → Accept the proposed update*).
+Nothing else on this tab writes a device. While a device has a pending update its detail shows the
+update card (below), and **Accept update**, **Discard update**, **Start merge** and **Undo merge** are the
+tab's only writing controls. Retraining, retiring, rolling back and running a validation stay in the
+options flow (*Configure → Review candidates → the device*).
+
+### The device update card
+
+While a device has a **pending update** — a newer version PowerGuesser proposed for it after a
+learning run or a capture — its detail shows an **Update available** card above the validation card.
+The card shows:
+
+- **where the update comes from** (learning, a capture, or a merge);
+- the **validation-split score before and after**, and the **change** between them, over the same-run
+  validation days — a no-regression check, not measured accuracy;
+- **what the update is based on** (when it was proposed and, for a capture, how many captured runs);
+- **for a merge**, a **merge preview**: how many runs the candidate adds (with the first and last date),
+  how many were already counted, and how many of the device's current runs the refit still claims, all
+  fitted on data before the last seven days, with a neutral notice when the plug link may change or the
+  added runs look like two different modes (see *Merging a candidate into a device*, below);
+- a note that the **plug validation** figures belong to the device's **active version** and are **not
+  changed** by accepting the update.
+
+Two controls:
+
+- **Accept update** makes the proposed version the device's active version. Nothing else changes: the
+  entity IDs, the device name and the energy total all stay, and the previous version is kept so it can
+  be restored in the options flow.
+- **Discard update** drops the proposal and keeps the current active version and everything else. A
+  later run can propose again.
+
+The card is shown only while a proposal is pending. If the device changed since the page was loaded —
+usually because a learning run replaced the proposal — the panel refuses the stale update, shows a
+banner, and asks you to **Reload device**. Nothing is acted on against a device that has moved on.
+
+## Merging a candidate into a device
+
+A candidate can be folded into an already confirmed device instead of being confirmed on its own. This
+ships as a proposal: PowerGuesser refits the device with the candidate's runs and checks the result on
+held-out days, and nothing about the device changes until you accept.
+
+Two ways in:
+
+- **From a device** — its detail has an **Add a candidate…** button (not on a program device: program
+  devices cannot be merged). Tick one or more switched candidates that are visible in **Review** and not
+  already pending a merge, then press **Start merge**.
+- **From a candidate** — a switched candidate's detail has a **Merge into device…** button. Pick one
+  confirmed switched device and press **Start merge**. This is separate from **Merge candidates…**, which
+  combines candidates with each other.
+
+While the refit runs, the device shows a **Merge in progress** card naming the candidates whose runs are
+being added, and those candidates are hidden from **Review** (a note under the last row says how many and
+why). It can take several minutes. Press **Check again** to re-read the device; a result that passes the
+checks then replaces that card in place.
+
+**The merge proposal.** The update card for a merge shows the score before and after over the same
+held-out days, and a preview of what the merge changes:
+
+- **Runs added** — how many runs the candidate contributes, with the first and last date;
+- **Already counted** — runs the device already claimed, counted once;
+- **Current runs still claimed** — how many of the device's current runs the refit still matches;
+- **Fitted on data before** — the cutoff: the last seven days were held out and never used to fit.
+
+A neutral notice appears only when it applies: the plug link may drop or change with the merge, or the
+added runs look like two different modes. The proposal is offered only because it passed the checks — the
+same-days comparison with the current version and the check that the device's current runs are still
+matched. **Accept update** makes the merge the device's active version; **Discard update** keeps the
+current version and returns the candidates to Review.
+
+**Undo.** After an accepted merge, the device shows a **Last merge** card with **Undo merge…**. Undoing
+restores the parameter version from before the merge, removes the merged names from the device and returns
+the candidates to **Review**; the sensors, entity IDs and energy total stay. If newer versions exist on top
+of the merge, **Undo merge…** is disabled with the sentence that says to roll those back first (the panel
+has no rollback control — use the options flow: *Configure → Review candidates → the device → Restore an
+earlier parameter version*).
+
+**When a merge is not applied.** If a check fails — the refit scores worse on the same held-out days, it
+would stop matching too many of the device's current runs, there is too little data to check it, or the
+device changed while the refit ran — the candidate comes back to **Review** with a **Merge not applied**
+chip and a neutral notice giving the reason. Nothing about the device changes.
+
+## Dismissing runs
+
+A **run** (one occurrence of a candidate or a confirmed device) can be dismissed when you know it does
+not belong to the load you are reviewing — a mis-detected switch-on, someone else's appliance, a false
+pair. Dismissing is a review action, not a deletion.
+
+- **Where.** Each row of **Recent runs** and each tile in **Power traces** (Small multiples) carries a
+  **Dismiss run** button. One tap dismisses the run.
+- **Captures ask first.** If the run is a **plug-labelled capture** (it overlaps a plug session of its
+  own target), PowerGuesser asks you to confirm first, because that run is ground truth. Every other
+  run, including a capture that is not plug-labelled, is dismissed at once.
+- **Undo and Restore.** A dismissal shows a toast with **Undo** for **10 seconds**. Afterwards the run
+  stays in a collapsed **Dismissed (N)** section under Recent runs, where each row names **where it was
+  dismissed from** (this candidate or device, or another one) and offers **Restore**. Restoring is one
+  tap and needs no confirmation, also for a plug-labelled capture.
+- **Below the minimum.** While a target's remaining runs are fewer than a validation needs, a neutral
+  notice at the end of Recent runs says so. It never blocks a dismissal.
+
+Dismissals are **global**: a run you dismiss counts as dismissed for **every** candidate and device,
+not only the one you dismissed it from. A run you dismiss from one candidate that truly belonged to
+another is therefore lost for both — the deliberate cost of a single, simple rule.
+
+What a dismissal changes, once and for all:
+
+- It is left out of **learning**, **evidence**, **refits** and the **LLM examples** for every candidate
+  and device.
+- The **runs, counts and heatmap** lose it on the next read. A target with **25 runs or fewer** loses it
+  from **every figure** at once (one exception: a **phase** figure whose remaining runs disagree on the
+  phase keeps its stored value until the background refresh); for a target with **more** runs the
+  **median and percentile** figures (typical step, duration, energy per run, phase, time-of-day range,
+  gaps) keep their stored values until the background refresh updates them. While that refresh runs, the
+  **recompute line** between Recent runs and the rhythm summary says so, with a **Check again** button.
+
+What a dismissal **never** changes:
+
+- The run stays in the **buffer** — no buffer data is ever deleted.
+- **Live detection** is unaffected, and so are the device **power and energy sensors**.
+- **Validation figures** (the plug-holdout measurements) are not affected — a dismissal is not a way to
+  cherry-pick a flattering validation result.
+- A later **back-fill** of a device's history (Phase 15) follows live detection, so it also ignores
+  dismissals.
+- The **capture hints** (the capture insight, the near-twin check and the earlier-runs count) still
+  count a dismissed run.
+
+**A fully dismissed capture preview.** If you dismiss every run of a capture preview, the preview
+leaves Review (there is no clean capture left to fit it). It is not listed in any **Dismissed (N)**
+section then: the only way back is the **10-second Undo** of that last dismissal.
 
 ## After an update
 

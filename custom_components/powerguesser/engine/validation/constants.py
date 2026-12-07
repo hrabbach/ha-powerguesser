@@ -159,3 +159,25 @@ HISTORY_MAX = 20
 # ticks aggregate across the WHOLE holdout window (all overlap episodes summed),
 # so the threshold applies to that total, never per episode.
 OVERLAP_MIN_TICKS = 10
+
+# --- Merge refit gates (Plan 14-02, D-20/D-24) ---
+# All of the following are INITIAL VALUES per D-20/D-24, to be tuned on the
+# reference-data pass. Each names its decision. Stdlib only; HA-free, so the
+# niced refit worker can read them.
+
+# D-20: the competitive same-holdout A/B allows the refit's conflict share to be
+# at most this much (a fraction of the block-2 residual energy; the same 0.5 pp
+# unit as the Phase 3 ACCEPT_MARGIN) above the current model's. Deliberately its
+# own constant, never MATCH_SCORE_MAX_DROP (a live drift constant in another
+# unit).
+MERGE_AB_CONFLICT_ALLOWANCE = 0.005
+
+# D-24: the refit must still claim at least this percentage of the kind-0 rows
+# before the holdout that the current model claims; integer percent so the
+# boundary is exact (100 * kept_x >= MERGE_RETENTION_MIN_PCT * kept_y).
+MERGE_RETENTION_MIN_PCT = 80
+
+# D-24: the percentiles of the display-only multimodality band compared between
+# the runs the merge adds and the runs the device already claims; a p10-p90 band
+# of rise_w or dur_s that does not overlap flags "looks like two modes".
+MERGE_MULTIMODAL_BAND = (10, 90)

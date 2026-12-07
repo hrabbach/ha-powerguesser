@@ -65,8 +65,11 @@ occurrences, a rhythm summary, a power and energy profile and heuristic hints �
 - **A review panel** — a PowerGuesser sidebar page with the candidate list and evidence, per-run
   **power traces** as small multiples or an overlay, a weekday-by-hour **heatmap** in your Home
   Assistant time zone, and a side-by-side **compare** of any two candidates or devices.
-- **A devices view** — your confirmed devices read-only, with their validation figures, drift
-  status and the latest validation report.
+- **A devices view** — your confirmed devices with their validation figures, drift status, the
+  latest validation report, and **Accept update** / **Discard update** for a pending update.
+- **Dismiss and restore single runs** — an occurrence you know is wrong can be removed from a
+  candidate or a confirmed device, in the panel or the options flow. The run stays in the buffer and
+  the validation figures do not change; **Undo** or **Restore** brings it back.
 
 See [The PowerGuesser panel](docs/PANEL.md) for the Review, Capture and Devices tabs.
 

@@ -142,6 +142,10 @@ export class PgCandidateRow extends LitElement {
     if (row.plug_session_active) {
       out.push(html`<pg-chip .label=${t(lang, "chip.plug_session")}></pg-chip>`);
     }
+    // The S30 outcome chip, after every existing chip (D-02).
+    if (row.merge_outcome != null) {
+      out.push(html`<pg-chip .label=${t(lang, "chip.merge_returned")}></pg-chip>`);
+    }
     return out;
   }
 

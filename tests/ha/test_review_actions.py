@@ -36,13 +36,15 @@ def _hub(
     confirm: Any = None,
     review: Any = None,
     decisions: dict[str, dict[str, Any]] | None = None,
+    merge: Any = None,
 ) -> Any:
     """A minimal hub stub: a learning view and a devices view.
 
     ``display_name`` mirrors ``LearningSupervisor._display_name`` (decision name
     from a ``decisions`` dict, else the label, else "Unknown") and ``review``
     carries that same ``decisions`` dict, so ``candidate_token`` reads the same
-    alias/name content the real supervisor would.
+    alias/name content the real supervisor would. ``_async_merge_confirmed_devices``
+    (Plan 14-01) is the learning merge helper the guarded device merge calls.
     """
     decisions = decisions if decisions is not None else {}
 
@@ -60,6 +62,7 @@ def _hub(
         candidates_created_at="2026-11-01T00:00:00+00:00",
         async_record_decision=record_decision or AsyncMock(),
         display_name=_display_name,
+        _async_merge_confirmed_devices=merge or AsyncMock(),
         review=review
         or SimpleNamespace(
             async_record_confirm_override=AsyncMock(), decisions=decisions
@@ -140,9 +143,65 @@ async def test_rename_device_invalid_name_raises_invalid_name() -> None:
 
 async def test_merge_device_unknown_option_raises_invalid_source() -> None:
     """An unresolvable merge pick raises InvalidSource (the flow's candidate_gone)."""
-    hub = _hub(records={"dev-1": {"signature_id": "sig-target"}})
+    merge = AsyncMock()
+    hub = _hub(
+        records={
+            "dev-1": {
+                "signature_id": "sig-target",
+                "status": "confirmed",
+                "active_v": 1,
+                "kind": "switched",
+            }
+        },
+        merge=merge,
+    )
     with pytest.raises(review_actions.InvalidSource):
-        await review_actions.async_merge_device(hub, "dev-1", ["device_missing"])
+        await review_actions.async_merge_device(
+            hub, "dev-1", ["device_missing"], expect_v=1, source_expects={}
+        )
+    merge.assert_not_awaited()
+
+
+async def test_merge_device_stale_expect_v_raises_proposal_stale() -> None:
+    """A target that moved off the shown active_v refuses the merge (D-10)."""
+    merge = AsyncMock()
+    hub = _hub(
+        records={
+            "dev-1": {
+                "signature_id": "sig-target",
+                "status": "confirmed",
+                "active_v": 2,
+                "kind": "switched",
+            }
+        },
+        merge=merge,
+    )
+    with pytest.raises(review_actions.ProposalStale):
+        await review_actions.async_merge_device(
+            hub, "dev-1", [], expect_v=1, source_expects={}
+        )
+    merge.assert_not_awaited()
+
+
+async def test_merge_device_program_target_raises_merge_unsupported() -> None:
+    """A program device can never be a merge target (D-40)."""
+    merge = AsyncMock()
+    hub = _hub(
+        records={
+            "dev-1": {
+                "signature_id": "sig-target",
+                "status": "confirmed",
+                "active_v": 1,
+                "kind": "program",
+            }
+        },
+        merge=merge,
+    )
+    with pytest.raises(review_actions.MergeUnsupported):
+        await review_actions.async_merge_device(
+            hub, "dev-1", [], expect_v=1, source_expects={}
+        )
+    merge.assert_not_awaited()
 
 
 async def test_merge_candidate_value_error_propagates() -> None:

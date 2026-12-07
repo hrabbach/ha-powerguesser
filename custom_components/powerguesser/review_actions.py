@@ -49,9 +49,16 @@ from .engine.learning.evidence import (
     EVIDENCE_VERSION,
     MIN_RHYTHM_RUNS,
     TOD_MIN_CONCENTRATION,
+    subtract_runs,
 )
+from .engine.learning.tombstones import (
+    d07_tolerance_ms,
+    match_occurrences,
+    same_run,
+)
+from .engine.validation.constants import MIN_EVENTS_PASS
 from .learning import CandidateGone
-from .review_store import normalise_name
+from .review_store import normalise_name, resolve_session_target
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +71,13 @@ EVIDENCE_PENDING_TEXT = (
     "Evidence is being computed in the background. Reopen Review in a few minutes."
 )
 EVIDENCE_FAILED_TEXT = "Evidence unavailable, will retry at the next learning run"
+
+# The ``source`` values the worker stamps on *stored* evidence (engine/learning/
+# worker.py: ``run`` for a fresh learning run, ``rescore`` for a post-preview
+# rescore, ``refresh`` for the evidence refresh stage). Any other source —
+# notably ``capture`` for a read-time capture preview — is never in the Store and
+# so never carries the ``tombstones_rev`` stamp the ``recomputing`` flag compares.
+_STORED_EVIDENCE_SOURCES = frozenset({"run", "rescore", "refresh"})
 
 
 class InvalidName(ValueError):
@@ -88,6 +102,67 @@ class StaleCandidate(Exception):
     flipped the preview to validated. The caller reloads and retries.
     """
 
+
+class MergeUnsupported(Exception):
+    """A merge target or source kind that a union refit cannot serve (D-40, Plan 14-01).
+
+    Raised by :func:`async_merge_device` when the target device is a program
+    device, or a candidate source is a program candidate: a union refit has no
+    meaning for a stage template. The panel maps it to ``program_unsupported``;
+    the options flow maps it to the ``merge_unsupported`` form error.
+    """
+
+
+# D-15 verbatim: the refusal shown when a newer version sits on top of the merge.
+MERGE_UNDO_BLOCKED_TEXT = (
+    "Newer versions exist; roll back those first, then undo the merge."
+)
+
+
+class MergeUndoBlocked(Exception):
+    """A newer version is active on top of an un-rolled merge version (D-15, Plan 14-04).
+
+    Raised by :func:`async_undo_merge` when ``devices.merge_undo_state`` reports
+    ``blocked_newer``: the merge cannot be undone until the newer versions are
+    rolled back. The panel maps it to ``merge_undo_blocked``; the options flow
+    maps it to the ``merge_undo_blocked`` form error, both with
+    :data:`MERGE_UNDO_BLOCKED_TEXT`.
+    """
+
+    def __init__(self, message: str = MERGE_UNDO_BLOCKED_TEXT) -> None:
+        super().__init__(message)
+
+
+class ProposalStale(Exception):
+    """The pending device proposal changed, was handled or is gone (PROP-01, D-03).
+
+    Raised by :func:`async_accept_proposal` / :func:`async_discard_proposal`
+    when the ``expect`` the caller showed no longer equals the device's stored
+    ``pending_proposal.proposed_at`` (a newer proposal replaced it, it was
+    already accepted or discarded, or it is gone). The caller reloads and
+    retries; nothing is applied.
+    """
+
+
+class OccurrenceGone(Exception):
+    """The requested run is not in the target's current filtered occurrences (DISM-01, T-13-09).
+
+    Raised by :func:`async_dismiss_occurrence` when the target does not resolve
+    (a missing or non-confirmed device, a candidate no longer visible) or when
+    the requested ``start_ms`` is not one of the target's current occurrences.
+    Nothing is written: the run's values come from the server's own data, never
+    from the client. The panel maps it to ``conflict``.
+    """
+
+
+class PlugConfirmRequired(Exception):
+    """A plug-labelled run needs ``confirm_plug_run`` before it can be dismissed (DISM-05, D-22).
+
+    Raised by :func:`async_dismiss_occurrence` before any write when the run
+    overlaps a plug-labelled capture of any target. The backend enforces the
+    confirmation, so a direct websocket call cannot skip the panel dialog; the
+    panel maps it to ``plug_confirm_required``.
+    """
 
 
 def format_energy_wh(wh: float | None) -> str:
@@ -514,6 +589,527 @@ def _capture_step_ms(captured_runs: Sequence[Mapping[str, Any]]) -> int:
     return 30_000
 
 
+def dismissal_records(hub: Any) -> list[dict[str, Any]]:
+    """Every stored dismissal tombstone, or an empty list without a Store.
+
+    ``getattr`` so a hub built by an older test (no ``dismissals`` attribute)
+    reads exactly as it did before this plan: no tombstones, nothing filtered.
+    Public so a list request can read the store once and pass it to every row
+    (review round 4, #2).
+    """
+    store = getattr(hub, "dismissals", None)
+    if store is None:
+        return []
+    return store.records()
+
+
+def _with_recomputing(hub: Any, evidence: Any) -> Any:
+    """Attach the Plan 07 ``recomputing`` flag to a stored evidence Mapping (D-18a).
+
+    True when the stored entry's ``tombstones_rev`` differs from the Store's
+    current revision (an absent stamp counts as ""), so the panel can tell the
+    user the background figures are catching up. A non-Mapping evidence value
+    (None: pending or failed) is returned unchanged, with no key; the panel reads
+    an absent key as false. A shallow copy is returned, so the stored entry is
+    never mutated (the read model stays read-only, D-12).
+
+    Only evidence the server *stores* carries a ``tombstones_rev`` stamp to
+    compare: the worker writes ``source`` in {``run``, ``rescore``, ``refresh``}.
+    Read-time evidence (a capture preview, ``source`` ``capture``, or evidence
+    without a stored source) is never in the Store and never has stored figures
+    to refresh, so it is returned unchanged and the panel never shows the
+    spurious "being refreshed" line (WR-02).
+    """
+    if not isinstance(evidence, Mapping):
+        return evidence
+    if evidence.get("source") not in _STORED_EVIDENCE_SOURCES:
+        return evidence
+    store = getattr(hub, "dismissals", None)
+    rev = store.revision() if store is not None else ""
+    out = dict(evidence)
+    out["recomputing"] = str(evidence.get("tombstones_rev") or "") != rev
+    return out
+
+
+def _tombstone_rows(records: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The minimal ``{start_ms, dur_s, step_ms}`` view the predicate matches on."""
+    return [
+        {
+            "start_ms": record.get("start_ms"),
+            "dur_s": record.get("dur_s"),
+            "step_ms": record.get("step_ms"),
+        }
+        for record in records
+    ]
+
+
+def filter_dismissed(
+    evidence: Any,
+    records: Sequence[Mapping[str, Any]],
+    *,
+    step_ms: int,
+) -> tuple[Any, list[Mapping[str, Any]]]:
+    """Drop a target's stored occurrences that are dismissed (DISM-01, D-07, D-18 read side).
+
+    Pure: it never mutates the input. When a tombstone matches, the matched
+    occurrences' starts are handed to :func:`evidence.subtract_runs`,
+    which deep-copies the entry and adjusts the heatmap and the counts/figures
+    (D-18, D-18a, D-24) so every ``evidence_view`` reader sees the filtered heat
+    and figures. Matching uses :func:`match_occurrences` in **exact** mode: a
+    tombstone's ``start_ms`` is copied from a stored occurrence of the shared
+    episode table, so the identical start finds the same run on every target built
+    from that table, a neighbour one step away is never hidden, and a tombstone a
+    stamped recompute already applied finds nothing to drop (no double
+    subtraction, T-13-35).
+
+    Returns ``(filtered_evidence, matched_records)``; the matched records are
+    de-duplicated by first occurrence and in occurrence order, so the caller can
+    attribute each applied tombstone (DISM-06).
+    """
+    if not records or not isinstance(evidence, Mapping):
+        return evidence, []
+    tombstones = _tombstone_rows(records)
+    occurrences = list(evidence.get("occurrences") or [])
+    matched = match_occurrences(occurrences, tombstones, step_ms=step_ms, exact=True)
+    if not matched:
+        return evidence, []
+
+    removed_starts = [
+        int(occurrence["start_ms"])
+        for index, occurrence in enumerate(occurrences)
+        if index in matched and occurrence.get("start_ms") is not None
+    ]
+    out = subtract_runs(evidence, removed_starts)
+
+    matched_records: list[Mapping[str, Any]] = []
+    seen_tombstones: set[int] = set()
+    for index in sorted(matched):
+        tombstone_index = matched[index]
+        if tombstone_index not in seen_tombstones:
+            matched_records.append(records[tombstone_index])
+            seen_tombstones.add(tombstone_index)
+    return out, matched_records
+
+
+def drop_dismissed_captures(
+    captured: Sequence[Mapping[str, Any]],
+    records: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Drop captured runs that a dismissal covers, before the overlay (D-04, D-22).
+
+    A captured run is dropped when its ``capture_id`` is named by any record's
+    ``capture_ids`` (the ids the dismiss collected, Task 1), or when its snapped
+    ``(rise_ms, dur_s)`` matches a tombstone by :func:`same_run` with the D-07
+    tolerance of the tombstone's step and the capture's own grid (a missing
+    ``grid_s`` uses the tombstone step alone). Time matching is global: a capture
+    of any target that covers the dismissed physical run is dropped (D-04), and a
+    dismissed captured-only run is never re-appended as ``captured: true``.
+    """
+    if not captured or not records:
+        return list(captured)
+    dismissed_ids: set[str] = set()
+    for record in records:
+        for capture_id in record.get("capture_ids") or []:
+            dismissed_ids.add(str(capture_id))
+
+    out: list[Mapping[str, Any]] = []
+    for run in captured:
+        capture_id = run.get("capture_id")
+        if capture_id is not None and str(capture_id) in dismissed_ids:
+            continue
+        rise = run.get("rise_ms")
+        if rise is not None and _matches_any_tombstone(
+            rise, run.get("dur_s"), run.get("grid_s"), records
+        ):
+            continue
+        out.append(run)
+    return out
+
+
+def _matches_any_tombstone(
+    rise_ms: Any,
+    dur_s: Any,
+    grid_s: Any,
+    records: Sequence[Mapping[str, Any]],
+) -> bool:
+    """True when a captured run's snapped pair matches any tombstone by time (D-04)."""
+    grid_ms = int(round(float(grid_s) * 1000)) if grid_s else 0
+    for record in records:
+        tol = d07_tolerance_ms(record.get("step_ms"), grid_ms)
+        if same_run(
+            rise_ms,
+            dur_s,
+            record.get("start_ms"),
+            record.get("dur_s"),
+            tol_ms=tol,
+        ):
+            return True
+    return False
+
+
+def filtered_run_count(
+    hub: Any,
+    evidence: Any,
+    records: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
+    """A target's run count with the exact read-time dismissals removed (DISM-06).
+
+    The light count ``review/list`` uses per row: the stored ``n_runs`` minus the
+    exact matches among its stored occurrences, without a deep copy, a
+    ``subtract_runs`` (Plan 11) or a full ``evidence_view`` per row (T-13-12).
+    The caller may pass the store's ``records`` it already read for the whole
+    request (as :func:`dismissal_records` returns), so a list row does not
+    re-read and re-copy the store once per row (review round 4, #2).
+    """
+    if not isinstance(evidence, Mapping):
+        return 0
+    n_runs = int(evidence.get("n_runs") or 0)
+    if records is None:
+        records = dismissal_records(hub)
+    if not records:
+        return n_runs
+    occurrences = list(evidence.get("occurrences") or [])
+    matched = match_occurrences(
+        occurrences, _tombstone_rows(records), step_ms=0, exact=True
+    )
+    return max(0, n_runs - len(matched))
+
+
+def _iso_to_epoch_ms(value: Any) -> int | None:
+    """A stored ISO timestamp as epoch milliseconds, or None (never a plausible 0)."""
+    if not isinstance(value, str) or not value:
+        return None
+    parsed = dt_util.parse_datetime(value)
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.UTC)
+    return int(round(parsed.timestamp() * 1000))
+
+
+def _overlaps(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    """True when two closed intervals overlap (D-22's overlap test, inclusive)."""
+    return a_start <= b_end and b_start <= a_end
+
+
+def _visible_lazy_factory(hub: Any) -> Any:
+    """A zero-arg getter that reads ``visible_candidates()`` at most once.
+
+    A guarded read side must not re-fit every capture preview: an owner resolution
+    only reads the list when a non-here candidate owner must be resolved, and a
+    second owner resolution in the same call reuses the one read.
+    """
+    cache: dict[str, Any] = {}
+
+    def _get() -> Any:
+        if "v" not in cache:
+            cache["v"] = hub.learning.visible_candidates()
+        return cache["v"]
+
+    return _get
+
+
+def _device_lookup(hub: Any) -> Any:
+    """A ``record(uuid)`` callable for ``resolve_session_target``, or a null lookup."""
+    devices = getattr(hub, "devices", None)
+    if devices is None:
+        return lambda _uuid: None
+    return lambda uuid: devices.record(uuid)
+
+
+def _plug_labelled_captures(hub: Any) -> list[tuple[int, int]]:
+    """The run intervals of every plug-labelled capture (D-14, D-22).
+
+    A capture is plug-labelled when its snapped ``[rise_ms, fall_ms]`` overlaps a
+    plug session whose target resolves to the *same* target the capture resolves
+    to. Session ``start_ts``/``end_ts`` are ISO strings compared in epoch
+    milliseconds (an open session ends at ``now``; a session whose start does not
+    parse is skipped). Computed at most once per read and shared by every
+    occurrence of the viewed target, whichever target the capture belongs to
+    (D-22, owner 2026-12-06).
+    """
+    captures = getattr(hub, "captures", None)
+    learning = getattr(hub, "learning", None)
+    review = getattr(learning, "review", None) if learning is not None else None
+    if captures is None or review is None:
+        return []
+    sessions = review.sessions
+    capture_records = captures.records
+    if not sessions or not capture_records:
+        return []
+
+    decisions = review.decisions
+    lookup = _device_lookup(hub)
+    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+    session_spans: list[tuple[tuple[str, str], int, int]] = []
+    for session in sessions:
+        resolved = resolve_session_target(session, decisions, lookup)
+        if resolved is None:
+            continue
+        start = _iso_to_epoch_ms(session.get("start_ts"))
+        if start is None:
+            continue
+        end = _iso_to_epoch_ms(session.get("end_ts"))
+        session_spans.append((resolved, start, end if end is not None else now_ms))
+    if not session_spans:
+        return []
+
+    intervals: list[tuple[int, int]] = []
+    for rec in capture_records:
+        resolved = resolve_session_target(rec, decisions, lookup)
+        if resolved is None:
+            continue
+        result = rec.get("result") if isinstance(rec.get("result"), Mapping) else {}
+        rise = result.get("rise_ms")
+        if rise is None:
+            continue
+        fall = result.get("fall_ms")
+        run_start = int(rise)
+        run_end = int(fall) if fall is not None else run_start
+        for target, span_start, span_end in session_spans:
+            if target == resolved and _overlaps(run_start, run_end, span_start, span_end):
+                intervals.append((run_start, run_end))
+                break
+    return intervals
+
+
+def _occ_overlaps(occurrence: Mapping[str, Any], intervals: Sequence[tuple[int, int]]) -> bool:
+    """True when an occurrence's run overlaps any plug-labelled capture interval (D-22)."""
+    start = occurrence.get("start_ms")
+    if start is None or not intervals:
+        return False
+    duration = occurrence.get("dur_s")
+    try:
+        end = int(start) + int(round(float(duration) * 1000)) if duration else int(start)
+    except (TypeError, ValueError):
+        end = int(start)
+    start = int(start)
+    for span_start, span_end in intervals:
+        if _overlaps(start, end, span_start, span_end):
+            return True
+    return False
+
+
+def _tombstone_covers_capture(
+    record: Mapping[str, Any], captured: Sequence[Mapping[str, Any]]
+) -> bool:
+    """True when a tombstone dropped any of the target's captured runs (DISM-06)."""
+    record_ids = {str(capture_id) for capture_id in record.get("capture_ids") or []}
+    for run in captured:
+        capture_id = run.get("capture_id")
+        if capture_id is not None and str(capture_id) in record_ids:
+            return True
+        rise = run.get("rise_ms")
+        if rise is not None and _matches_any_tombstone(
+            rise, run.get("dur_s"), run.get("grid_s"), [record]
+        ):
+            return True
+    return False
+
+
+def _dismissal_claims(
+    hub: Any,
+    records: Sequence[Mapping[str, Any]],
+    viewed: tuple[str, str],
+    raw: Any,
+    captured: Sequence[Mapping[str, Any]],
+    matched: Mapping[int, int] | None = None,
+) -> list[Mapping[str, Any]]:
+    """The tombstones attributable to a viewed target (DISM-06, D-11, T-13-36).
+
+    The union, de-duplicated by record, of (a) tombstones owned by the viewed
+    target, (b) tombstones the worker attributed to the target's stored entry (its
+    ``excluded_ids``, written by every stamped recompute, Plan 05) and (c)
+    tombstones matched now against the target's stored occurrences (exact) or its
+    captured runs (time or id).
+    """
+    if not records:
+        return []
+    if matched is None:
+        if isinstance(raw, Mapping):
+            occurrences = list(raw.get("occurrences") or [])
+            matched = match_occurrences(
+                occurrences, _tombstone_rows(records), step_ms=0, exact=True
+            )
+        else:
+            matched = {}
+
+    covered: set[int] = set(matched.values())
+    for index, record in enumerate(records):
+        if _tombstone_covers_capture(record, captured):
+            covered.add(index)
+
+    excluded_ids: set[str] = set()
+    if isinstance(raw, Mapping):
+        for entry in raw.get("excluded_ids") or []:
+            excluded_ids.add(str(entry))
+
+    owner_kind, owner_id = viewed
+    claims: list[Mapping[str, Any]] = []
+    for index, record in enumerate(records):
+        record_id = str(record.get("id"))
+        owner = record.get("owner") if isinstance(record.get("owner"), Mapping) else {}
+        owned = (
+            str(owner.get("kind")) == owner_kind and str(owner.get("id")) == owner_id
+        )
+        if index in covered or record_id in excluded_ids or owned:
+            claims.append(record)
+    return claims
+
+
+def _owner_view(
+    hub: Any, owner: Mapping[str, Any], viewed: tuple[str, str], visible_lazy: Any
+) -> dict[str, Any]:
+    """Resolve a tombstone's owner to ``{kind, name, state}`` at read time (D-11).
+
+    ``here`` when the owner resolves to the viewed target; ``other`` with that
+    target's display name when it resolves to a visible candidate or a confirmed
+    device; ``gone`` with no name when it resolves to nothing, to a candidate no
+    longer visible (replaced, dismissed or merged) or to a device record that is
+    missing or not confirmed. ``visible_lazy`` reads ``visible_candidates()`` at
+    most once (only when a non-here candidate owner must be checked).
+    """
+    kind = str(owner.get("kind") or "")
+    ident = str(owner.get("id") or "")
+    decisions = hub.learning.review.decisions
+    lookup = _device_lookup(hub)
+    resolved = resolve_session_target(
+        {"target_kind": kind, "target_id": ident}, decisions, lookup
+    )
+    if resolved is None:
+        return {"kind": kind, "name": None, "state": "gone"}
+    resolved_kind, resolved_id = resolved
+    if (resolved_kind, resolved_id) == viewed:
+        return {"kind": resolved_kind, "name": None, "state": "here"}
+    if resolved_kind == "candidate":
+        cand = find_candidate(hub, resolved_id, visible=visible_lazy())
+        if cand is None:
+            return {"kind": "candidate", "name": None, "state": "gone"}
+        return {
+            "kind": "candidate",
+            "name": str(hub.learning.display_name(cand) or "") or None,
+            "state": "other",
+        }
+    record = hub.devices.record(resolved_id) if getattr(hub, "devices", None) else None
+    if not isinstance(record, Mapping) or record.get("status") != "confirmed":
+        return {"kind": "device", "name": None, "state": "gone"}
+    return {"kind": "device", "name": record.get("name") or None, "state": "other"}
+
+
+def _dismissed_rows(
+    hub: Any,
+    claims: Sequence[Mapping[str, Any]],
+    viewed: tuple[str, str],
+    visible_lazy: Any,
+) -> list[dict[str, Any]]:
+    """Shape attributable tombstones into the newest-first dismissed list (DISM-04 ordering)."""
+    if not claims:
+        return []
+    rows = [
+        {
+            "id": str(record.get("id")),
+            "start_ms": record.get("start_ms"),
+            "dur_s": record.get("dur_s"),
+            "step_w": record.get("step_w"),
+            "energy_wh": record.get("energy_wh"),
+            "captured": bool(record.get("captured")),
+            "owner": _owner_view(
+                hub,
+                record.get("owner")
+                if isinstance(record.get("owner"), Mapping)
+                else {},
+                viewed,
+                visible_lazy,
+            ),
+            "dismissed_at": record.get("dismissed_at"),
+        }
+        for record in claims
+    ]
+    # Newest dismissal first, ties by id ascending (two stable sorts).
+    rows.sort(key=lambda row: row["id"])
+    rows.sort(key=lambda row: str(row.get("dismissed_at") or ""), reverse=True)
+    return rows
+
+
+def _below_min(n_runs: Any, rows: Sequence[Mapping[str, Any]]) -> dict[str, int] | None:
+    """The D-15 below-minimum warning, or None (DISM-06 edge boundary).
+
+    Appears exactly when the dismissed list is non-empty and the remaining run
+    count is below ``MIN_EVENTS_PASS`` (8): 7 remaining shows it, 8 does not, and
+    a target that always had fewer than 8 runs with no applicable tombstone shows
+    none (the list is empty).
+    """
+    if not rows:
+        return None
+    remaining = int(n_runs or 0)
+    if remaining < MIN_EVENTS_PASS:
+        return {"n": remaining, "min": MIN_EVENTS_PASS}
+    return None
+
+
+def _augment_dismissal_view(
+    hub: Any,
+    evidence: Any,
+    records: Sequence[Mapping[str, Any]],
+    viewed: tuple[str, str],
+    raw: Any,
+    captured_all: Sequence[Mapping[str, Any]],
+) -> Any:
+    """Attach the dismissal read model to a filtered evidence Mapping (D-11, D-15, D-22).
+
+    Adds ``dismissed`` (the attributable tombstones, newest first), ``below_min``
+    (D-15) and a per-occurrence ``plug_labelled`` flag, on a deep copy so the
+    stored evidence is never mutated. A non-Mapping (pending/none) is returned
+    unchanged. When there is nothing to add (no tombstones and no plug sessions)
+    the input is returned as-is so the common path pays nothing.
+
+    ``captured_all`` is the viewed target's *unfiltered* captured runs
+    (``capture.captured_runs_all``), used only to attribute a tombstone that
+    covers one of them (DISM-06 route (c)); the caller already removed those runs
+    from the overlay and figures with the filtered list, so passing the
+    unfiltered list here never resurrects a dismissed run.
+    """
+    if not isinstance(evidence, Mapping):
+        return evidence
+    intervals = _plug_labelled_captures(hub)
+    if not records and not intervals:
+        return evidence
+    out = copy.deepcopy(dict(evidence))
+    for occurrence in out.get("occurrences") or []:
+        if isinstance(occurrence, dict):
+            occurrence["plug_labelled"] = _occ_overlaps(occurrence, intervals)
+    visible_lazy = _visible_lazy_factory(hub)
+    rows = _dismissed_rows(
+        hub,
+        _dismissal_claims(hub, records, viewed, raw, captured_all),
+        viewed,
+        visible_lazy,
+    )
+    out["dismissed"] = rows
+    out["below_min"] = _below_min(out.get("n_runs"), rows)
+    return out
+
+
+def dismissed_for(hub: Any, *, dev_uuid: str) -> list[dict[str, Any]]:
+    """The dismissed-list rows for a device, for its detail's ``excluded_n`` (DISM-06).
+
+    The same union :func:`_augment_dismissal_view` builds, resolved for a device
+    without the full evidence shape, so ``devices/detail`` can report the length
+    cheaply and always agree with the evidence payload.
+    """
+    records = dismissal_records(hub)
+    if not records:
+        return []
+    viewed = ("device", str(dev_uuid))
+    raw = hub.learning.device_evidence(dev_uuid)
+    captures = getattr(hub, "captures", None)
+    captured = (
+        captures.captured_runs_all("device", str(dev_uuid)) if captures is not None else []
+    )
+    claims = _dismissal_claims(hub, records, viewed, raw, captured)
+    return _dismissed_rows(hub, claims, viewed, _visible_lazy_factory(hub))
+
+
 def evidence_view(
     hub: Any, *, cand: Any = None, dev_uuid: str | None = None
 ) -> tuple[Any, str]:
@@ -533,37 +1129,91 @@ def evidence_view(
     data = getattr(getattr(learning, "coordinator", None), "data", None) or {}
     failures = int(data.get("evidence_failures", 0) or 0)
     captures = getattr(hub, "captures", None)
+    records = dismissal_records(hub)
     if dev_uuid is not None:
         # Comment: the artefact decides "none"; the evidence value never does.
         artefact, _active_v = hub.devices.active_artefact_and_version(dev_uuid)
         if artefact is None:
             return None, "none"
-        device_evidence = learning.device_evidence(dev_uuid)
-        state = evidence_state(device_evidence, failures)
-        if state == "ready" and captures is not None and isinstance(device_evidence, Mapping):
-            captured = captures.captured_runs("device", str(dev_uuid))
+        raw = learning.device_evidence(dev_uuid)
+        state = evidence_state(raw, failures)
+        device_evidence = raw
+        if state == "ready" and isinstance(raw, Mapping):
+            captured_raw = (
+                captures.captured_runs("device", str(dev_uuid))
+                if captures is not None
+                else []
+            )
+            captured_all = (
+                captures.captured_runs_all("device", str(dev_uuid))
+                if captures is not None
+                else []
+            )
+            device_evidence, _matched = filter_dismissed(raw, records, step_ms=0)
+            captured = drop_dismissed_captures(captured_raw, records)
             if captured:
                 device_evidence = overlay_captured(
                     device_evidence, captured, _capture_step_ms(captured)
                 )
-        return device_evidence, state
+            device_evidence = _augment_dismissal_view(
+                hub, device_evidence, records, ("device", str(dev_uuid)), raw, captured_all
+            )
+        return _with_recomputing(hub, device_evidence), state
     if cand is not None:
         sig_id = str(cand.get("signature_id") or "")
         if str(cand.get("origin") or "") == "capture":
-            # A capture preview's evidence is built from its own captured runs.
-            preview_evidence = cand.get("evidence")
-            return preview_evidence, evidence_state(preview_evidence, failures)
+            # A capture preview's evidence is built from its own captured runs;
+            # filter it and its captured list the same way a learned target is
+            # (D-04), so a dismissed capture never comes back through the preview.
+            raw = cand.get("evidence")
+            preview_evidence, _matched = filter_dismissed(raw, records, step_ms=0)
+            captured_raw = (
+                captures.captured_runs("candidate", sig_id)
+                if captures is not None
+                else []
+            )
+            captured_all = (
+                captures.captured_runs_all("candidate", sig_id)
+                if captures is not None
+                else []
+            )
+            captured = drop_dismissed_captures(captured_raw, records)
+            if captured and isinstance(preview_evidence, Mapping):
+                preview_evidence = overlay_captured(
+                    preview_evidence, captured, _capture_step_ms(captured)
+                )
+            preview_evidence = _augment_dismissal_view(
+                hub, preview_evidence, records, ("candidate", sig_id), raw, captured_all
+            )
+            return _with_recomputing(hub, preview_evidence), evidence_state(preview_evidence, failures)
         own_sigs = {str(c.get("signature_id") or "") for c in learning.candidates}
         if sig_id in own_sigs:
-            candidate_evidence = cand.get("evidence")
-            state = evidence_state(candidate_evidence, failures)
-            if state == "ready" and captures is not None and isinstance(candidate_evidence, Mapping):
-                captured = captures.captured_runs("candidate", sig_id)
+            raw = cand.get("evidence")
+            state = evidence_state(raw, failures)
+            candidate_evidence = raw
+            if state == "ready" and isinstance(raw, Mapping):
+                captured_raw = (
+                    captures.captured_runs("candidate", sig_id)
+                    if captures is not None
+                    else []
+                )
+                captured_all = (
+                    captures.captured_runs_all("candidate", sig_id)
+                    if captures is not None
+                    else []
+                )
+                candidate_evidence, _matched = filter_dismissed(
+                    raw, records, step_ms=0
+                )
+                captured = drop_dismissed_captures(captured_raw, records)
                 if captured:
                     candidate_evidence = overlay_captured(
                         candidate_evidence, captured, _capture_step_ms(captured)
                     )
-            return candidate_evidence, state
+                candidate_evidence = _augment_dismissal_view(
+                    hub, candidate_evidence, records, ("candidate", sig_id), raw, captured_all
+                )
+            return _with_recomputing(hub, candidate_evidence), state
         # The row came from devices.unconfirmed_candidates(): it is a device view.
         resolved = _resolve_unconfirmed_uuid(hub, cand)
         if resolved is None:
@@ -1060,43 +1710,567 @@ async def async_merge_candidate(
         await hub.learning.async_record_decision("merge", target_id, sources=sources)
 
 
-async def async_merge_device(hub: Any, dev_uuid: str, option_values: Any) -> None:
-    """Merge devices or candidates into a confirmed device (D-14, D-12/D-13/D-23).
+async def async_merge_device(
+    hub: Any,
+    dev_uuid: str,
+    option_values: Any,
+    *,
+    expect_v: int,
+    source_expects: Mapping[str, str],
+) -> None:
+    """Merge device and/or candidate sources into a confirmed device (D-10, Plan 14-01).
 
-    Each pick is re-resolved server-side: ``device_<uuid>`` maps to that
-    record's signature id, any other value to a visible switched candidate.
-    An unresolvable value raises ``InvalidSource`` (the flow's
-    ``candidate_gone``).
+    The shared guarded backend for the panel and the options flow. Under the
+    review lock, the target is re-read and :class:`ProposalStale` is raised when
+    it is missing, not confirmed or its active version no longer equals the
+    ``expect_v`` the caller showed the user (D-10: nothing is written). A program
+    target or a program candidate source raises :class:`MergeUnsupported` (D-40).
+    Every source is resolved server-side before anything is written:
+    ``device_<uuid>`` maps to that record's signature id (a device source, D-04),
+    any other value to a visible switched candidate that must be unique, not the
+    target, and pass the token guard (a missing token or a token mismatch raises
+    :class:`StaleCandidate`; a candidate not visible/switched raises
+    :class:`InvalidSource`). Only then does it call the four-argument
+    ``learning._async_merge_confirmed_devices`` with the two ordered lists.
     """
     async with _review_lock(hub):
         rec = hub.devices.record(dev_uuid)
-        target_sig = str((rec or {}).get("signature_id") or "")
+        if (
+            not isinstance(rec, Mapping)
+            or rec.get("status") != "confirmed"
+            or int(rec.get("active_v") or 0) != int(expect_v)
+        ):
+            raise ProposalStale(
+                f"Device {dev_uuid} changed since it was read; reload and retry"
+            )
+        target_sig = str(rec.get("signature_id") or "")
+        if rec.get("kind") == "program":
+            raise MergeUnsupported("A program device cannot be a merge target")
         raw = option_values
         if isinstance(raw, str):
             raw = [raw]
         elif not isinstance(raw, list):
             raw = list(raw or [])
-        source_sigs: list[str] = []
+        visible = hub.learning.visible_candidates()
+        device_sources: list[str] = []
+        candidate_sources: list[str] = []
+        seen: set[str] = set()
         for value in raw:
             value = str(value)
+            if value in seen:
+                raise ValueError(f"Duplicate merge source {value}")
+            seen.add(value)
             if value.startswith("device_"):
                 src_uuid = value[len("device_") :]
                 src_rec = hub.devices.record(src_uuid) if src_uuid else None
-                if src_rec is None or not src_rec.get("signature_id"):
+                if (
+                    src_rec is None
+                    or not src_rec.get("signature_id")
+                    or str(src_rec["signature_id"]) == target_sig
+                ):
                     raise InvalidSource(f"Unknown merge source device {value}")
-                source_sigs.append(str(src_rec["signature_id"]))
+                device_sources.append(str(src_rec["signature_id"]))
             else:
                 # An unconfirmed source: a visible switched candidate only (D-13);
                 # signature ids never start with "device_".
                 cand = next(
-                    (
-                        c
-                        for c in hub.learning.visible_candidates()
-                        if c.get("signature_id") == value
-                    ),
+                    (c for c in visible if c.get("signature_id") == value),
                     None,
                 )
-                if cand is None or cand.get("kind") != "switched":
+                if cand is None:
                     raise InvalidSource(f"Unknown merge source {value}")
-                source_sigs.append(value)
-        await hub.learning.async_record_decision("merge", target_sig, sources=source_sigs)
+                if cand.get("kind") == "program":
+                    raise MergeUnsupported(
+                        "A program candidate cannot be a merge source"
+                    )
+                if cand.get("kind") != "switched" or value == target_sig:
+                    raise InvalidSource(f"Unknown merge source {value}")
+                if value not in source_expects:
+                    raise StaleCandidate(
+                        f"Candidate {value} changed since it was read; reload and retry"
+                    )
+                _guard(hub, value, source_expects[value], visible)
+                candidate_sources.append(value)
+        await hub.learning._async_merge_confirmed_devices(
+            dev_uuid, target_sig, device_sources, candidate_sources
+        )
+
+
+def _guard_proposal(hub: Any, uuid: str, expect: Any) -> None:
+    """Refuse a stale or unhandled proposal without writing anything (PROP-01, D-03).
+
+    Reads ``hub.devices.record(uuid)`` once and raises :class:`ProposalStale`
+    when the record is missing or not confirmed, when there is no Mapping
+    pending proposal, when ``expect`` is not a non-empty string, when the stored
+    proposal's ``proposed_at`` is not a non-empty string, or when it differs from
+    ``expect``. Called only under ``_review_lock`` (never inside a helper that
+    takes the lock itself). There is no unguarded path: ``expect`` is a required
+    non-empty string, so no caller can skip the comparison.
+    """
+    rec = hub.devices.record(uuid)
+    pending = rec.get("pending_proposal") if isinstance(rec, Mapping) else None
+    stored = pending.get("proposed_at") if isinstance(pending, Mapping) else None
+    if (
+        not isinstance(rec, Mapping)
+        or rec.get("status") != "confirmed"
+        or not isinstance(pending, Mapping)
+        or not isinstance(expect, str)
+        or not expect
+        or not isinstance(stored, str)
+        or not stored
+        or stored != expect
+    ):
+        raise ProposalStale(
+            f"Proposal for device {uuid} changed or is no longer available"
+        )
+
+
+async def async_accept_proposal(hub: Any, uuid: str, *, expect: str) -> int:
+    """Accept the pending device proposal carrying exactly ``expect`` (PROP-01, D-03).
+
+    The single backend the panel websocket and (Plan 06) the options flow share.
+    Under ``_review_lock``, :func:`_guard_proposal` reads the device's one stored
+    pending proposal and refuses a stale, missing or already-handled one with
+    :class:`ProposalStale` (nothing written); only then does the unchanged
+    ``devices.async_accept_proposal`` run, which appends version n+1 and activates
+    it. ``expect`` is a required keyword (never optional), so no caller can skip
+    the comparison: the panel and the options flow both pass the ``proposed_at``
+    they showed the user. Returns the new version number.
+    """
+    async with _review_lock(hub):
+        _guard_proposal(hub, uuid, expect)
+        # D-21/D-25: a merge proposal whose base version is no longer active is
+        # refused as stale (the existing stale refusal); Discard stays possible.
+        rec = hub.devices.record(uuid)
+        stored = rec.get("pending_proposal") if isinstance(rec, Mapping) else None
+        if isinstance(stored, Mapping) and stored.get("source") == "merge":
+            merge = stored.get("merge")
+            base_v = merge.get("base_v") if isinstance(merge, Mapping) else None
+            try:
+                base_ok = int(base_v) == int(rec.get("active_v") or 0)
+            except (TypeError, ValueError):
+                base_ok = False
+            if not base_ok:
+                raise ProposalStale(
+                    f"Merge proposal for device {uuid} is stale; the device changed"
+                )
+        new_v = await hub.devices.async_accept_proposal(uuid)
+        # Pitfall 9 (Plan 14-01, MRG-05): devices first, review second — when the
+        # accepted version carries a merge provenance, record the absorbed
+        # signatures in the ReviewStore so a later run maps them to identity.merged.
+        rec = hub.devices.record(uuid)
+        version = next(
+            (
+                entry
+                for entry in (rec.get("versions") if isinstance(rec, Mapping) else []) or []
+                if isinstance(entry, Mapping) and entry.get("v") == new_v
+            ),
+            None,
+        )
+        if isinstance(version, Mapping) and version.get("merge"):
+            await hub.learning.async_record_merge_accepted(uuid)
+        return new_v
+
+
+async def async_discard_proposal(hub: Any, uuid: str, *, expect: str) -> None:
+    """Discard the pending device proposal carrying exactly ``expect`` (PROP-01, D-03).
+
+    Same lock and guard as :func:`async_accept_proposal`; a stale, missing or
+    already-handled proposal raises :class:`ProposalStale` and nothing is
+    applied. Discard delegates to ``devices.async_discard_proposal`` with reason
+    "user": the version history, the active version, the entity ids and both
+    energy totals are untouched and a later run can propose again.
+    """
+    async with _review_lock(hub):
+        _guard_proposal(hub, uuid, expect)
+        rec = hub.devices.record(uuid)
+        pending = rec.get("pending_proposal") if isinstance(rec, Mapping) else None
+        was_merge = isinstance(pending, Mapping) and pending.get("source") == "merge"
+        await hub.devices.async_discard_proposal(uuid, reason="user")
+        # D-02: discarding a merge proposal returns its candidates with reason
+        # "discarded" (the marker is cleared and the outcome written).
+        if was_merge:
+            await hub.learning.async_return_merge_candidates(uuid, "discarded")
+
+
+async def async_undo_merge(hub: Any, uuid: str, *, expect_v: int) -> None:
+    """Undo the active merge version through the one guarded backend (D-15, D-16).
+
+    The panel's undo command and the options flow share this. Under
+    ``_review_lock`` the target is re-read and :class:`ProposalStale` is raised
+    when the record is missing, not confirmed, or its active version no longer
+    equals the ``expect_v`` the caller showed the user (T-14-11: nothing is
+    written). ``devices.merge_undo_state`` then decides: None -> stale (no
+    merge to undo), ``blocked_newer`` -> :class:`MergeUndoBlocked`,
+    ``available`` -> the review-wide undo in ``hub.learning.async_undo_merge``.
+    """
+    async with _review_lock(hub):
+        rec = hub.devices.record(uuid)
+        if (
+            not isinstance(rec, Mapping)
+            or rec.get("status") != "confirmed"
+            or int(rec.get("active_v") or 0) != int(expect_v)
+        ):
+            raise ProposalStale(
+                f"Device {uuid} changed since it was read; reload and retry"
+            )
+        state = hub.devices.merge_undo_state(uuid)
+        if not isinstance(state, Mapping):
+            raise ProposalStale(f"Device {uuid} has no merge to undo")
+        if state.get("state") == "blocked_newer":
+            raise MergeUndoBlocked()
+        if state.get("state") != "available":
+            raise ProposalStale(f"Device {uuid} has no merge to undo")
+        await hub.learning.async_undo_merge(uuid)
+
+
+async def async_rollback_version(
+    hub: Any, uuid: str, target_v: int, *, expect_v: int
+) -> None:
+    """Restore an earlier parameter version, undoing every merge it passes (D-16, D-22).
+
+    The same lock and stale guard as :func:`async_undo_merge`. ``ValueError`` is
+    raised when ``target_v`` is not a stored version, is the active one, or is a
+    merge version already rolled back (T-14-12). When the active version is an
+    un-rolled merge version and ``target_v`` is exactly its ``prev_v``, the
+    generic rollback IS the undo. Otherwise every un-rolled merge version above
+    ``target_v`` is implicitly undone (``hub.learning.async_implicit_undo``) in
+    DESCENDING version order (newest first, review L114/L422@3fab1ca) so no
+    candidate is left both absorbed and in Review, then ``target_v`` is
+    activated through the single activation path.
+    """
+    async with _review_lock(hub):
+        rec = hub.devices.record(uuid)
+        if (
+            not isinstance(rec, Mapping)
+            or rec.get("status") != "confirmed"
+            or int(rec.get("active_v") or 0) != int(expect_v)
+        ):
+            raise ProposalStale(
+                f"Device {uuid} changed since it was read; reload and retry"
+            )
+        active_v = int(rec.get("active_v") or 0)
+        versions: dict[int, Mapping[str, Any]] = {}
+        for entry in rec.get("versions") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                versions[int(entry.get("v"))] = entry
+            except (TypeError, ValueError):
+                continue
+        try:
+            target_int = int(target_v)
+        except (TypeError, ValueError):
+            raise ValueError(f"Unknown version {target_v!r} for device {uuid}") from None
+        target = versions.get(target_int)
+        if target is None:
+            raise ValueError(f"Unknown version {target_int} for device {uuid}")
+        if target_int == active_v:
+            raise ValueError(f"Version {target_int} is already active")
+        target_merge = target.get("merge")
+        if isinstance(target_merge, Mapping) and target_merge.get("rolled_back_at") is not None:
+            raise ValueError(
+                f"Version {target_int} of device {uuid} is a rolled-back merge version"
+            )
+        active = versions.get(active_v)
+        active_merge = active.get("merge") if isinstance(active, Mapping) else None
+        if (
+            isinstance(active_merge, Mapping)
+            and active_merge.get("rolled_back_at") is None
+            and int(active_merge.get("prev_v") or 0) == target_int
+        ):
+            # Rolling back to exactly the pre-merge version IS the undo.
+            await hub.learning.async_undo_merge(uuid)
+            return
+        merge_versions = sorted(
+            (
+                v
+                for v, entry in versions.items()
+                if v > target_int
+                and isinstance(entry.get("merge"), Mapping)
+                and entry["merge"].get("rolled_back_at") is None
+            ),
+            reverse=True,
+        )
+        for merge_v in merge_versions:
+            await hub.learning.async_implicit_undo(uuid, merge_v)
+        await hub.devices.async_activate_version(uuid, target_int)
+
+
+# ---------------------------------------------------------------------------
+# Occurrence dismissal (DISM-01..06): the read side filters a target's evidence
+# against the tombstones; these two actions add and remove them.
+# ---------------------------------------------------------------------------
+
+
+def _effective_step_ms(hub: Any) -> int:
+    """The profile coordinator's grid as milliseconds, else the 30 s default (D-07).
+
+    The same read ``learning.py`` uses for the grid: a dismissed occurrence's
+    step is the profile's ``effective_s`` unless the run is a captured one, in
+    which case its own ``grid_s`` wins (the caller).
+    """
+    coordinator = getattr(hub, "profile_coordinator", None)
+    snapshot = getattr(coordinator, "data", None) if coordinator is not None else None
+    effective = getattr(snapshot, "effective_s", None) if snapshot is not None else None
+    if effective:
+        try:
+            return int(round(float(effective) * 1000))
+        except (TypeError, ValueError):
+            pass
+    return 30_000
+
+
+async def async_dismiss_occurrence(
+    hub: Any,
+    target_kind: str,
+    target_id: str,
+    start_ms: int,
+    *,
+    confirm_plug_run: bool = False,
+) -> dict[str, Any]:
+    """Dismiss one run of a candidate or a confirmed device (DISM-01, DISM-03, D-04).
+
+    Under :func:`_review_lock`, the target is resolved (a visible candidate by
+    signature id, a confirmed device by uuid) and its *current, filtered*
+    occurrences are read through :func:`evidence_view`; the run whose ``start_ms``
+    equals the request is the one dismissed. Every value stored (duration, step,
+    energy, captured flag) comes from that occurrence, and the run's
+    ``capture_ids`` are collected from the target's own captures within one step
+    plus every capture of any target whose snapped run matches by the D-07
+    tolerance (D-04). A start that is not in the target's occurrences raises
+    :class:`OccurrenceGone` and stores nothing (T-13-09). Returns
+    ``{"id": <tombstone id>, "below_min": ...}``.
+    """
+    async with _review_lock(hub):
+        kind = str(target_kind or "")
+        ident = str(target_id or "")
+        if kind == "candidate":
+            cand = find_candidate(hub, ident)
+            if cand is None:
+                raise OccurrenceGone(f"Run {start_ms} of {ident} is not available")
+            evidence, state = evidence_view(hub, cand=cand)
+            owner = {"kind": "candidate", "id": ident}
+        elif kind == "device":
+            devices = getattr(hub, "devices", None)
+            record = devices.record(ident) if devices is not None else None
+            if record is None or record.get("status") != "confirmed":
+                raise OccurrenceGone(f"Run {start_ms} of {ident} is not available")
+            evidence, state = evidence_view(hub, dev_uuid=ident)
+            owner = {"kind": "device", "id": ident}
+        else:
+            raise ValueError(f"Unknown target kind {kind!r}")
+
+        if state != "ready" or not isinstance(evidence, Mapping):
+            raise OccurrenceGone(f"Run {start_ms} of {ident} is not available")
+        wanted = int(start_ms)
+        occurrence = next(
+            (
+                occ
+                for occ in (evidence.get("occurrences") or [])
+                if isinstance(occ, Mapping) and occ.get("start_ms") == wanted
+            ),
+            None,
+        )
+        if occurrence is None:
+            raise OccurrenceGone(f"Run {start_ms} of {ident} is not available")
+        if occurrence.get("plug_labelled") and not confirm_plug_run:
+            # Measured ground truth (DISM-05, D-22): the backend gates it, so a
+            # direct websocket call cannot skip the panel's confirmation dialog.
+            raise PlugConfirmRequired(
+                f"Run {start_ms} of {ident} is plug-labelled and needs confirmation"
+            )
+
+        captures = getattr(hub, "captures", None)
+        step_ms = _effective_step_ms(hub)
+        captured_runs = (
+            captures.captured_runs(kind, ident) if captures is not None else []
+        )
+        capture_ids: list[str] = []
+        for run in captured_runs:
+            rise = run.get("rise_ms")
+            if rise is None:
+                continue
+            grid = run.get("grid_s")
+            grid_ms = int(round(float(grid) * 1000)) if grid else step_ms
+            if abs(int(rise) - wanted) <= grid_ms:
+                # The one-step window is wider-or-equal to the D-07 tolerance, so
+                # the id collection applies the same guard as every other match
+                # here: without the duration-ratio check a distinct neighbouring
+                # run exactly one grid step away would be persisted into the
+                # tombstone and then dropped globally (D-04), discarding other
+                # devices' proposals with it (review round 4, #1).
+                if same_run(
+                    rise,
+                    run.get("dur_s"),
+                    wanted,
+                    occurrence.get("dur_s"),
+                    tol_ms=grid_ms,
+                ):
+                    if run.get("capture_id") is not None:
+                        capture_ids.append(str(run["capture_id"]))
+                # Only the dismissed run's OWN capture grid sets the step (the
+                # docstring's "its own grid_s wins"): a capture merely near
+                # ``wanted`` inside the one-step window must not overwrite it, so
+                # the stored step no longer depends on the captured runs' order
+                # (review round 3, #4).
+                if grid and int(rise) == wanted:
+                    step_ms = grid_ms
+        result_by_record = captures.records if captures is not None else []
+        for cap in result_by_record:
+            snapped = cap.get("result") if isinstance(cap.get("result"), Mapping) else {}
+            rise = snapped.get("rise_ms")
+            if rise is None:
+                continue
+            grid = snapped.get("grid_s")
+            grid_ms = int(round(float(grid) * 1000)) if grid else 0
+            tol = d07_tolerance_ms(step_ms, grid_ms)
+            if same_run(
+                rise, snapped.get("dur_s"), wanted, occurrence.get("dur_s"), tol_ms=tol
+            ):
+                if cap.get("capture_id") is not None:
+                    capture_ids.append(str(cap["capture_id"]))
+        capture_ids = list(dict.fromkeys(capture_ids))
+
+        store = getattr(hub, "dismissals", None)
+        if store is None:
+            raise OccurrenceGone(f"Run {start_ms} of {ident} is not available")
+
+        tombstone: dict[str, Any] = {
+            "start_ms": wanted,
+            "dur_s": occurrence.get("dur_s"),
+            "step_ms": step_ms,
+            "step_w": occurrence.get("step_w"),
+            "energy_wh": occurrence.get("energy_wh"),
+            "captured": bool(occurrence.get("captured")),
+            "capture_ids": capture_ids,
+            "owner": owner,
+            "dismissed_at": dt_util.utcnow().isoformat(),
+        }
+        new_id = await store.async_add(tombstone)
+        # A pending proposal fitted on the dismissed run is cleared while the same
+        # review lock is held; the devices method takes no review lock, so this
+        # cannot deadlock (D-16, D-20, D-06).
+        await _clear_proposals_on_dismiss(hub, owner, capture_ids, tombstone)
+
+        refreshed, _state = (
+            evidence_view(hub, cand=cand)
+            if kind == "candidate"
+            else evidence_view(hub, dev_uuid=ident)
+        )
+        below_min = refreshed.get("below_min") if isinstance(refreshed, Mapping) else None
+        result = {"id": new_id, "below_min": below_min}
+    # Plan 07 (DISM-02): the dismissal invalidated the target's stored evidence,
+    # so refresh it in the background. Called after the review lock is released;
+    # the hook defers itself while another job holds the single-flight slot.
+    learning = getattr(hub, "learning", None)
+    if learning is not None:
+        await learning._async_maybe_evidence()
+    return result
+
+
+async def _clear_proposals_on_dismiss(
+    hub: Any,
+    owner: Mapping[str, Any],
+    capture_ids: Sequence[str],
+    tombstone: Mapping[str, Any],
+) -> None:
+    """Clear any pending proposal fitted on the dismissed run (D-16, D-20, D-06).
+
+    For every confirmed device: a merge-source proposal (``source == "merge"``)
+    whose ``merge.fit_runs`` holds a pair matching the dismiss-run tombstone by the
+    D-07 tolerance is discarded and its candidates returned with reason
+    ``run_dismissed`` (D-06); a capture-source proposal (``source == "capture"``)
+    whose ``capture_ids`` intersect the new tombstone's (of any target, D-04) is
+    discarded. For the owner device only: a learning-source proposal
+    (``(source or "learning") == "learning"``) whose ``trained_at`` is after the
+    dismissed run's start is discarded. A proposal on any other device stays
+    pending (D-20).
+    """
+    devices = getattr(hub, "devices", None)
+    if devices is None:
+        return
+    dismissed_ids = {str(capture_id) for capture_id in capture_ids}
+    owner_kind = str(owner.get("kind") or "")
+    owner_id = str(owner.get("id") or "")
+    for uuid in _confirmed_uuids(hub):
+        record = devices.record(uuid)
+        pending = record.get("pending_proposal") if isinstance(record, Mapping) else None
+        if not isinstance(pending, Mapping):
+            continue
+        source = pending.get("source") or "learning"
+        if source == "merge":
+            merge = pending.get("merge")
+            merge = merge if isinstance(merge, Mapping) else {}
+            merge_step = merge.get("step_ms")
+            if merge_step is None:
+                merge_step = _effective_step_ms(hub)
+            for pair in merge.get("fit_runs") or []:
+                if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                    continue
+                if same_run(
+                    pair[0],
+                    pair[1],
+                    tombstone["start_ms"],
+                    tombstone["dur_s"],
+                    tol_ms=d07_tolerance_ms(tombstone["step_ms"], merge_step),
+                ):
+                    # The Phase 13 D-16 diagnostic, then the D-02 return (no
+                    # automatic re-refit).
+                    await devices.async_discard_proposal(
+                        uuid, reason="input_dismissed"
+                    )
+                    await hub.learning.async_return_merge_candidates(
+                        uuid, "run_dismissed"
+                    )
+                    break
+            continue
+        if source == "capture":
+            proposal_ids = {
+                str(capture_id) for capture_id in (pending.get("capture_ids") or [])
+            }
+            if dismissed_ids & proposal_ids:
+                await devices.async_discard_proposal(uuid, reason="input_dismissed")
+            continue
+        if owner_kind == "device" and owner_id == uuid:
+            trained_ms = _iso_to_epoch_ms(pending.get("trained_at"))
+            if trained_ms is not None and int(tombstone["start_ms"]) < trained_ms:
+                await devices.async_discard_proposal(uuid, reason="input_dismissed")
+
+
+def _confirmed_uuids(hub: Any) -> list[str]:
+    """Every confirmed device's uuid, or an empty list without a device runtime."""
+    devices = getattr(hub, "devices", None)
+    if devices is None:
+        return []
+    out: list[str] = []
+    for entry in devices.confirmed_entries():
+        uuid = str(entry.get("device_uuid") or "")
+        if uuid:
+            out.append(uuid)
+    return out
+
+
+async def async_restore_occurrence(hub: Any, tombstone_id: str) -> None:
+    """Restore one dismissed run by its tombstone id (DISM-04).
+
+    Under :func:`_review_lock`, the tombstone is removed from the Store; the run
+    returns to the target's evidence on the next read (after a stamped recompute
+    that already excluded it, the run returns with the recompute the restore
+    triggers, Plan 07). An unknown or already-restored id raises
+    :class:`OccurrenceGone` and changes nothing. The buffer samples, the capture
+    records and the plug sessions are never written (DISM-04).
+    """
+    async with _review_lock(hub):
+        store = getattr(hub, "dismissals", None)
+        if store is None:
+            raise OccurrenceGone(f"Dismissal {tombstone_id} is not available")
+        removed = await store.async_remove(str(tombstone_id))
+        if not removed:
+            raise OccurrenceGone(f"Dismissal {tombstone_id} is not available")
+    # Plan 07 (DISM-02): the restore invalidated the target's stored evidence, so
+    # refresh it in the background. Called after the review lock is released; the
+    # hook defers itself while another job holds the single-flight slot.
+    learning = getattr(hub, "learning", None)
+    if learning is not None:
+        await learning._async_maybe_evidence()

@@ -82,6 +82,7 @@ from .const import (
     LEARNING_STORES_VERSION,
     MAX_REFINE_ROUNDS,
     MAX_REPAIR_TURNS,
+    MERGE_MARKER_STALE_HOURS,
     MIN_LEARNING_DAYS,
     PREPARE_DEBOUNCE_S,
     PREPARE_DIR,
@@ -96,11 +97,13 @@ from .const import (
     WEEKDAYS,
 )
 from .engine.buffer import KIND_METERED, KIND_PHASE, KIND_SESSION, RETENTION_DAYS
+from .engine.capture.constants import PREVIEW_ID_PREFIX
 from .engine.coverage import MS_PER_DAY
 from .engine.intervals import gate
 from .engine.learning import prompts, proposal
 from .engine.learning.artefact import SignatureArtefact, fingerprint_of
 from .engine.learning.identity import similar_dismissed
+from .engine.learning.tombstones import d07_tolerance_ms, same_run
 from .engine.learning.budget import (
     BYTES_PER_TOKEN,
     CAP_ORDER,
@@ -181,7 +184,7 @@ class CandidateGone(Exception):
 _REQUIRED_STAGE_OUTPUTS: dict[str, tuple[str, ...]] = {
     "compile_score": ("S", "conflict_share", "accepted"),
     "rescore": ("S", "conflict_share", "per_signature"),
-    "refit": ("result", "accepted", "current_S", "new_S"),
+    "refit": ("result", "reason", "passed"),
     "capture_refit": ("result", "n_devices"),
     "evidence": ("result",),
 }
@@ -470,6 +473,11 @@ class LearningSupervisor:
             await self._async_reevaluate_gates()
 
         await self._async_check_consent(is_startup=True)
+        # Plan 14-03 (D-24, Pitfall 9): repair stale merge state before any job
+        # can claim the slot. Placed BEFORE the rescore on purpose: run_task is
+        # None by construction here, so a due rescore can never make this step
+        # skip (it would if it ran after the rescore claimed the slot).
+        await self._async_reconcile_merge_state()
         await self._async_maybe_rescore()
         # A retrain queued while a job was running (or before a restart)
         # resumes here (D-13); single-flight keeps it behind any job above.
@@ -478,6 +486,123 @@ class LearningSupervisor:
         # the slot and evidence follows from that rescore's own finally.
         await self._async_maybe_evidence()
         self._async_arm_schedule()
+
+    async def _async_reconcile_merge_state(self) -> None:
+        """Repair stale merge state at startup, before any job (D-24, Pitfall 9).
+
+        Runs before ``_async_maybe_rescore`` so nothing has claimed the job slot
+        and a due rescore can never make this step skip. Under one review-lock
+        hold:
+
+        (a) D-24: for every confirmed record whose pending-merge marker is older
+            than ``MERGE_MARKER_STALE_HOURS``, with no queued refit and no pending
+            proposal carrying its merge_id, its candidates return with
+            ``refit_error`` — a stranded marker never hides a candidate forever.
+        (b) Pitfall 9: for every version whose merge provenance has
+            ``rolled_back_at`` null, the merged review decision is written (the
+            devices half was saved first at Accept; this completes the review half
+            after a crash between the two saves). Plan 14-04 extends this with the
+            rolled-back repair.
+        """
+        from . import review_actions
+
+        devices = getattr(self.hub, "devices", None)
+        if devices is None:
+            return
+        stale_before_ms = int(dt_util.utcnow().timestamp() * 1000) - (
+            MERGE_MARKER_STALE_HOURS * 3600 * 1000
+        )
+        async with review_actions._review_lock(self.hub):
+            uuids = [
+                str(entry.get("device_uuid") or "")
+                for entry in devices.confirmed_entries()
+            ]
+            for dev_uuid in uuids:
+                if not dev_uuid:
+                    continue
+                rec = devices.record(dev_uuid)
+                if not isinstance(rec, Mapping) or rec.get("status") != "confirmed":
+                    continue
+                marker = devices.pending_merge(dev_uuid)
+                if isinstance(marker, Mapping):
+                    requested_ms = _parse_iso_ms(marker.get("requested_at"))
+                    carries = False
+                    pending = rec.get("pending_proposal")
+                    if isinstance(pending, Mapping) and (
+                        (pending.get("source") or "") == "merge"
+                    ):
+                        merge = pending.get("merge")
+                        if isinstance(merge, Mapping) and str(
+                            merge.get("merge_id")
+                        ) == str(marker.get("merge_id")):
+                            carries = True
+                    if (
+                        requested_ms is not None
+                        and requested_ms <= stale_before_ms
+                        and not rec.get("pending_refit")
+                        and not carries
+                    ):
+                        await self.async_return_merge_candidates(dev_uuid, "refit_error")
+                target_sig = str(rec.get("signature_id") or "")
+                target_fp = self._device_fingerprint(rec)
+                target_name = str(rec.get("name") or target_sig)
+                unrolled_sources: set[str] = set()
+                pairs: list[tuple[str, Any]] = []
+                for version in rec.get("versions") or []:
+                    if not isinstance(version, Mapping):
+                        continue
+                    merge = version.get("merge")
+                    if not isinstance(merge, Mapping):
+                        continue
+                    if merge.get("rolled_back_at") is not None:
+                        continue
+                    for src in merge.get("sources") or []:
+                        if not isinstance(src, Mapping):
+                            continue
+                        sig_id = str(src.get("signature_id") or "")
+                        if not sig_id:
+                            continue
+                        unrolled_sources.add(sig_id)
+                        dec = self.review.decisions.get(sig_id) or {}
+                        if dec.get("status") == "merged":
+                            continue
+                        pairs.append(
+                            (sig_id, fingerprint_of(src.get("artefact") or {}))
+                        )
+                if pairs:
+                    await self.review.async_merge(
+                        target_sig, target_fp, pairs, label=target_name
+                    )
+
+                # Plan 14-04 (Pitfall 9): a rolled-back merge whose source is
+                # still marked merged lost its Review half (a crash between the
+                # two saves). Restore those records, but never one a later
+                # not-rolled-back merge absorbed again (its sig is now a device
+                # alias or an un-rolled merge source).
+                aliases = {str(a) for a in (rec.get("aliases") or [])}
+                restores: dict[str, Any] = {}
+                for version in rec.get("versions") or []:
+                    if not isinstance(version, Mapping):
+                        continue
+                    merge = version.get("merge")
+                    if not isinstance(merge, Mapping):
+                        continue
+                    if merge.get("rolled_back_at") is None:
+                        continue
+                    for src in merge.get("sources") or []:
+                        if not isinstance(src, Mapping):
+                            continue
+                        sig_id = str(src.get("signature_id") or "")
+                        if not sig_id:
+                            continue
+                        if sig_id in aliases or sig_id in unrolled_sources:
+                            continue
+                        dec = self.review.decisions.get(sig_id) or {}
+                        if dec.get("status") != "merged":
+                            continue
+                        restores[sig_id] = src.get("pre_merge")
+                if restores:
+                    await self.review.async_restore_merged(target_sig, restores)
 
     async def async_stop(self) -> None:
         """Cancel background run and clean up resources."""
@@ -932,7 +1057,10 @@ class LearningSupervisor:
         # holdout_calendar_days and the emptied metered_channels, so a stale
         # 0-holdout split is never served to a shadow extract.
         # Plan 06-09: the production key also carries the session windows, so a
-        # new or ended session invalidates a cached extract.
+        # new or ended session invalidates a cached extract. Plan 07 adds the
+        # dismissals revision (``tombstones_rev``) only when the Store holds
+        # tombstones, so a dismissal or restore invalidates a cached extract while
+        # a tombstone-free key stays byte-identical.
         session_windows = (
             []
             if shadow
@@ -964,6 +1092,21 @@ class LearningSupervisor:
             "masked_channels": masked_channels if shadow else [],
             "session_windows": session_windows,
         }
+        if not shadow:
+            # DISM-02 (Plan 07): a production job carries the Store's tombstones
+            # and the revision they were read at, so the worker excludes a
+            # dismissed run from the digest, the refit union and the evidence
+            # copy, and stamps the evidence it writes with that revision. The
+            # revision also joins the cache key, so a dismissal (or restore)
+            # invalidates a cached extract. The shadow pass never carries them
+            # (DISM-06: it trains the validation library), and with no tombstones
+            # every job and cache key stays byte-identical to before this plan.
+            dismissals = getattr(self.hub, "dismissals", None)
+            tombstones = dismissals.tombstones() if dismissals is not None else []
+            if tombstones:
+                job_extract["tombstones"] = tombstones
+                job_extract["tombstones_rev"] = dismissals.revision()
+                cache_key["tombstones_rev"] = job_extract["tombstones_rev"]
         return job_extract, cache_key, day_bounds_ms[-1]
 
     def _session_windows_for_extract(
@@ -1356,6 +1499,11 @@ class LearningSupervisor:
         decisions = self.review.decisions
         devices = getattr(self.hub, "devices", None)
         owned = devices.owned_signature_ids() if devices is not None else set()
+        # D-07: the pending-merge marker is authoritative — a signature held by
+        # a marker is hidden from Review even when a learning run re-emits it.
+        pending_merge = (
+            devices.pending_merge_signatures() if devices is not None else set()
+        )
         stored = list(self.candidates)
         if devices is not None:
             stored_sigs = {c.get("signature_id") for c in stored}
@@ -1381,6 +1529,8 @@ class LearningSupervisor:
                 continue
             sig_id = c.get("signature_id", "")
             if sig_id in owned:
+                continue
+            if sig_id in pending_merge:
                 continue
             dec = decisions.get(sig_id)
             if dec and dec.get("status") in ("dismissed", "merged"):
@@ -1863,25 +2013,16 @@ class LearningSupervisor:
         name: str | None = None,
         sources: list[str] | None = None,
     ) -> None:
-        """Record user review decision (dismiss, rename, merge) for a candidate."""
-        devices = getattr(self.hub, "devices", None)
-        if action == "merge" and devices is not None:
-            # Device branch (D-12, D-23): the target signature belongs to a
-            # confirmed device, so it is not a visible candidate (owned
-            # signatures never are, C1) — handle it before the
-            # visible-candidate lookup below.
-            target_uuid = devices.device_for_signature(sig_id)
-            target = devices.record(target_uuid) if target_uuid else None
-            if target is not None and target.get("status") == "confirmed":
-                await self._async_merge_confirmed_devices(
-                    str(target_uuid), sig_id, sources
-                )
-                new_visible = self.visible_candidates()
-                c_data = dict(self.coordinator.data or {})
-                c_data["pending_candidates"] = len(new_visible)
-                self.coordinator.async_set_updated_data(c_data)
-                return
+        """Record user review decision (dismiss, rename, merge) for a candidate.
 
+        Plan 14-01 deleted the device branch: a confirmed-device merge is started
+        through ``review_actions.async_merge_device`` →
+        ``_async_merge_confirmed_devices`` (guarded and under the review lock), so
+        a merge decision here only ever joins visible candidates. A
+        candidate-to-candidate merge whose target was confirmed in the meantime
+        now answers CandidateGone instead of starting an unguarded device merge
+        (D-10).
+        """
         visible = self.visible_candidates()
         cand = next((c for c in visible if c.get("signature_id") == sig_id), None)
         if cand is None:
@@ -1938,60 +2079,80 @@ class LearningSupervisor:
         self,
         target_uuid: str,
         target_sig: str,
-        sources: list[str] | None,
+        device_sources: list[str] | None,
+        candidate_sources: list[str] | None,
     ) -> None:
-        """Merge other confirmed devices or unconfirmed candidates into a device.
+        """Merge confirmed devices and/or unconfirmed candidates into a device (D-01, D-04).
 
-        A confirmed device's merge sources are the other confirmed devices
-        (each retired in place through DeviceRuntime.async_retire, D-12/D-23)
-        and the visible unconfirmed switched candidates (D-13): those add their
-        signature as an alias with their artefact and start a versioned union
-        retrain. Every merge is recorded through ReviewStore.async_merge
-        ({**rec} writers) so later learning runs map the absorbed signature to
-        identity.merged (hidden, no proposal) through the Plan 04-09 identity
-        pipeline.
+        DEVICE sources (D-04, options flow only) are unchanged: each is retired in
+        place through DeviceRuntime.async_retire and recorded through
+        ReviewStore.async_merge immediately, with no proposal.
+
+        CANDIDATE sources (D-01, MRG-02) write ONE pending-merge marker through
+        devices.async_set_pending_merge — a fresh merge_id, the target's active
+        version as base_v, and, in request order, each candidate's signature id,
+        display name, artefact (decorations stripped) and a copy of its current
+        Review decision (pre_merge) — followed by ONE async_request_refit. The
+        device's versions, active version, aliases, alias artefacts and energy
+        totals are untouched here; the alias and the ReviewStore ``merged``
+        decision are written only on Accept. Review gains no new status value.
         """
         devices = self.hub.devices
         target = devices.record(target_uuid)
         if target is None or target.get("status") != "confirmed":
             raise ValueError(f"Unknown merge target device {target_uuid}")
-        if not sources:
+        if not device_sources and not candidate_sources:
             raise ValueError("Sources required for merge")
         target_fp = self._device_fingerprint(target)
         target_name = str(target.get("name") or target_sig)
-        for source_sig in sources:
+
+        for source_sig in device_sources or []:
             source_sig = str(source_sig)
             source_uuid = devices.device_for_signature(source_sig)
-            if source_uuid is not None:
-                # Confirmed device source: retire in place (D-12, D-23).
-                source = devices.record(source_uuid)
-                if (
-                    source is None
-                    or source_uuid == target_uuid
-                    or source.get("status") != "confirmed"
-                ):
-                    raise ValueError(f"Invalid merge source {source_sig!r}")
-                source_fp = self._device_fingerprint(source)
-                await devices.async_retire(str(source_uuid), into=target_uuid)
-                await self.review.async_merge(
-                    target_sig,
-                    target_fp,
-                    [(source_sig, source_fp)],
-                    label=target_name,
-                )
-                continue
+            # A confirmed device source retires in place (D-12, D-23).
+            source = devices.record(source_uuid) if source_uuid else None
+            if (
+                source is None
+                or source_uuid == target_uuid
+                or source.get("status") != "confirmed"
+            ):
+                raise ValueError(f"Invalid merge source {source_sig!r}")
+            source_fp = self._device_fingerprint(source)
+            await devices.async_retire(str(source_uuid), into=target_uuid)
+            await self.review.async_merge(
+                target_sig,
+                target_fp,
+                [(source_sig, source_fp)],
+                label=target_name,
+            )
 
-            # Unconfirmed visible switched candidate source (D-13): alias +
-            # union retrain. Program candidates merge only into unconfirmed
-            # candidates, and a confirmed program device is never a merge
-            # source or target in v0.x (D-40, RESEARCH Pitfall 9): a union
-            # retrain has no meaning for a stage template.
+        candidates = [str(s) for s in candidate_sources or []]
+        if not candidates:
+            # WR-02: a device-only merge retires the source(s) and writes the
+            # target's alias, which can change visible_candidates(); push the
+            # count as the candidate path below does (the removed device branch
+            # of async_record_decision always pushed it).
+            new_visible = self.visible_candidates()
+            c_data = dict(self.coordinator.data or {})
+            c_data["pending_candidates"] = len(new_visible)
+            self.coordinator.async_set_updated_data(c_data)
+            return
+
+        visible = self.visible_candidates()
+        now = dt_util.utcnow().isoformat()
+        existing_marker = devices.pending_merge(target_uuid)
+        marker_sources: list[dict[str, Any]] = []
+        if isinstance(existing_marker, Mapping):
+            # D-05: a second start appends its sources to the pending marker in
+            # request order; the earlier sources keep their original snapshot.
+            marker_sources.extend(
+                dict(src)
+                for src in (existing_marker.get("sources") or [])
+                if isinstance(src, Mapping)
+            )
+        for source_sig in candidates:
             cand = next(
-                (
-                    c
-                    for c in self.visible_candidates()
-                    if c.get("signature_id") == source_sig
-                ),
+                (c for c in visible if c.get("signature_id") == source_sig),
                 None,
             )
             if (
@@ -1999,22 +2160,306 @@ class LearningSupervisor:
                 or source_sig == target_sig
                 or cand.get("kind") != "switched"
             ):
+                # Program candidates and a device target are refused before this
+                # helper (D-40); a stale candidate is the caller's conflict.
                 raise ValueError(f"Invalid merge source {source_sig!r}")
             artefact = {
                 k: v
                 for k, v in cand.items()
                 if k not in CANDIDATE_DECORATION_KEYS
             }
+            decision = self.review.decisions.get(source_sig)
+            marker_sources.append(
+                {
+                    "signature_id": source_sig,
+                    "name": self.display_name(cand),
+                    "artefact": artefact,
+                    "pre_merge": dict(decision) if isinstance(decision, Mapping) else None,
+                    "requested_at": now,
+                }
+            )
+        # UI-SPEC S30: merging a candidate again clears its previous outcome.
+        # IN-02: only once every source has resolved, so an invalid request that
+        # raises above writes nothing.
+        await self.review.async_clear_merge_outcomes(candidates)
+
+        marker = {
+            "merge_id": uuid.uuid4().hex,
+            "requested_at": now,
+            "base_v": int(target.get("active_v") or 0),
+            "sources": marker_sources,
+        }
+        if isinstance(existing_marker, Mapping):
+            # D-05: write the appended marker and withdraw a pending merge
+            # proposal (reason merge_restarted) in one save, then queue one refit
+            # over all its sources; a source already in the marker cannot reach
+            # here (it is no longer visible, so the guard refuses it).
+            await devices.async_restart_merge(target_uuid, marker)
+        else:
+            await devices.async_set_pending_merge(target_uuid, marker)
+        await self.async_request_refit(target_uuid)
+        # The candidate(s) are now hidden from Review (D-07): push the count like
+        # async_after_confirm.
+        new_visible = self.visible_candidates()
+        c_data = dict(self.coordinator.data or {})
+        c_data["pending_candidates"] = len(new_visible)
+        self.coordinator.async_set_updated_data(c_data)
+
+    async def async_record_merge_accepted(self, target_uuid: str) -> None:
+        """Record an accepted merge in the ReviewStore and push pending_candidates.
+
+        Plan 14-01, MRG-05: after devices.async_accept_proposal appended the merge
+        version (devices first, review second, Pitfall 9), the absorbed signatures
+        become aliases of the target through review.async_merge so a later learning
+        run maps them to identity.merged (hidden, no proposal). The pairs come from
+        the accepted version's merge provenance, and each source's artefact
+        fingerprint is the value stored with the candidate.
+        """
+        devices = self.hub.devices
+        rec = devices.record(target_uuid)
+        if rec is None:
+            return
+        target_sig = str(rec.get("signature_id") or "")
+        target_fp = self._device_fingerprint(rec)
+        target_name = str(rec.get("name") or target_sig)
+        version = None
+        for entry in rec.get("versions") or []:
+            if isinstance(entry, Mapping) and entry.get("v") == rec.get("active_v"):
+                version = entry
+        merge = version.get("merge") if isinstance(version, Mapping) else None
+        sources = merge.get("sources") if isinstance(merge, Mapping) else None
+        if not sources:
+            return
+        pairs: list[tuple[str, Any]] = []
+        for src in sources:
+            if not isinstance(src, Mapping):
+                continue
+            sig_id = str(src.get("signature_id") or "")
+            if not sig_id:
+                continue
+            pairs.append((sig_id, fingerprint_of(src.get("artefact") or {})))
+        if pairs:
             await self.review.async_merge(
-                target_sig,
-                target_fp,
-                [(source_sig, fingerprint_of(cand))],
-                label=target_name,
+                target_sig, target_fp, pairs, label=target_name
             )
-            await devices.async_add_aliases(
-                target_uuid, [(source_sig, artefact)]
+        new_visible = self.visible_candidates()
+        c_data = dict(self.coordinator.data or {})
+        c_data["pending_candidates"] = len(new_visible)
+        self.coordinator.async_set_updated_data(c_data)
+
+    async def async_restore_candidate(
+        self, sig_id: str, artefact: Mapping[str, Any]
+    ) -> None:
+        """Re-insert a returned merge candidate into the stored list (D-02, Pitfall 1).
+
+        Derived candidates are never stored: a capture preview (signature id
+        starting ``PREVIEW_ID_PREFIX``) and a deleted device's re-offered candidate
+        (``devices.unconfirmed_candidates()``) re-appear by themselves through
+        ``visible_candidates`` once the marker no longer hides them, keeping origin
+        capture and the ``CONFIRM_MIN_RUNS`` confirm gate of
+        ``review_actions.capture_gate``. Storing one would lose its origin and
+        bypass the gate (review concern L383@3fab1ca, T-14-33), so this method
+        returns without touching the stored list for either.
+
+        Otherwise, when the signature is absent from ``self.candidates``, the
+        snapshot minus ``CANDIDATE_DECORATION_KEYS`` is appended and persisted with
+        the WR-05 record/Store pair (review concern L391@3fab1ca) so the in-memory
+        record and the Store stay in step: a candidate lost from ``self.candidates``
+        (a learning run replaced the list while the merge was pending) is visible
+        again and still listed after a restart.
+        """
+        sig = str(sig_id or "")
+        if not sig:
+            return
+        if sig.startswith(PREVIEW_ID_PREFIX):
+            return
+        devices = getattr(self.hub, "devices", None)
+        if devices is not None:
+            for cand in devices.unconfirmed_candidates():
+                if str(cand.get("signature_id") or "") == sig:
+                    return
+        if any(
+            str(c.get("signature_id") or "") == sig for c in self.candidates
+        ):
+            return
+        stored = {
+            k: v for k, v in artefact.items() if k not in CANDIDATE_DECORATION_KEYS
+        }
+        self.candidates.append(stored)
+        if self._candidates_record is None:
+            self._candidates_record = {"candidates": self.candidates}
+        else:
+            self._candidates_record["candidates"] = self.candidates
+        await self._candidates_store.async_save(self._candidates_record)
+
+    async def async_return_merge_candidates(
+        self,
+        uuid: str,
+        reason: str,
+        *,
+        current_S: float | None = None,
+        new_S: float | None = None,
+        last_refit: Mapping[str, Any] | None = None,
+    ) -> None:
+        """End a pending merge visibly and losslessly (D-02, D-21).
+
+        The single return path every non-accept outcome goes through: it reads the
+        marker (Mapping-guarded), clears it (plus ``pending_refit`` and a pending
+        merge proposal) in one save through ``devices.async_finish_merge``, then
+        per source writes the user-visible ``merge_outcome``
+        ``{reason, at, current_S, new_S, target_name}`` on the candidate's review
+        record, re-inserts the candidate (``async_restore_candidate``) and finally
+        starts the evidence refresh (``_async_maybe_evidence``, which takes no
+        review lock and defers itself while a job holds the slot; inside a refit
+        the refit's own ``finally`` starts it). ``pending_candidates`` is pushed so
+        the returned candidate shows without waiting for a publish.
+
+        It never takes the review lock: its callers either already hold it or take
+        it (``_async_run_refit``, ``devices.async_retire`` under the caller's
+        review lock, the deferred reconcile task, the startup step).
+        """
+        devices = self.hub.devices
+        rec = devices.record(uuid)
+        marker = devices.pending_merge(uuid)
+        sources = (
+            [s for s in (marker.get("sources") or []) if isinstance(s, Mapping)]
+            if isinstance(marker, Mapping)
+            else []
+        )
+        target_name = str(rec.get("name") or "") if isinstance(rec, Mapping) else ""
+        await devices.async_finish_merge(uuid, last_refit=last_refit)
+        at = dt_util.utcnow().isoformat()
+        for src in sources:
+            sig = str(src.get("signature_id") or "")
+            if not sig:
+                continue
+            await self.review.async_set_merge_outcome(
+                sig,
+                {
+                    "reason": str(reason),
+                    "at": at,
+                    "current_S": current_S,
+                    "new_S": new_S,
+                    "target_name": target_name,
+                },
             )
-            await self.async_request_refit(target_uuid)
+            artefact = src.get("artefact")
+            await self.async_restore_candidate(
+                sig, artefact if isinstance(artefact, Mapping) else {}
+            )
+        new_visible = self.visible_candidates()
+        c_data = dict(self.coordinator.data or {})
+        c_data["pending_candidates"] = len(new_visible)
+        self.coordinator.async_set_updated_data(c_data)
+        await self._async_maybe_evidence()
+
+    async def _async_restore_merge_review(
+        self, rec: Mapping[str, Any], merge: Mapping[str, Any]
+    ) -> None:
+        """Restore the Review half of an undone merge (D-15, Pitfall 9).
+
+        Reads the merge provenance's sources, removes exactly those signatures
+        from the target's Review aliases and restores each source record through
+        ``review.async_restore_merged`` (its pre-merge record, or no record when
+        ``pre_merge`` is None), then writes the visible ``undone`` outcome on each
+        source and re-inserts it (``async_restore_candidate``, whose
+        derived-candidate guard applies), pushes ``pending_candidates`` and
+        starts the evidence refresh (the Plan 14-03 return-path rule). The
+        devices half must already be saved by the caller (devices first).
+        """
+        target_sig = str(rec.get("signature_id") or "")
+        target_name = str(rec.get("name") or target_sig)
+        sources = [
+            src for src in (merge.get("sources") or []) if isinstance(src, Mapping)
+        ]
+        restores = {
+            str(src.get("signature_id")): src.get("pre_merge")
+            for src in sources
+            if src.get("signature_id")
+        }
+        await self.review.async_restore_merged(target_sig, restores)
+        at = dt_util.utcnow().isoformat()
+        for src in sources:
+            sig = str(src.get("signature_id") or "")
+            if not sig:
+                continue
+            await self.review.async_set_merge_outcome(
+                sig,
+                {
+                    "reason": "undone",
+                    "at": at,
+                    "current_S": None,
+                    "new_S": None,
+                    "target_name": target_name,
+                },
+            )
+            artefact = src.get("artefact")
+            await self.async_restore_candidate(
+                sig, artefact if isinstance(artefact, Mapping) else {}
+            )
+        new_visible = self.visible_candidates()
+        c_data = dict(self.coordinator.data or {})
+        c_data["pending_candidates"] = len(new_visible)
+        self.coordinator.async_set_updated_data(c_data)
+        await self._async_maybe_evidence()
+
+    async def async_undo_merge(self, uuid: str) -> None:
+        """Undo the active merge version and return its candidates (D-15, MRG-07).
+
+        The devices half runs first (``devices.async_undo_merge_version``:
+        pre-merge version active, source aliases removed, merge marked rolled
+        back) and is fully saved before the Review restore (Pitfall 9). Raises
+        ``ValueError`` unless the active version carries an un-rolled merge
+        provenance (the caller, ``review_actions.async_undo_merge``, guards the
+        blocked_newer and stale cases first).
+        """
+        devices = self.hub.devices
+        rec = devices.record(uuid)
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"Unknown device {uuid}")
+        state = devices.merge_undo_state(uuid)
+        if not isinstance(state, Mapping) or state.get("state") != "available":
+            raise ValueError(f"Device {uuid} has no undoable merge")
+        v = int(state["version"])
+        version = next(
+            (
+                entry
+                for entry in rec.get("versions") or []
+                if isinstance(entry, Mapping) and int(entry.get("v") or 0) == v
+            ),
+            None,
+        )
+        merge = version.get("merge") if isinstance(version, Mapping) else None
+        if not isinstance(merge, Mapping):
+            raise ValueError(f"Device {uuid} version {v} is not a merge version")
+        await devices.async_undo_merge_version(uuid, v)
+        await self._async_restore_merge_review(rec, merge)
+
+    async def async_implicit_undo(self, uuid: str, v: int) -> None:
+        """Implicitly undo one merge version during a generic rollback (D-22).
+
+        Same review restore as :meth:`async_undo_merge`, but the devices half is
+        ``devices.async_mark_merge_rolled_back`` (alias removal plus the
+        rolled-back mark, NO activation): the caller activates its own rollback
+        target afterwards.
+        """
+        devices = self.hub.devices
+        rec = devices.record(uuid)
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"Unknown device {uuid}")
+        version = next(
+            (
+                entry
+                for entry in rec.get("versions") or []
+                if isinstance(entry, Mapping) and int(entry.get("v") or 0) == int(v)
+            ),
+            None,
+        )
+        merge = version.get("merge") if isinstance(version, Mapping) else None
+        if not isinstance(merge, Mapping):
+            raise ValueError(f"Device {uuid} version {v} is not a merge version")
+        await devices.async_mark_merge_rolled_back(uuid, int(v))
+        await self._async_restore_merge_review(rec, merge)
 
     async def async_after_confirm(self) -> None:
         """Recompute and push pending_candidates after a device confirm (C1)."""
@@ -2201,7 +2646,7 @@ class LearningSupervisor:
             learning_root = Path(self.hass.config.path(BUFFER_DIR, LEARNING_DIR))
             stage_dir = learning_root / run_id
 
-            def _prepare_fs_and_job() -> tuple[Path, int]:
+            def _prepare_fs_and_job() -> tuple[Path, int, str]:
                 stage_dir.mkdir(parents=True, exist_ok=True)
                 if learning_root.exists():
                     for item in learning_root.iterdir():
@@ -2211,10 +2656,12 @@ class LearningSupervisor:
                 job_extract, _, window_end_ms = self._build_extract_job_data(stage_dir)
                 job_extract_path = stage_dir / "job_extract.json"
                 job_extract_path.write_text(json.dumps(job_extract, indent=2), encoding="utf-8")
-                return job_extract_path, window_end_ms
+                # Plan 07: the compile job is stamped with the extract's own
+                # revision, never a fresh read after the LLM call.
+                return job_extract_path, window_end_ms, job_extract.get("tombstones_rev", "")
 
-            job_extract_path, window_end_ms = await self.hass.async_add_executor_job(
-                _prepare_fs_and_job
+            job_extract_path, window_end_ms, extract_tombstones_rev = (
+                await self.hass.async_add_executor_job(_prepare_fs_and_job)
             )
 
             # 2. Run extract stage in subprocess
@@ -2320,6 +2767,11 @@ class LearningSupervisor:
                 capture_windows=(
                     captures.holdout_windows() if captures is not None else []
                 ),
+                # Plan 07 (DISM-02): the compile job is stamped with the extract
+                # job's own revision, so a dismissal landing while the LLM is
+                # answering leaves the entries stamped with the extract's revision
+                # and a follow-up evidence job refreshes them (no mis-stamp).
+                tombstones_rev=extract_tombstones_rev,
             )
             best_library = state.best_library
             # D-07: map the accepted round's optional per-example verdicts (example
@@ -2364,6 +2816,9 @@ class LearningSupervisor:
                 )
                 await self._candidates_store.async_save(candidates_record)
                 self.candidates = []
+                # UI-SPEC S30: a learning run that stores a new candidate list
+                # clears every merge outcome.
+                await self.review.async_clear_merge_outcomes()
                 # Keep the in-memory record in sync with the store: the
                 # candidates_created_at/candidates_validated properties and the
                 # rescore gate read self._candidates_record, not the store, so
@@ -2400,6 +2855,9 @@ class LearningSupervisor:
             await self._candidates_store.async_save(candidates_record)
             self._candidates_record = candidates_record
             self.candidates = best_library
+            # UI-SPEC S30: a learning run that stores a new candidate list clears
+            # every merge outcome.
+            await self.review.async_clear_merge_outcomes()
             # A run's candidates arrive with evidence from compile_score, so the
             # refresh counter starts over (D-12a).
             self._reset_evidence_failures()
@@ -2477,6 +2935,7 @@ class LearningSupervisor:
                 await self._candidates_store.async_save(candidates_record)
                 self._candidates_record = candidates_record
                 self.candidates = state.best_library
+                await self.review.async_clear_merge_outcomes()
                 c_data["pending_candidates"] = len(self.visible_candidates())
                 self._reset_evidence_failures()
 
@@ -2696,6 +3155,7 @@ class LearningSupervisor:
         capture_prior_ids: list[str],
         capture_windows: list[list[int]],
         with_examples: bool = True,
+        tombstones_rev: str = "",
     ) -> None:
         """Run the shared R1 + refinement LLM rounds and compile scores.
 
@@ -2811,6 +3271,12 @@ class LearningSupervisor:
             # the shadow pass (with_evidence False) keep their exact shape.
             if with_evidence:
                 job_compile["tz_name"] = str(dt_util.get_default_time_zone())
+                # Plan 07 (DISM-02): the run's own extract revision stamps the
+                # evidence the worker writes. Never re-read the Store here: this
+                # writer runs after _async_ask, and a fresh read would stamp the
+                # entries with a revision their extract never saw.
+                if tombstones_rev:
+                    job_compile["tombstones_rev"] = tombstones_rev
             job_compile_path = stage_dir / f"job_compile_{round_num}.json"
             job_compile_path.write_text(
                 json.dumps(job_compile, indent=2), encoding="utf-8"
@@ -3369,6 +3835,15 @@ class LearningSupervisor:
                     # Plan 11-02 (D-10): the HA time zone for the heat counts.
                     "tz_name": str(dt_util.get_default_time_zone()),
                 }
+                # Plan 07 (DISM-02): a rescore carries the Store's tombstones and
+                # revision under the same rule as the extract job, so its evidence
+                # excludes a dismissed run and stamps the revision. With no
+                # tombstones neither key is written (byte-identical job).
+                dismissals = getattr(self.hub, "dismissals", None)
+                tombstones = dismissals.tombstones() if dismissals is not None else []
+                if tombstones:
+                    job_rescore["tombstones"] = tombstones
+                    job_rescore["tombstones_rev"] = dismissals.revision()
                 job_path = stage_dir / "job_rescore.json"
                 job_path.write_text(json.dumps(job_rescore, indent=2), encoding="utf-8")
                 return job_path
@@ -3504,19 +3979,25 @@ class LearningSupervisor:
         )
 
     async def _async_run_refit(self, uuid: str) -> None:
-        """Execute the local union retrain of one device in the niced worker.
+        """Execute the local merge refit of one device in the niced worker (D-01, D-03, MRG-03).
 
-        The refit stage rebuilds the episode table from the buffer with a
-        fresh 70/30 split, refits each state from the union of the train
-        episodes claimed by the device's active version and its merged
-        candidates (alias_artefacts), and compares validation scores of the
-        current and refitted parameters on the same validation days. An
-        accepted refit becomes version n+1 with source "union" through
-        async_apply_refit; a rejected one keeps the current version; either
-        way the alias routes identity and uuid/unique_ids/entity_ids/energy
-        totals are untouched. A failure records last_refit with the error and
-        never touches the learning run's last_run, last_error or Repairs
-        issues.
+        A8: with no pending-merge marker at the refit slot (job-build time) the
+        queued refit is dropped — async_finish_merge clears the stale pending_refit
+        and writes last_refit reason "no_marker"; there is no marker to clear and
+        the device is never changed. Otherwise the job is built as
+        ``{**job_extract, ...}`` with the Plan 14-01 keys written AFTER the spread
+        (holdout_calendar_days = SHADOW_HOLDOUT_DAYS, extra = the marker artefacts,
+        competitors, merge_id, base_v), so job_extract's inherited
+        holdout_calendar_days 0 can never win (MRG-03, T-14-31).
+
+        The refit stage fits before the 7-day holdout and returns a verdict; the
+        stage never changes the device. A gated verdict becomes the device's
+        pending ``source: "merge"`` proposal (the one write of the gated path; the
+        marker stays until Accept, Discard or a return path). Any other reason, or
+        an exception, ends the pending merge through async_finish_merge (clearing
+        the marker, the pending_refit flag and any merge proposal) with last_refit
+        recording the reason and pair (or the error). Plan 14-03 moves the two
+        verdict call sites behind learning.async_return_merge_candidates.
         """
         prev_status = self.coordinator.data.get("status", "idle")
         c_data = dict(self.coordinator.data)
@@ -3525,14 +4006,62 @@ class LearningSupervisor:
         self.coordinator.async_set_updated_data(c_data)
 
         stage_dir = Path(tempfile.mkdtemp(prefix="powerguesser-refit-"))
+        devices = self.hub.devices
         try:
-            devices = self.hub.devices
+            from . import review_actions
+
             record = devices.record(uuid)
             if record is None:
                 return
 
+            async with review_actions._review_lock(self.hub):
+                marker = devices.pending_merge(uuid)
+                if marker is None:
+                    # A8: a refit queued by 0.4.0 with no pending merge recorded
+                    # is dropped at this slot and never changes the device.
+                    await devices.async_finish_merge(
+                        uuid,
+                        last_refit={
+                            "at": dt_util.utcnow().isoformat(),
+                            "reason": "no_marker",
+                        },
+                    )
+                    return
+                if int(record.get("active_v") or 0) != int(marker.get("base_v") or 0):
+                    # D-25: the device changed before the refit slot; no refit runs
+                    # and the candidates return with the stale merge outcome.
+                    _LOGGER.warning(
+                        "Merge refit for device %s (%s) refused as stale: active "
+                        "version %s no longer matches the merge's base version %s",
+                        uuid,
+                        record.get("name"),
+                        record.get("active_v"),
+                        int(marker.get("base_v") or 0),
+                    )
+                    await self.async_return_merge_candidates(
+                        uuid,
+                        "refit_error",
+                        last_refit={
+                            "at": dt_util.utcnow().isoformat(),
+                            "reason": "refit_error",
+                        },
+                    )
+                    return
+                refit_tomb_rev = self._tombstones_rev()
+
             fresh_days = await self._async_get_usable_days()
             validated = fresh_days >= VALIDATED_DAYS
+            target_sig = str(record.get("signature_id") or "")
+            marker_artefacts = [
+                dict(src["artefact"])
+                for src in (marker.get("sources") or [])
+                if isinstance(src, Mapping) and isinstance(src.get("artefact"), Mapping)
+            ]
+            competitors = [
+                dict(artefact)
+                for sig, artefact in devices.gate_actives().items()
+                if sig != target_sig
+            ]
 
             def _prepare_refit() -> Path:
                 stage_dir.mkdir(parents=True, exist_ok=True)
@@ -3547,18 +4076,19 @@ class LearningSupervisor:
                         current = entry.get("artefact")
                 if not isinstance(current, Mapping):
                     raise LearningStageError("refit: device has no active artefact")
-                alias_artefacts = record.get("alias_artefacts") or {}
-                extra = [
-                    dict(a)
-                    for a in alias_artefacts.values()
-                    if isinstance(a, Mapping)
-                ]
                 job_refit = {
                     **job_extract,
                     "stage_dir": str(stage_dir),
                     "validated": validated,
                     "current": dict(current),
-                    "extra": extra,
+                    # Plan 14-01 keys AFTER the spread: the holdout is required by
+                    # the worker (MRG-03), the marker artefacts feed the union
+                    # (D-04), and competitors/merge_id/base_v are the merge context.
+                    "extra": marker_artefacts,
+                    "competitors": competitors,
+                    "merge_id": str(marker.get("merge_id")),
+                    "base_v": int(marker.get("base_v") or 0),
+                    "holdout_calendar_days": SHADOW_HOLDOUT_DAYS,
                 }
                 job_path = stage_dir / "job_refit.json"
                 job_path.write_text(json.dumps(job_refit, indent=2), encoding="utf-8")
@@ -3570,41 +4100,159 @@ class LearningSupervisor:
             )
 
             now = dt_util.utcnow().isoformat()
-            if res["accepted"]:
-                result_path = str(res["result"])
+            reason = str(res["reason"])
+            result_path = str(res["result"])
 
-                def _read_refit_artefact() -> Mapping[str, Any]:
-                    with open(result_path, "r", encoding="utf-8") as f:
-                        refit_json = json.load(f)
+            def _read_refit() -> Mapping[str, Any]:
+                with open(result_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+
+            refit_json = await self.hass.async_add_executor_job(_read_refit)
+            async with review_actions._review_lock(self.hub):
+                current = devices.record(uuid)
+                if current is None or current.get("status") != "confirmed":
+                    # Pitfall 8: the target is gone or no longer confirmed.
+                    await self.async_return_merge_candidates(
+                        uuid,
+                        "target_gone",
+                        last_refit={"at": now, "reason": "target_gone"},
+                    )
+                    return
+                live_marker = devices.pending_merge(uuid)
+                if (
+                    not isinstance(live_marker, Mapping)
+                    or str(live_marker.get("merge_id")) != str(marker.get("merge_id"))
+                ):
+                    # Pitfall 8: a result for an older merge changes nothing.
+                    return
+                if int(current.get("active_v") or 0) != int(marker.get("base_v") or 0):
+                    # D-25: the device changed while the refit ran; refused as
+                    # stale, no re-queue (the marker's base_v).
+                    _LOGGER.warning(
+                        "Merge refit for device %s (%s) refused as stale: active "
+                        "version %s no longer matches the merge's base version %s",
+                        uuid,
+                        current.get("name"),
+                        current.get("active_v"),
+                        int(marker.get("base_v") or 0),
+                    )
+                    await self.async_return_merge_candidates(
+                        uuid,
+                        "refit_error",
+                        last_refit={"at": now, "reason": "refit_error"},
+                    )
+                    return
+                if self._refit_run_dismissed(refit_tomb_rev, refit_json):
+                    await self.async_return_merge_candidates(
+                        uuid,
+                        "run_dismissed",
+                        last_refit={"at": now, "reason": "run_dismissed"},
+                    )
+                    return
+                if reason == "gated" and bool(res.get("passed")):
                     # T-04-26: the artefact crosses the process boundary only
                     # through SignatureArtefact.from_dict; a parse failure is a
-                    # refit error that keeps the current version.
-                    return SignatureArtefact.from_dict(
+                    # refit error that ends the merge through the except path.
+                    artefact = SignatureArtefact.from_dict(
                         refit_json["artefact"]
                     ).to_dict()
-
-                artefact = await self.hass.async_add_executor_job(
-                    _read_refit_artefact
-                )
-                await devices.async_apply_refit(uuid, artefact, trained_at=now)
-            await devices.async_record_refit(
-                uuid,
-                {
-                    "at": now,
-                    "accepted": bool(res["accepted"]),
-                    "current_S": float(res["current_S"]),
-                    "new_S": float(res["new_S"]),
-                },
-            )
+                    artefact["proposal_gate"] = dict(refit_json["gate"])
+                    merge = {
+                        "merge_id": str(marker.get("merge_id")),
+                        "base_v": int(marker.get("base_v") or 0),
+                        "sources": [
+                            str(src["signature_id"]) for src in marker["sources"]
+                        ],
+                        "names": [src.get("name") for src in marker["sources"]],
+                        "fit_runs": refit_json["fit_runs"],
+                        "step_ms": refit_json["step_ms"],
+                        "n_added": refit_json["n_added"],
+                        "n_already_counted": refit_json["n_already_counted"],
+                        "added_first_ms": refit_json["added_first_ms"],
+                        "added_last_ms": refit_json["added_last_ms"],
+                        "fit_cutoff_ms": refit_json["fit_cutoff_ms"],
+                        "holdout_days": refit_json["holdout_days"],
+                        "ab": dict(refit_json.get("ab") or {}),
+                        "kept_x": refit_json.get("kept_x"),
+                        "kept_y": refit_json.get("kept_y"),
+                        "multimodal": refit_json.get("multimodal"),
+                        "plug_link_at_risk": devices.merge_plug_link_at_risk(
+                            uuid, artefact
+                        ),
+                    }
+                    await devices.async_set_proposal(
+                        uuid,
+                        artefact,
+                        run_id="merge-" + str(marker.get("merge_id")),
+                        proposed_at=now,
+                        trained_at=now,
+                        source="merge",
+                        merge=merge,
+                        last_refit={
+                            "at": now,
+                            "reason": reason,
+                            "current_S": refit_json.get("current_S"),
+                            "new_S": refit_json.get("new_S"),
+                        },
+                    )
+                elif reason in (
+                    "gate_failed",
+                    "ab_failed",
+                    "retention_failed",
+                    "insufficient_data",
+                ):
+                    # D-21: gate_failed carries the D-17 score pair; ab_failed
+                    # and retention_failed carry the A/B pair; insufficient_data
+                    # carries no scores.
+                    if reason == "gate_failed":
+                        cur_s = refit_json.get("current_S")
+                        new_s = refit_json.get("new_S")
+                    elif reason in ("ab_failed", "retention_failed"):
+                        ab = refit_json.get("ab")
+                        cur_s = ab.get("current_S") if isinstance(ab, Mapping) else None
+                        new_s = ab.get("new_S") if isinstance(ab, Mapping) else None
+                    else:
+                        cur_s = None
+                        new_s = None
+                    await self.async_return_merge_candidates(
+                        uuid,
+                        reason,
+                        current_S=cur_s,
+                        new_S=new_s,
+                        last_refit={
+                            "at": now,
+                            "reason": reason,
+                            "current_S": refit_json.get("current_S"),
+                            "new_S": refit_json.get("new_S"),
+                        },
+                    )
+                else:
+                    # An unknown reason (or a gated verdict that did not pass):
+                    # the stale / merge-error outcome.
+                    await self.async_return_merge_candidates(
+                        uuid,
+                        "refit_error",
+                        last_refit={"at": now, "reason": "refit_error"},
+                    )
         except Exception as err:
             _LOGGER.warning("Union retrain of device %s failed: %s", uuid, err)
-            await devices.async_record_refit(
-                uuid,
-                {
-                    "at": dt_util.utcnow().isoformat(),
-                    "error": f"{type(err).__name__}: {err}"[:200],
-                },
-            )
+            # WR-01: async_return_merge_candidates mutates the shared record and
+            # is documented to run only under the review lock (its callers hold it
+            # or take it), so this final call site takes it too. The lock is
+            # non-reentrant, but any exception raised inside the two ``async with``
+            # blocks above has already released it before reaching here.
+            from . import review_actions
+
+            async with review_actions._review_lock(self.hub):
+                await self.async_return_merge_candidates(
+                    uuid,
+                    "refit_error",
+                    last_refit={
+                        "at": dt_util.utcnow().isoformat(),
+                        "error": f"{type(err).__name__}: {err}"[:200],
+                        "reason": "refit_error",
+                    },
+                )
         finally:
             shutil.rmtree(stage_dir, ignore_errors=True)
             c_data = dict(self.coordinator.data)
@@ -3629,6 +4277,55 @@ class LearningSupervisor:
             c_data["evidence_failures"] = 0
             self.coordinator.async_set_updated_data(c_data)
 
+    def _tombstones_rev(self) -> str:
+        """The dismissal Store's current revision, or "" without a Store (Plan 07).
+
+        The stamp every evidence entry is compared against: an entry whose
+        ``tombstones_rev`` differs from this (absent counts as "") is stale and
+        recomputed. A hub built by an older test has no Store, so the revision is
+        "" and an unstamped entry is never needed (the upgrade case).
+        """
+        store = getattr(self.hub, "dismissals", None)
+        return store.revision() if store is not None else ""
+
+    def _refit_run_dismissed(
+        self, job_rev: str, refit_json: Mapping[str, Any]
+    ) -> bool:
+        """True when a run the refit was fitted on was dismissed since it started (D-06).
+
+        Only consulted when the dismissal Store's revision changed since the refit
+        job was built (``job_rev``); then a current tombstone that matches a result
+        fit run by the D-07 tolerance (``d07_tolerance_ms`` of the tombstone's and
+        the refit's step) marks the verdict ``run_dismissed``. Dismissing an
+        unrelated run leaves the revision changed but matches no fit run, so the
+        verdict stands. Takes no review lock.
+        """
+        if self._tombstones_rev() == job_rev:
+            return False
+        dismissals = getattr(self.hub, "dismissals", None)
+        if dismissals is None:
+            return False
+        tombstones = dismissals.tombstones()
+        if not tombstones:
+            return False
+        step_ms = refit_json.get("step_ms")
+        for pair in refit_json.get("fit_runs") or []:
+            if not (isinstance(pair, (list, tuple)) and len(pair) >= 2):
+                continue
+            run_start, run_dur = pair[0], pair[1]
+            for tomb in tombstones:
+                if not isinstance(tomb, Mapping):
+                    continue
+                if same_run(
+                    run_start,
+                    run_dur,
+                    tomb.get("start_ms"),
+                    tomb.get("dur_s"),
+                    tol_ms=d07_tolerance_ms(tomb.get("step_ms"), step_ms),
+                ):
+                    return True
+        return False
+
     def _evidence_targets(self, *, include_aged: bool) -> list[dict[str, Any]]:
         """Stored candidates whose evidence the refresh stage must (re)compute.
 
@@ -3642,28 +4339,33 @@ class LearningSupervisor:
         (the 6-hourly refresh only, D-11a).
         """
         visible_sigs = {c.get("signature_id") for c in self.visible_candidates()}
+        rev = self._tombstones_rev()
         targets: list[dict[str, Any]] = []
         for cand in self.candidates:
             sig_id = cand.get("signature_id")
             if not sig_id or sig_id not in visible_sigs:
                 continue
-            if self._evidence_needed(cand.get("evidence"), include_aged=include_aged):
+            if self._evidence_needed(cand.get("evidence"), include_aged=include_aged, rev=rev):
                 targets.append(cand)
         return targets
 
     @staticmethod
-    def _evidence_needed(evidence: Any, *, include_aged: bool) -> bool:
+    def _evidence_needed(evidence: Any, *, include_aged: bool, rev: str = "") -> bool:
         """True when a stored candidate evidence dict must be (re)computed.
 
-        Needed when it is missing, not a dict, of another EVIDENCE_VERSION, or
-        was computed by rescore (a narrower post-preview window that the stage
-        then refreshes over the full window, D-11). With ``include_aged`` a
+        Needed when it is missing, not a dict, of another EVIDENCE_VERSION, was
+        computed by rescore (a narrower post-preview window that the stage
+        then refreshes over the full window, D-11), or was stamped with another
+        dismissal revision (``tombstones_rev`` differing from the current Store
+        revision, absent counting as "", Plan 07). With ``include_aged`` a
         stored entry whose computed_at is missing, unparsable or older than
         EVIDENCE_REFRESH_AGE is needed too (D-11a).
         """
         if not isinstance(evidence, dict) or evidence.get("v") != EVIDENCE_VERSION:
             return True
         if evidence.get("source") == "rescore":
+            return True
+        if (evidence.get("tombstones_rev") or "") != rev:
             return True
         if include_aged:
             return _evidence_is_aged(evidence)
@@ -3744,6 +4446,9 @@ class LearningSupervisor:
         if devices is None:
             return []
         targets: list[dict[str, Any]] = []
+        # Hoisted once: the Store revision does not change inside this read loop
+        # (review round 3, #14).
+        rev = self._tombstones_rev()
         for source in devices.evidence_sources():
             uuid = str(source.get("uuid"))
             stored = self._device_evidence.get(uuid)
@@ -3751,6 +4456,11 @@ class LearningSupervisor:
                 targets.append(source)
                 continue
             if int(stored.get("active_v") or 0) != int(source.get("active_v") or 0):
+                targets.append(source)
+                continue
+            # Plan 07 (DISM-02): an entry stamped with another dismissal revision
+            # is stale and recomputed (absent counts as "").
+            if (stored.get("tombstones_rev") or "") != rev:
                 targets.append(source)
                 continue
             if include_aged and _evidence_is_aged(stored):
@@ -3814,6 +4524,7 @@ class LearningSupervisor:
         for, so a later version change re-targets the entry.
         """
         changed = False
+        rev = self._tombstones_rev()
         device_by_key = {
             f"device:{source['uuid']}": (
                 str(source["uuid"]),
@@ -3831,14 +4542,17 @@ class LearningSupervisor:
                 # An unparsable artefact yields an n_runs-0 entry (the deliberate
                 # D-12b anti-loop mechanism). Keep a good stored entry rather than
                 # clobber it, but ALWAYS replace a missing or stale one: a stale
-                # entry (wrong EVIDENCE_VERSION or active_v) keeps
-                # _device_evidence_targets true, so the success path would re-run
-                # the stage from its finally without bound (MR !17 notes 4917/4921).
+                # entry (wrong EVIDENCE_VERSION, active_v or dismissal revision)
+                # keeps _device_evidence_targets true, so the success path would
+                # re-run the stage from its finally without bound (MR !17 notes
+                # 4917/4921; the revision is never tested for key presence, or the
+                # entry written after the last restore would loop, Plan 07).
                 if (
                     entry.get("n_runs")
                     or not isinstance(stored, dict)
                     or stored.get("v") != EVIDENCE_VERSION
                     or int(stored.get("active_v") or 0) != active_v
+                    or (stored.get("tombstones_rev") or "") != rev
                 ):
                     self._device_evidence[uuid] = {**entry, "active_v": active_v}
                     changed = True
@@ -3849,12 +4563,15 @@ class LearningSupervisor:
                 existing = cand.get("evidence")
                 # Same rule as the device path: keep a good entry rather than
                 # clobber it with an n_runs-0 entry, but always replace a stale one
-                # (older EVIDENCE_VERSION, or source == "rescore") — otherwise
-                # _evidence_needed stays true and the success path re-runs the
-                # stage from its finally without bound (MR !17 notes 4917/4922).
+                # (older EVIDENCE_VERSION, source == "rescore", or another
+                # dismissal revision) — otherwise _evidence_needed stays true and
+                # the success path re-runs the stage from its finally without bound
+                # (MR !17 notes 4917/4922; the revision is never tested for key
+                # presence, or the entry written after the last restore would
+                # loop, Plan 07).
                 if (
                     evidence.get("n_runs")
-                    or self._evidence_needed(existing, include_aged=False)
+                    or self._evidence_needed(existing, include_aged=False, rev=rev)
                 ):
                     cand["evidence"] = evidence
                     changed = True

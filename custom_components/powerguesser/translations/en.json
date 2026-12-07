@@ -117,22 +117,26 @@
           "confirm": "Confirm as device",
           "rename": "Name it",
           "merge": "Merge other candidates into it",
-          "dismiss": "Dismiss it"
+          "dismiss": "Dismiss it",
+          "runs": "Dismiss or restore runs"
         }
       },
       "device": {
         "title": "Confirmed device",
-        "description": "{candidate}\n\n{evidence}{proposal}",
+        "description": "{candidate}\n\n{evidence}{merge_pending}{proposal}",
         "menu_options": {
           "accept_update": "Accept the proposed update",
+          "discard_update": "Discard the proposed update",
           "rollback": "Restore an earlier parameter version",
-          "merge": "Merge another confirmed device into it",
-          "rename": "Rename it"
+          "merge": "Merge candidates or another device into it",
+          "undo_merge": "Undo the last merge",
+          "rename": "Rename it",
+          "runs": "Dismiss or restore runs"
         }
       },
       "rollback": {
         "title": "Restore parameter version",
-        "description": "{candidate}\n\nThe device keeps its sensors, entity IDs and energy total; only the detection parameters change.",
+        "description": "{candidate}\n\nThe device keeps its sensors, entity IDs and energy total; only the detection parameters change.{merge_note}",
         "data": {
           "version": "Parameter version"
         }
@@ -154,9 +158,44 @@
       },
       "merge": {
         "title": "Merge candidates",
-        "description": "The selected candidates are combined into {candidate}. They will no longer be listed, and later learning runs map them to this candidate. The shares and scores shown update at the next learning run. A merged confirmed device is retired: its energy sensor keeps its last value and its power sensor becomes unavailable. Delete it under Settings when you no longer need its history. Merging a candidate into a confirmed device retrains the device locally in the background; the new parameters are kept only if they are at least as good, and the device keeps its sensors and history either way.",
+        "description": "The selected candidates are combined into {candidate}. They will no longer be listed, and later learning runs map them to this candidate. The shares and scores shown update at the next learning run.",
         "data": {
           "sources": "Candidates to merge into this one"
+        }
+      },
+      "device_merge": {
+        "title": "Merge candidates",
+        "description": "Pick candidates or other confirmed devices to merge into {candidate}.\n\nCandidates: PowerGuesser refits {candidate} with their runs in the background and checks the result on held-out days. Nothing changes now. If the refit passes, it appears as a proposed update you can accept or discard, and the candidates stay hidden from Review until then.\n\nA confirmed device is merged at once, without a proposal: it is retired, its energy sensor keeps its last value and its power sensor becomes unavailable. Delete it under Settings when you no longer need its history.",
+        "data": {
+          "sources": "Candidates or devices to merge into this one"
+        }
+      },
+      "undo_merge": {
+        "title": "Undo merge",
+        "description": "{candidate}\n\nThis restores the parameter version from before the merge, removes the merged names from this device and returns the candidates to Review: {merged}. The device keeps its sensors, entity IDs and energy total. A later merge needs a new proposal."
+      },
+      "runs": {
+        "title": "Runs",
+        "description": "{candidate}\n\nPick a run to dismiss or restore it. Dismissed runs are left out of evidence, refits and LLM examples for every candidate and device. They stay in the buffer, and validation figures do not change.{dismissed_note}",
+        "data": {
+          "run": "Run"
+        },
+        "data_description": {
+          "run": "Runs marked \"dismissed\" can be restored."
+        }
+      },
+      "run_action": {
+        "title": "Run",
+        "menu_options": {
+          "dismiss_run": "Dismiss this run",
+          "restore_run": "Restore this run"
+        }
+      },
+      "dismiss_run_confirm": {
+        "title": "Dismiss plug-labelled capture",
+        "description": "This run is a capture labelled by a smart plug, so it is measured ground truth. Dismissing it leaves it out of learning, refits and LLM examples. It stays in the buffer, and you can restore it.",
+        "data": {
+          "confirm_plug_run": "Dismiss this plug-labelled capture"
         }
       },
       "learning": {
@@ -240,7 +279,12 @@
       "name_invalid": "Enter a name of 1 to 64 characters without control characters.",
       "invalid_datetime": "Pick a valid start and end date and time.",
       "preview_needs_runs": "This preview is based on too few captured runs. Tick Confirm anyway to confirm it regardless.",
-      "capture_refused": "Capture refused: {refusal}"
+      "capture_refused": "Capture refused: {refusal}",
+      "run_gone": "That run is no longer listed because the evidence was recomputed. Pick again.",
+      "proposal_stale": "The proposed update changed or is gone. Open the device again to see the current proposal.",
+      "merge_undo_blocked": "Newer versions exist; roll back those first, then undo the merge.",
+      "merge_unsupported": "Program candidates and program devices cannot be merged.",
+      "merge_stale": "A candidate or this device changed. Open the device again, then try again."
     },
     "abort": {
       "not_loaded": "PowerGuesser is not running. Reload the integration, then try again.",

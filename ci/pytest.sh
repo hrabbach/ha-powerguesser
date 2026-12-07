@@ -20,13 +20,14 @@ export PIP_DISABLE_PIP_VERSION_CHECK=1
 export PIP_ROOT_USER_ACTION=ignore
 export PYTHONDONTWRITEBYTECODE=1
 
-# (d) Install pytest-homeassistant==2026.11.1 and pytest-split (CI sharding)
+# (d) Install pytest-homeassistant==2026.11.1, pytest-split (CI sharding) and
+# pytest-timeout (stall diagnostics)
 # WR-08: pin the harness AND the sharder. An unpinned pytest-split resolves the
 # newest release every run, so two runs of the same commit can execute different
 # test-selection code (the sharding itself would be non-reproducible). Bump the
 # pytest-split pin deliberately. The HA constraint file is not applied here: it
 # is derived from the homeassistant this line installs (see (e) below).
-python3 -m pip install --quiet "pytest-homeassistant==2026.11.1" "pytest-split==0.11.0"
+python3 -m pip install --quiet "pytest-homeassistant==2026.11.1" "pytest-split==0.11.0" "pytest-timeout==2.4.0"
 
 # (e) Resolve HA constraint file and install manifest requirements under it
 CONSTRAINT_FILE=$(python3 -c "import homeassistant.requirements as hr; print(hr.pip_kwargs()['constraints'])")
@@ -58,12 +59,22 @@ for pkg in ["homeassistant", "pytest-homeassistant", "pytest-split", "numpy", "s
 # syrupy fails the session when a snapshot belongs to a deselected test (every
 # shard would otherwise exit 1 with all its tests passing). Off CI (no CI_NODE_*),
 # SPLITS=1 runs everything.
+#
+# --timeout=600 (pytest-timeout, signal method): since 2026-11-21 CI shards have
+# repeatedly gone silent mid-run — no output for 7-30 min until the job timeout
+# SIGTERMed the whole shard (9 occurrences across all runners, often near 55-58%).
+# A 10-min per-test cap turns that silent hang into a named test failure with a
+# traceback, and the suite continues — so a stalled run still finishes and the
+# durations job still writes ci/.test_durations. 600s is far above the slowest
+# legitimate test (shards run ~170 tests in 12-17 min). If the hang is in a C-level
+# call the signal cannot interrupt, behaviour degrades to today's (job timeout).
 SPLITS="${CI_NODE_TOTAL:-1}"
 GROUP="${CI_NODE_INDEX:-1}"
 DURATIONS_PATH="${PYTEST_DURATIONS_PATH:-ci/.test_durations}"
 
 if [ "${STORE_DURATIONS:-0}" = "1" ]; then
     exec python3 -m pytest -q -p no:cacheprovider \
+        --timeout=600 \
         --store-durations --durations-path "$DURATIONS_PATH"
 fi
 
@@ -71,4 +82,5 @@ exec python3 -m pytest -q -p no:cacheprovider \
     --splits "$SPLITS" --group "$GROUP" \
     --splitting-algorithm least_duration \
     --snapshot-warn-unused \
+    --timeout=600 \
     --durations-path "$DURATIONS_PATH"

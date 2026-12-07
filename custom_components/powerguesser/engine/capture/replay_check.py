@@ -20,17 +20,10 @@ from typing import Any
 from ..detect.replay import replay_online
 from ..learning.worker import _load_job_residual
 from .config import DEFAULT_CONFIG, CaptureConfig
+from .grid import align_down, align_up
 
 _PROGRAM_BASIS = "program devices are not matched to a single run"
 _BASIS = "active version alone on the capture window"
-
-
-def _align_down(value_ms: int, step_ms: int) -> int:
-    return (value_ms // step_ms) * step_ms
-
-
-def _align_up(value_ms: int, step_ms: int) -> int:
-    return -((-value_ms) // step_ms) * step_ms
 
 
 def replay_check(
@@ -59,8 +52,8 @@ def replay_check(
     # sample sits at end - step. Aligning the end to fall + 3 steps makes the last
     # grid sample fall + 2 grid steps, i.e. two baseline samples after the fall
     # even when the snapped fall_ms is up to one step before the true off edge.
-    start_ms = _align_down(int(rise_ms) - config.replay_pre_roll_s * 1000, step_ms)
-    end_ms = _align_up(int(fall_ms), step_ms) + 3 * step_ms
+    start_ms = align_down(int(rise_ms) - config.replay_pre_roll_s * 1000, step_ms)
+    end_ms = align_up(int(fall_ms), step_ms) + 3 * step_ms
 
     job = {**dict(context), "day_bounds_ms": [start_ms, end_ms]}
     series, _window_by_key = _load_job_residual(job)

@@ -40,6 +40,7 @@ from custom_components.powerguesser.const import (
     BUFFER_FILE,
     CANDIDATES_STORE_KEY,
     CAPTURES_STORE_KEY,
+    DISMISSALS_STORE_KEY,
     DOMAIN,
 )
 from custom_components.powerguesser.engine.capture.config import DEFAULT_CONFIG
@@ -48,8 +49,11 @@ from tests.conftest import async_set_power
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "upgrade"
 
-# The four stored shapes of the six releases (research Pattern 7).
-TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1"]
+# The five stored shapes: the four older releases plus 0.4.0, the first tag with
+# the device-proposal surface (research Pattern 7).
+TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1", "0.4.0"]
+# The four older folders, produced by one generator file.
+OLDER_TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1"]
 
 # git rev-parse <tag>^{commit} - recorded in meta.json and asserted here.
 COMMITS = {
@@ -57,20 +61,28 @@ COMMITS = {
     "0.2.2": "f7b65e36301b876fb3328b8e21428e999be9d1f0",
     "0.2.3": "4b1b2c5d2b8b1f1928907589dd7292449a4a6ee9",
     "0.3.1": "fbce4a28d06c98dd56f1bec7bc64eee17ebbf3c9",
+    "0.4.0": "1e89052fdbe45d25897e9d31bd0999d818589374",
 }
 
-# The SHA-256 the four fixtures recorded for the generator that produced them.
-# The generator file has since gained the buffer-copy verification (IN-08), so its
-# live hash is no longer this value; the constant is kept so the fixtures are still
-# pinned to one known generator and the four are proven to share it (the plan's
-# "the four generator_sha256 values are one value"). Regenerating a fixture with
-# the current generator updates its meta.json to the new hash and this constant.
+# The SHA-256 the four older fixtures recorded for the generator that produced
+# them. The generator file has since gained the buffer-copy verification (IN-08)
+# and the pending-proposal step, so its live hash is no longer this value; the
+# constant is kept so those four are still pinned to one known generator and are
+# proven to share it (the plan's "the four generator_sha256 values are one
+# value"). Regenerating a fixture with the current generator updates its
+# meta.json to the new hash and this map.
 _FIXTURE_GENERATOR_SHA256 = (
     "5f72f71e05c2a0eec69961a2387f70b051a03e51eb0f7ddbd8574ab832aa42a1"
 )
+# 0.4.0 was produced by the current generator, which added the proposal step, so
+# it records its own hash.
+_FIXTURE_GENERATOR_SHA256_BY_TAG = {
+    **{tag: _FIXTURE_GENERATOR_SHA256 for tag in OLDER_TAGS},
+    "0.4.0": "7bde57f14fda545a405a7ac9d828c02af80b415f1ff7c496bc62143e0f21edd2",
+}
 
 # Tags whose released code writes evidence (0.2.0 has none).
-EVIDENCE_TAGS = ("0.2.2", "0.2.3", "0.3.1")
+EVIDENCE_TAGS = ("0.2.2", "0.2.3", "0.3.1", "0.4.0")
 
 # Recorded key paths this tree adds to a store, per tag (D-10 additive keys).
 # The captures store, the two capture keys of the learning store and the
@@ -92,6 +104,10 @@ ADDED_KEYS: dict[str, set[tuple[str, ...]]] = {
         ("powerguesser.learning", "data", "captures_left_out_run"),
     },
     "0.3.1": set(),
+    # 0.4.0 already writes every store this tree keeps; the only keys this tree
+    # adds are the Phase 14 pending_merge (per device) and merge (per version),
+    # which _expected_device_additions computes from the recorded store.
+    "0.4.0": set(),
 }
 
 GRID_S = 30
@@ -241,6 +257,32 @@ def _is_excluded(path: tuple[str, ...], tag: str) -> bool:
     return False
 
 
+def _expected_device_additions(tag: str) -> set[tuple[str, ...]]:
+    """Plan 14-01: every recorded device gains pending_merge and every recorded
+    version gains merge. A predicate over the recorded store (next to ADDED_KEYS,
+    not a widening of _is_excluded), so only those two paths are newly allowed.
+    """
+    store = _load(tag, "stores.json").get("powerguesser.devices")
+    if not store:
+        return set()
+    out: set[tuple[str, ...]] = set()
+    for uuid, rec in store["data"]["devices"].items():
+        out.add(("powerguesser.devices", "data", "devices", str(uuid), "pending_merge"))
+        for i in range(len(rec.get("versions") or [])):
+            out.add(
+                (
+                    "powerguesser.devices",
+                    "data",
+                    "devices",
+                    str(uuid),
+                    "versions",
+                    str(i),
+                    "merge",
+                )
+            )
+    return out
+
+
 SWEEP_FIELDS = (
     "state",
     "reason_code",
@@ -310,7 +352,8 @@ def _compare(tag: str, expected: dict[str, Any], actual: dict[str, Any]) -> None
     assert not real_diffs, "recorded keys changed:\n" + "\n".join(
         f"  {'.'.join(p)}: recorded={e!r} now={a!r}" for p, e, a in real_diffs
     )
-    assert real_extras == sorted(ADDED_KEYS[tag]), (
+    expected_extras = sorted(ADDED_KEYS[tag] | _expected_device_additions(tag))
+    assert real_extras == expected_extras, (
         "unexpected added keys:\n" + "\n".join("  " + ".".join(p) for p in real_extras)
     )
 
@@ -359,12 +402,12 @@ async def test_old_data_loads_unchanged(
     # (0) the normal setup: the source model is not fatal.
     assert entry.runtime_data.model.fatal is False
 
-    # (1) provenance. The generator's recorded hash is asserted by the constant
-    # (not by hashing the live file): the generator has evolved since the fixtures
-    # were produced, so only the recorded value can be checked.
+    # (1) provenance. The generator's recorded hash is asserted against the
+    # per-tag map (not by hashing the live file): the generator has evolved since
+    # the older fixtures were produced, so only the recorded value can be checked.
     assert meta["manifest_version"] == tag
     assert meta["commit"] == COMMITS[tag]
-    assert meta["generator_sha256"] == _FIXTURE_GENERATOR_SHA256
+    assert meta["generator_sha256"] == _FIXTURE_GENERATOR_SHA256_BY_TAG[tag]
 
     # (2a) the open capture: exactly the five writes of the restart sweep.
     recorded_store = _load(tag, "stores.json")
@@ -427,22 +470,31 @@ async def test_old_data_loads_unchanged(
 # --------------------------------------------------------------------------
 
 
-def test_fixture_folders_are_the_four_shapes() -> None:
-    """The committed folders are exactly the four stored shapes."""
-    folders = sorted(p.name for p in FIXTURE_ROOT.iterdir() if p.is_dir())
+def test_fixture_folders_are_the_five_shapes() -> None:
+    """The committed folders are exactly the five stored shapes."""
+    folders = sorted(
+        p.name
+        for p in FIXTURE_ROOT.iterdir()
+        if p.is_dir() and p.name != "__pycache__"
+    )
     assert folders == sorted(TAGS)
 
 
 def test_fixtures_share_one_generator() -> None:
-    """All four fixtures record the same generator SHA-256 (one generator made
-    them, and none was regenerated with a different one)."""
-    recorded = {_load(tag, "meta.json")["generator_sha256"] for tag in TAGS}
-    assert recorded == {_FIXTURE_GENERATOR_SHA256}
+    """The four older fixtures record one generator SHA-256 (one generator made
+    them); 0.4.0 records its own, because the current generator added the
+    pending-proposal step that produced it."""
+    older = {_load(tag, "meta.json")["generator_sha256"] for tag in OLDER_TAGS}
+    assert older == {_FIXTURE_GENERATOR_SHA256}
+    zero_four = _load("0.4.0", "meta.json")["generator_sha256"]
+    assert zero_four == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.4.0"]
+    assert zero_four != _FIXTURE_GENERATOR_SHA256
 
 
 def test_fixture_shapes_are_what_the_tag_wrote() -> None:
     """0.2.0 has no evidence and no captures store; 0.2.2 has evidence v1 and
-    no captures store; 0.2.3 and 0.3.1 have a captures store."""
+    no captures store; 0.2.3 and 0.3.1 have a captures store; 0.4.0 has a
+    captures store, evidence v2, no dismissal store and one pending proposal."""
     for tag in TAGS:
         stores = _load(tag, "stores.json")
         candidates = stores[CANDIDATES_STORE_KEY]["data"]["candidates"]
@@ -453,6 +505,18 @@ def test_fixture_shapes_are_what_the_tag_wrote() -> None:
         elif tag == "0.2.2":
             assert all(c["evidence"]["v"] == 1 for c in candidates), tag
             assert CAPTURES_STORE_KEY not in stores, tag
+        elif tag == "0.4.0":
+            # 0.4.0's engine/learning/evidence.py sets EVIDENCE_VERSION = 2.
+            assert all(c["evidence"]["v"] == 2 for c in candidates), tag
+            assert CAPTURES_STORE_KEY in stores, tag
+            assert DISMISSALS_STORE_KEY not in stores, tag
+            device_records = stores["powerguesser.devices"]["data"]["devices"]
+            pending = [
+                rec
+                for rec in device_records.values()
+                if rec.get("pending_proposal")
+            ]
+            assert len(pending) == 1, tag
         else:
             assert all(c["evidence"]["v"] == 1 for c in candidates), tag
             assert CAPTURES_STORE_KEY in stores, tag
@@ -590,6 +654,119 @@ async def test_panel_answers_over_old_data(
     await ws.send_json({"id": 4, "type": "powerguesser/capture/state"})
     capture = await ws.receive_json()
     assert capture["success"], capture
+
+
+# --------------------------------------------------------------------------
+# (4) the 0.4.0 pending proposal survives, is readable, and Accepts safely
+# --------------------------------------------------------------------------
+
+
+def _next_ws_id() -> Any:
+    i = 0
+    while True:
+        i += 1
+        yield i
+
+
+_WS_IDS = _next_ws_id()
+
+
+async def _ws_send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    await ws.send_json({"id": next(_WS_IDS), **message})
+    return await ws.receive_json()
+
+
+async def test_040_pending_proposal_survives(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    hass_ws_client: Any,
+) -> None:
+    """The 0.4.0 pending proposal loads with its proposed_at, the panel's device
+    detail carries it, and Accept's expect guard appends a version (D-11, D-18)."""
+    tag = "0.4.0"
+    recorded = _load(tag, "stores.json")["powerguesser.devices"]["data"]["devices"]
+    uuid, recorded_rec = next(
+        (u, rec) for u, rec in recorded.items() if rec.get("pending_proposal")
+    )
+    recorded_proposal = recorded_rec["pending_proposal"]
+
+    # Connect before the clock freezes: a frozen clock earlier than the access
+    # token's `iat` makes the JWT look immature and the handshake fail.
+    ws = await hass_ws_client(hass)
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    devices = entry.runtime_data.devices
+
+    rec = devices.record(uuid)
+    assert rec is not None
+    assert rec["status"] == "confirmed"
+    assert rec["pending_proposal"] == recorded_proposal
+
+    detail = await _ws_send(
+        ws, {"type": "powerguesser/devices/detail", "uuid": uuid}
+    )
+    assert detail["success"], detail
+    proposal = detail["result"]["proposal"]
+    assert proposal is not None, detail["result"]
+    assert proposal["proposed_at"] == recorded_proposal["proposed_at"]
+    assert proposal["proposed_at_ms"] == _iso_to_ms(recorded_proposal["proposed_at"])
+    assert proposal["source"] == "learning"
+
+    versions_before = len(rec["versions"])
+    active_before = rec["active_v"]
+
+    # A wrong expect answers conflict and applies nothing (T-13-04).
+    wrong = await _ws_send(
+        ws,
+        {
+            "type": "powerguesser/devices/proposal/accept",
+            "uuid": uuid,
+            "expect": "2026-01-01T00:00:00+00:00",
+        },
+    )
+    assert wrong["success"] is False
+    assert wrong["error"]["code"] == "conflict"
+    rec = devices.record(uuid)
+    assert rec["pending_proposal"] == recorded_proposal
+    assert len(rec["versions"]) == versions_before
+
+    # The proposal's own proposed_at appends version n+1 and activates it.
+    ok = await _ws_send(
+        ws,
+        {
+            "type": "powerguesser/devices/proposal/accept",
+            "uuid": uuid,
+            "expect": proposal["proposed_at"],
+        },
+    )
+    assert ok["success"], ok
+    rec = devices.record(uuid)
+    assert rec["pending_proposal"] is None
+    assert len(rec["versions"]) == versions_before + 1
+    assert rec["active_v"] == active_before + 1
+
+
+async def test_040_dismissals_empty(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """The 0.4.0 data has no dismissal store, and no tombstone appears (D-18)."""
+    tag = "0.4.0"
+    assert DISMISSALS_STORE_KEY not in _load(tag, "stores.json")
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    await _force_saves(hass, entry)
+    store = hass_storage.get(DISMISSALS_STORE_KEY)
+    records = (store or {}).get("data", {}).get("dismissals")
+    assert not records, records
 
 
 # --------------------------------------------------------------------------

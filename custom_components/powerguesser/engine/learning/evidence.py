@@ -21,6 +21,7 @@ pooled (D-20).
 """
 
 from collections.abc import Mapping, Sequence
+import copy
 from datetime import datetime
 import math
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -48,6 +49,22 @@ TOD_MIN_CONCENTRATION = 0.3
 HINT_FEW_RUNS = 10
 HINT_WIDE_SPREAD = 0.25
 HINT_SHORT_COVERAGE_DAYS = 14
+
+# D-18a: the figures a target holding more runs than its stored occurrences cannot
+# recompute at read time and keeps until the background recompute refreshes them
+# (reported to the API in ``figures_pending``).
+_PENDING_FIGURES = sorted(
+    [
+        "profile.step_w",
+        "profile.dur_s",
+        "profile.wh_per_run",
+        "profile.phase",
+        "rhythm.tod",
+        "rhythm.gap_median_s",
+        "rhythm.gap_p90_s",
+        "rhythm.active_days",
+    ]
+)
 
 
 def _row_phase(table: Mapping[str, np.ndarray], idx: int) -> str | None:
@@ -100,6 +117,28 @@ def _minute_of_day(start_ms: int, bounds: Sequence[int], day_index: int) -> floa
     return (int(start_ms) - int(bounds[day_index])) / 60_000.0
 
 
+def _circular_tod(minutes: np.ndarray) -> dict:
+    """Circular time-of-day summary from minutes since local midnight (EVID-02).
+
+    Factored out of :func:`_build_rhythm` so :func:`subtract_runs` recomputes the
+    same values (D-18a); the caller passes the minutes in the order the float
+    means must run (``build_evidence`` uses row order). Pure.
+    """
+    angle = 2.0 * math.pi * minutes / 1440.0
+    cos_mean = float(np.mean(np.cos(angle)))
+    sin_mean = float(np.mean(np.sin(angle)))
+    concentration = float(math.hypot(cos_mean, sin_mean))
+    center = (math.degrees(math.atan2(sin_mean, cos_mean)) % 360.0) * 4.0
+    offset = ((minutes - center + 720.0) % 1440.0) - 720.0
+    lo, hi = np.percentile(offset, [10.0, 90.0])
+    return {
+        "center_min": int(round(center)) % 1440,
+        "lo_min": int(round(center + float(lo))) % 1440,
+        "hi_min": int(round(center + float(hi))) % 1440,
+        "concentration": concentration,
+    }
+
+
 def _build_rhythm(
     starts_ms: list[int],
     minutes: np.ndarray,
@@ -119,14 +158,6 @@ def _build_rhythm(
     valid_set = {int(d) for d in valid_days}
     active_days = len({int(d) for d in days if int(d) in valid_set})
 
-    angle = 2.0 * math.pi * minutes / 1440.0
-    cos_mean = float(np.mean(np.cos(angle)))
-    sin_mean = float(np.mean(np.sin(angle)))
-    concentration = float(math.hypot(cos_mean, sin_mean))
-    center = (math.degrees(math.atan2(sin_mean, cos_mean)) % 360.0) * 4.0
-    offset = ((minutes - center + 720.0) % 1440.0) - 720.0
-    lo, hi = np.percentile(offset, [10.0, 90.0])
-
     sorted_starts = sorted(starts_ms)
     gaps_s = np.array(
         [(b - a) / 1000.0 for a, b in zip(sorted_starts, sorted_starts[1:])],
@@ -137,12 +168,7 @@ def _build_rhythm(
         "runs_per_day": runs_per_day,
         "runs_per_week": runs_per_week,
         "active_days": active_days,
-        "tod": {
-            "center_min": int(round(center)) % 1440,
-            "lo_min": int(round(center + float(lo))) % 1440,
-            "hi_min": int(round(center + float(hi))) % 1440,
-            "concentration": concentration,
-        },
+        "tod": _circular_tod(minutes),
         "dow_counts": [int(np.sum(dow == slot)) for slot in range(7)],
         "gap_median_s": float(np.median(gaps_s)) if len(gaps_s) else None,
         "gap_p90_s": float(np.percentile(gaps_s, 90.0)) if len(gaps_s) else None,
@@ -330,3 +356,281 @@ def build_evidence(
         }
 
     return result
+
+
+def _finite_float(value: Any) -> float | None:
+    """The value as a finite float, or None (never a NaN/inf, never a coercion)."""
+    if value is None:
+        return None
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    return as_float if math.isfinite(as_float) else None
+
+
+def _zone_of(heat: Any) -> ZoneInfo | None:
+    """The heat block's usable time zone, or None (absent or unknown zone)."""
+    if not isinstance(heat, Mapping):
+        return None
+    tz_name = heat.get("tz")
+    if not tz_name:
+        return None
+    try:
+        return ZoneInfo(str(tz_name))
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _local_midnight_ms(start_ms: int, tz: ZoneInfo) -> int:
+    """Epoch ms of the local midnight of ``start_ms``'s local date in ``tz``.
+
+    The value :func:`_minute_of_day` measures against: elapsed real minutes since
+    the run's local midnight, which on a fall-back day differs from the wall-clock
+    ``hour * 60 + minute`` after the repeated hour (D-18 precision).
+    """
+    local = datetime.fromtimestamp(int(start_ms) / 1000.0, tz)
+    midnight = datetime(local.year, local.month, local.day, tzinfo=tz)
+    return int(midnight.timestamp() * 1000)
+
+
+def subtract_runs(entry: Mapping[str, Any], removed_starts: Sequence[int]) -> dict[str, Any]:
+    """Remove dismissed runs from a stored evidence entry at read time (D-18, D-18a, D-24).
+
+    Pure: a deep copy of ``entry`` is adjusted and returned, so the stored entry
+    is never mutated. The occurrences whose ``start_ms`` is in ``removed_starts``
+    (exact; unknown starts are ignored) are dropped and the copy is returned
+    unchanged when nothing was dropped.
+
+    For every entry ``n_runs`` drops by the removed count, ``last_ms`` is the
+    newest remaining stored start, the removed run's heat cell and ``dow_counts``
+    slot drop by one (in the heat zone, exactly as :func:`_heat` buckets) and the
+    rhythm's ``runs_per_day``/``runs_per_week`` follow the remaining count (the
+    rhythm block becomes ``None`` below ``MIN_RHYTHM_RUNS``).
+
+    For a **complete** entry (``n_runs`` equals the stored occurrence count) the
+    remaining distribution figures are recomputed exactly with the module's own
+    helpers, in ascending start order, so the entry equals what the evidence stage
+    would build without the run (D-18, DST included). Its phase follows D-24: the
+    unanimous remaining phase is exact; a disagreeing remainder keeps the stored
+    phase and names ``["profile.phase"]`` in ``figures_pending``.
+
+    For an **incomplete** entry (more runs than the 25 stored occurrences, D-18a)
+    the median/percentile figures cannot be recomputed from the stored runs, so
+    they keep their stored values and ``figures_pending`` names them; the
+    background recompute refreshes them. Without a usable heat zone the heat,
+    ``dow_counts`` and ``tod`` values are kept as stored.
+    """
+    out = copy.deepcopy(dict(entry))
+    removed = {int(start) for start in removed_starts}
+    stored = list(out.get("occurrences") or [])
+    n_runs_stored = int(out.get("n_runs") or 0)
+    complete = n_runs_stored == len(stored)
+
+    kept: list[Any] = []
+    dropped: list[Any] = []
+    for occurrence in stored:
+        start = occurrence.get("start_ms")
+        if start is not None and int(start) in removed:
+            dropped.append(occurrence)
+        else:
+            kept.append(occurrence)
+    if not dropped:
+        return out
+
+    out["occurrences"] = kept
+    out["n_runs"] = max(0, n_runs_stored - len(dropped))
+    remaining_n = int(out["n_runs"])
+
+    window = out.get("window") or {}
+    observed_days = int(window.get("observed_days") or 0)
+
+    def _start(occurrence: Mapping[str, Any]) -> int:
+        return int(occurrence.get("start_ms") or 0)
+
+    starts = [int(occ["start_ms"]) for occ in kept if occ.get("start_ms") is not None]
+    sorted_starts = sorted(starts)
+    out["last_ms"] = max(starts) if starts else None
+    if complete:
+        out["first_ms"] = min(starts) if starts else None
+
+    heat = out.get("heat")
+    tz = _zone_of(heat)
+    removed_weekdays: list[int] = []
+    if heat is not None and tz is not None:
+        counts = [list(row) for row in (heat.get("counts") or [])]
+        for occurrence in dropped:
+            start = occurrence.get("start_ms")
+            if start is None:
+                continue
+            local = datetime.fromtimestamp(int(start) / 1000.0, tz)
+            row, col = local.weekday(), local.hour
+            removed_weekdays.append(row)
+            if 0 <= row < len(counts) and 0 <= col < len(counts[row]):
+                counts[row][col] = max(0, counts[row][col] - 1)
+        out["heat"] = {"tz": heat.get("tz"), "counts": counts}
+
+    # --- profile -----------------------------------------------------------------
+    stored_profile = out.get("profile")
+    new_profile = dict(stored_profile) if isinstance(stored_profile, Mapping) else {}
+    figures_pending: list[str] | None = None
+
+    if complete:
+        step_values = [
+            value
+            for value in (_finite_float(occ.get("step_w")) for occ in kept)
+            if value is not None
+        ]
+        dur_values = [
+            value
+            for value in (_finite_float(occ.get("dur_s")) for occ in kept)
+            if value is not None
+        ]
+        energy_values = [
+            value
+            for value in (
+                _finite_float(occ.get("energy_wh"))
+                for occ in sorted(kept, key=_start)
+            )
+            if value is not None
+        ]
+        step_profile = _percentiles(np.array(step_values, dtype=np.float64))
+        dur_profile = _percentiles(np.array(dur_values, dtype=np.float64))
+        wh_per_run = float(np.median(energy_values)) if energy_values else None
+        wh_per_day = (
+            float(np.sum(energy_values)) / observed_days
+            if (energy_values and observed_days > 0)
+            else None
+        )
+
+        phases = {occ.get("phase") for occ in kept}
+        stored_phase = new_profile.get("phase")
+        stored_available = bool(new_profile.get("phase_available"))
+        if not kept or phases == {None}:
+            phase, phase_available = None, False
+        elif len(phases) == 1:
+            phase, phase_available = next(iter(phases)), stored_available
+        else:
+            # D-24: the shares are not stored, so the mixed remainder keeps the
+            # stored phase until the recompute refreshes it.
+            phase, phase_available = stored_phase, stored_available
+            figures_pending = ["profile.phase"]
+
+        new_profile = {
+            "step_w": step_profile,
+            "dur_s": dur_profile,
+            "wh_per_run": wh_per_run,
+            "wh_per_day": wh_per_day,
+            "phase": phase,
+            "phase_available": phase_available,
+        }
+    else:
+        removed_energy = 0.0
+        for occurrence in dropped:
+            value = _finite_float(occurrence.get("energy_wh"))
+            if value is not None:
+                removed_energy += value
+        stored_wh_per_day = new_profile.get("wh_per_day")
+        if stored_wh_per_day is None:
+            new_profile["wh_per_day"] = None
+        else:
+            available = _finite_float(stored_wh_per_day)
+            if available is None or observed_days <= 0:
+                new_profile["wh_per_day"] = stored_wh_per_day
+            else:
+                new_profile["wh_per_day"] = max(
+                    0.0, available - removed_energy / observed_days
+                )
+        figures_pending = list(_PENDING_FIGURES)
+
+    out["profile"] = new_profile
+
+    # --- rhythm ------------------------------------------------------------------
+    stored_rhythm = out.get("rhythm")
+    base_rhythm = dict(stored_rhythm) if isinstance(stored_rhythm, Mapping) else None
+
+    if remaining_n < MIN_RHYTHM_RUNS:
+        out["rhythm"] = None
+    else:
+        runs_per_day = float(remaining_n) / observed_days if observed_days > 0 else None
+        runs_per_week = 7.0 * runs_per_day if runs_per_day is not None else None
+        new_rhythm = dict(base_rhythm) if base_rhythm is not None else {}
+
+        dow = list(new_rhythm.get("dow_counts") or [0] * 7)
+        for row in removed_weekdays:
+            if 0 <= row < len(dow):
+                # Floor at 0 for symmetry with the heat cell above: a stale or
+                # hand-edited count must never go negative (review round 3, #3).
+                dow[row] = max(0, dow[row] - 1)
+        new_rhythm["dow_counts"] = dow
+        new_rhythm["runs_per_day"] = runs_per_day
+        new_rhythm["runs_per_week"] = runs_per_week
+
+        if complete:
+            gaps_s = np.array(
+                [(b - a) / 1000.0 for a, b in zip(sorted_starts, sorted_starts[1:])],
+                dtype=np.float64,
+            )
+            new_rhythm["gap_median_s"] = (
+                float(np.median(gaps_s)) if len(gaps_s) else None
+            )
+            new_rhythm["gap_p90_s"] = (
+                float(np.percentile(gaps_s, 90.0)) if len(gaps_s) else None
+            )
+            if tz is not None:
+                minutes = np.array(
+                    [
+                        (start - _local_midnight_ms(start, tz)) / 60_000.0
+                        for start in sorted_starts
+                    ],
+                    dtype=np.float64,
+                )
+                new_rhythm["tod"] = _circular_tod(minutes)
+                pre_dates = {
+                    _local_midnight_ms(int(occ["start_ms"]), tz)
+                    for occ in stored
+                    if occ.get("start_ms") is not None
+                }
+                stored_active = base_rhythm.get("active_days") if base_rhythm else None
+                if stored_active == len(pre_dates):
+                    new_rhythm["active_days"] = len(
+                        {_local_midnight_ms(start, tz) for start in sorted_starts}
+                    )
+                else:
+                    new_rhythm["active_days"] = None
+            else:
+                # No usable heat zone (D-18a): the local-time rhythm figures
+                # cannot be recomputed exactly here — ``tod`` and ``active_days``
+                # need the zone's local midnights and the dropped run's weekday is
+                # unknown — so the stored ``tod``, ``active_days`` and
+                # ``dow_counts`` are kept *and named*, so a client never shows
+                # stale figures as if they still described ``n_runs``. The
+                # exactness contract for the heat-zone path above is unchanged.
+                figures_pending = sorted(
+                    {
+                        *(figures_pending or []),
+                        "rhythm.tod",
+                        "rhythm.active_days",
+                        "rhythm.dow_counts",
+                    }
+                )
+        elif tz is None:
+            # Incomplete entry without a usable heat zone (D-18a): the dropped
+            # run's weekday is unknown here too, so the kept ``dow_counts`` is
+            # stale exactly as in the complete path above and must be named
+            # pending, not shown as if it still described ``n_runs``
+            # (review round 3, #2).
+            figures_pending = sorted(
+                {*(figures_pending or []), "rhythm.dow_counts"}
+            )
+        out["rhythm"] = new_rhythm
+
+    # --- hints -------------------------------------------------------------------
+    step_for_hints = (
+        new_profile.get("step_w") if isinstance(new_profile, Mapping) else None
+    )
+    out["hints"] = _build_hints(remaining_n, step_for_hints, observed_days)
+
+    if figures_pending:
+        out["figures_pending"] = figures_pending
+    return out

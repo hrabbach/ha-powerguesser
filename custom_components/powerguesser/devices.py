@@ -73,6 +73,10 @@ _LOGGER = logging.getLogger(__name__)
 # fill values into these keys; Phase 5 (Plan 05-04) deliberately adds exactly
 # ONE key, "validation", and later per-device validation state (drift, a
 # rejected proposal) lives inside it, never as new record keys (Pitfall 8).
+# Phase 14 (Plan 14-01) deliberately adds exactly ONE further key,
+# "pending_merge" (the D-01 pending-merge marker: {} = none), and ONE version
+# key, "merge" (a merge version's provenance, null on every other version); no
+# other phase adds a record or version key.
 # Every record loaded from disk is normalised to exactly this set (missing
 # keys get defaults).
 DEVICE_RECORD_DEFAULTS: dict[str, Any] = {
@@ -92,10 +96,13 @@ DEVICE_RECORD_DEFAULTS: dict[str, Any] = {
     "pending_refit": False,
     "last_refit": None,
     "validation": {},
+    "pending_merge": {},
 }
 
-# Keys of one parameter version entry (v1).
-VERSION_KEYS = ("v", "artefact", "trained_at", "scores", "accepted_at", "source")
+# Keys of one parameter version entry (v1). Plan 14-01 adds "merge": exactly the
+# {sources, prev_v, rolled_back_at} provenance on an accepted merge version and
+# None on every other version.
+VERSION_KEYS = ("v", "artefact", "trained_at", "scores", "accepted_at", "source", "merge")
 
 # Availability reasons that make only the POWER sensor unavailable while the
 # energy sensor stays available with its frozen total (D-28/D-29, D-32, D-33
@@ -1009,6 +1016,36 @@ class DeviceRuntime:
                 owned.add(str(alias))
         return owned
 
+    def pending_merge_signatures(self) -> set[str]:
+        """Signature ids held by any confirmed record's pending-merge marker (D-07).
+
+        The marker is authoritative over a re-emitted signature: while a merge is
+        pending its candidate is hidden from Review and from the evidence targets,
+        even when a learning run re-discovers its signature. Mapping-guarded, so a
+        corrupt marker contributes nothing.
+        """
+        out: set[str] = set()
+        for rec in self._devices.values():
+            marker = rec.get("pending_merge") if isinstance(rec, Mapping) else None
+            if not isinstance(marker, Mapping):
+                continue
+            for source in marker.get("sources") or []:
+                if isinstance(source, Mapping) and source.get("signature_id"):
+                    out.add(str(source["signature_id"]))
+        return out
+
+    def pending_merge(self, uuid: str) -> Mapping[str, Any] | None:
+        """The confirmed record's pending-merge marker, or None (D-01).
+
+        A missing record, a non-Mapping marker or an empty marker reads None (an
+        empty dict is "no pending merge").
+        """
+        rec = self._devices.get(uuid)
+        marker = rec.get("pending_merge") if isinstance(rec, Mapping) else None
+        if not isinstance(marker, Mapping) or not marker:
+            return None
+        return marker
+
     def identity_priors(self) -> list[dict[str, Any]]:
         """Return prior artefact dicts for confirmed or retired devices (D-11, OUT-05).
 
@@ -1194,7 +1231,9 @@ class DeviceRuntime:
         source: str | None = None,
         capture_ids: list[str] | None = None,
         captures_snapshot_at: str | None = None,
-    ) -> None:
+        merge: Mapping[str, Any] | None = None,
+        last_refit: Mapping[str, Any] | None = None,
+    ) -> bool:
         """Store a learning-run proposal as the device's pending proposal (D-11).
 
         The proposal replaces an older pending one and never touches the
@@ -1208,16 +1247,56 @@ class DeviceRuntime:
         ``captures_snapshot_at``; the LLM path keeps exactly its five keys. A
         coordinator refresh is pushed so the power sensor's update_available
         attribute shows without a new aligner publish.
+
+        Plan 14-01 (D-01): for ``source="merge"`` the pending dict additionally
+        carries ``merge`` (the merge payload) and the same cold save sets
+        ``pending_refit`` False and writes ``last_refit`` (the proposal and its
+        bookkeeping in one save, Pitfall 12); it never touches ``pending_merge``
+        (the marker lives until Accept, a return path or a restart). Both
+        ``merge`` and ``last_refit`` are required for a merge proposal.
+
+        Returns ``True`` when a proposal was stored and ``False`` when none was
+        (an unknown or unconfirmed device, or the D-08 merge-pending choke).
         """
         rec = self._devices.get(uuid)
         if rec is None or rec.get("status") != "confirmed":
-            return
+            # WR-03: honour the -> bool contract; a skipped proposal is False.
+            return False
+        if source == "merge" and not isinstance(merge, Mapping):
+            raise ValueError("A merge proposal requires its merge payload")
         art = {
             k: v
             for k, v in artefact.items()
             if k not in CANDIDATE_DECORATION_KEYS
         }
         existing = rec.get("pending_proposal")
+        if (
+            isinstance(existing, Mapping)
+            and existing.get("source") == "merge"
+            and source != "merge"
+        ):
+            # D-08 (MRG-06 choke point): a merge proposal is pending, so a learning
+            # or capture proposal is skipped, logged at INFO and recorded as
+            # "merge_pending"; nothing is stored and the merge proposal stays. This
+            # one guard covers both _route_device_matches (LLM) and the capture path.
+            _LOGGER.info(
+                "Device %s: %s proposal from run %s skipped, a merge proposal is pending",
+                uuid,
+                source or "learning",
+                run_id,
+            )
+            validation = rec.get("validation")
+            if not isinstance(validation, dict):
+                validation = {}
+                rec["validation"] = validation
+            validation["last_rejected_proposal"] = {
+                "run_id": run_id,
+                "rejected_at": dt_util.utcnow().isoformat(),
+                "reason": "merge_pending",
+                "source": source or "learning",
+            }
+            await self._async_save_cold()
+            return False
         if isinstance(existing, Mapping):
             superseded_at = dt_util.utcnow().isoformat()
             validation = rec.get("validation")
@@ -1251,8 +1330,194 @@ class DeviceRuntime:
             proposal["capture_ids"] = list(capture_ids or [])
             proposal["captures_snapshot_at"] = captures_snapshot_at
         rec["pending_proposal"] = proposal
+        if source == "merge":
+            # Plan 14-01: the merge payload joins the proposal and the same cold
+            # save clears pending_refit and writes last_refit; pending_merge is
+            # never touched (the marker lives until Accept/return/restart).
+            proposal["merge"] = dict(merge)
+            rec["pending_refit"] = False
+            if last_refit is not None:
+                rec["last_refit"] = dict(last_refit)
         await self._async_save_cold()
         self._republish()
+        return True
+
+    async def async_restart_merge(
+        self, uuid: str, marker: Mapping[str, Any]
+    ) -> None:
+        """Replace the marker and withdraw a pending merge proposal (D-05, Plan 14-03).
+
+        The one behaviour of a second start into a marked device: the new marker
+        (sources appended in request order, a new merge_id/requested_at and base_v)
+        replaces the old one, and a pending ``source: "merge"`` proposal is
+        withdrawn into ``validation.last_superseded_proposal`` (the existing five
+        keys plus ``reason: "merge_restarted"``) with an INFO log — merge over
+        merge is the only supersession a merge proposal allows. One cold save.
+        """
+        rec = self._devices.get(uuid)
+        if rec is None or rec.get("status") != "confirmed":
+            return
+        existing = rec.get("pending_proposal")
+        if isinstance(existing, Mapping) and existing.get("source") == "merge":
+            superseded_at = dt_util.utcnow().isoformat()
+            validation = rec.get("validation")
+            if not isinstance(validation, dict):
+                validation = {}
+                rec["validation"] = validation
+            validation["last_superseded_proposal"] = {
+                "run_id": existing.get("run_id"),
+                "proposed_at": existing.get("proposed_at"),
+                "source": existing.get("source") or "proposal",
+                "superseded_at": superseded_at,
+                "superseded_by_run_id": "merge-" + str(marker.get("merge_id")),
+                "reason": "merge_restarted",
+            }
+            rec["pending_proposal"] = None
+            _LOGGER.info(
+                "Device %s: merge proposal from run %s superseded by a new merge (%s)",
+                uuid,
+                existing.get("run_id"),
+                marker.get("merge_id"),
+            )
+        rec["pending_merge"] = dict(marker)
+        await self._async_save_cold()
+        self._republish()
+
+    # -- merge undo (D-15, Plan 14-04) ---------------------------------------
+
+    @staticmethod
+    def _find_version(rec: Mapping[str, Any], v: Any) -> Mapping[str, Any] | None:
+        """Return the stored version entry whose ``v`` equals ``v``, or None."""
+        try:
+            v_int = int(v)
+        except (TypeError, ValueError):
+            return None
+        for entry in rec.get("versions") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            try:
+                if int(entry.get("v")) == v_int:
+                    return entry
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def merge_undo_state(self, uuid: str) -> Mapping[str, Any] | None:
+        """The merge the device can undo, or None (D-15, Plan 14-04).
+
+        ``{state: "available", version: v}`` when the ACTIVE version carries a
+        merge provenance whose ``rolled_back_at`` is null; ``{state:
+        "blocked_newer", version: m}`` with ``m`` the HIGHEST un-rolled merge
+        version BELOW the active version (a newer version sits on top of the
+        merge, so the undo is refused until those are rolled back, D-15/D-16);
+        None when neither applies (no merge version, or every merge already
+        rolled back). Reads only; never writes.
+        """
+        rec = self._devices.get(uuid)
+        if not isinstance(rec, Mapping):
+            return None
+        try:
+            active_v = int(rec.get("active_v") or 0)
+        except (TypeError, ValueError):
+            return None
+        active = self._find_version(rec, active_v)
+        active_merge = active.get("merge") if isinstance(active, Mapping) else None
+        if isinstance(active_merge, Mapping) and active_merge.get("rolled_back_at") is None:
+            return {"state": "available", "version": active_v}
+        highest: int | None = None
+        for entry in rec.get("versions") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            merge = entry.get("merge")
+            if not isinstance(merge, Mapping):
+                continue
+            if merge.get("rolled_back_at") is not None:
+                continue
+            try:
+                ev = int(entry.get("v"))
+            except (TypeError, ValueError):
+                continue
+            if ev < active_v and (highest is None or ev > highest):
+                highest = ev
+        if highest is not None:
+            return {"state": "blocked_newer", "version": highest}
+        return None
+
+    def _mark_merge_rolled_back(
+        self, rec: dict[str, Any], version: Mapping[str, Any], merge: dict[str, Any]
+    ) -> None:
+        """Remove exactly the provenance source ids and stamp ``rolled_back_at``.
+
+        The alias removal touches nothing else: only the merge's own source
+        signature ids leave ``aliases`` and ``alias_artefacts``. Aliases a later
+        D-04 retire or a later merge added stay (review consensus L671@3fab1ca).
+        Mutates in memory; the caller saves the cold Store.
+        """
+        source_sigs = {
+            str(src.get("signature_id"))
+            for src in (merge.get("sources") or [])
+            if isinstance(src, Mapping) and src.get("signature_id")
+        }
+        rec["aliases"] = [
+            alias
+            for alias in (rec.get("aliases") or [])
+            if str(alias) not in source_sigs
+        ]
+        alias_artefacts = rec.get("alias_artefacts")
+        if isinstance(alias_artefacts, dict):
+            for sig in source_sigs:
+                alias_artefacts.pop(sig, None)
+        merge["rolled_back_at"] = dt_util.utcnow().isoformat()
+
+    async def async_mark_merge_rolled_back(self, uuid: str, v: int) -> None:
+        """Mark a merge version rolled back and remove its aliases (D-22, no activation).
+
+        The D-22 implicit undo of a generic rollback uses this: it never changes
+        the active version (the rollback activates its own target afterwards).
+        Raises ``ValueError`` for a missing device or version or a version with
+        no un-rolled merge provenance. One cold save.
+        """
+        rec = self._devices.get(uuid)
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"Unknown device: {uuid}")
+        version = self._find_version(rec, v)
+        merge = version.get("merge") if isinstance(version, Mapping) else None
+        if not isinstance(version, Mapping) or not isinstance(merge, Mapping):
+            raise ValueError(f"Version {v!r} of device {uuid} is not a merge version")
+        if merge.get("rolled_back_at") is not None:
+            raise ValueError(f"Merge version {v!r} of device {uuid} is already rolled back")
+        self._mark_merge_rolled_back(rec, version, merge)
+        await self._async_save_cold()
+
+    async def async_undo_merge_version(self, uuid: str, v: int) -> None:
+        """Undo the active merge version: re-activate prev_v and mark it rolled back (D-15).
+
+        Requires ``v`` to be the active version whose merge provenance is not
+        rolled back (``ValueError`` otherwise). Removes exactly the provenance
+        source ids from ``aliases``/``alias_artefacts``, stamps
+        ``rolled_back_at`` and then re-activates ``merge.prev_v`` through the
+        single activation path, which saves the cold Store (the devices half is
+        fully persisted before the caller runs the Review restore, Pitfall 9).
+        Versions are never removed and energy totals are never touched.
+        """
+        rec = self._devices.get(uuid)
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"Unknown device: {uuid}")
+        try:
+            v_int = int(v)
+        except (TypeError, ValueError):
+            raise ValueError(f"Unknown version {v!r} for device {uuid}") from None
+        version = self._find_version(rec, v_int)
+        merge = version.get("merge") if isinstance(version, Mapping) else None
+        if not isinstance(version, Mapping) or not isinstance(merge, Mapping):
+            raise ValueError(f"Version {v_int} of device {uuid} is not a merge version")
+        if merge.get("rolled_back_at") is not None:
+            raise ValueError(f"Merge version {v_int} of device {uuid} is already rolled back")
+        if int(rec.get("active_v") or 0) != v_int:
+            raise ValueError(f"Version {v_int} of device {uuid} is not the active version")
+        prev_v = int(merge.get("prev_v") or 0)
+        self._mark_merge_rolled_back(rec, version, merge)
+        await self.async_activate_version(uuid, prev_v)
 
     async def async_activate_version(self, uuid: str, v: int) -> None:
         """Activate a stored parameter version: the single path for accept and rollback (D-25).
@@ -1347,6 +1612,38 @@ class DeviceRuntime:
         proposal = rec.get("pending_proposal") if rec is not None else None
         if not isinstance(proposal, Mapping):
             raise ValueError(f"No pending proposal for device {uuid}")
+        source = str(proposal.get("source") or "proposal")
+        # D-25/Pitfall 2: an accepted merge version carries exactly
+        # {sources, prev_v, rolled_back_at}; every other version carries None.
+        # There is no snapshot of the target's Review aliases: Plan 14-04's undo
+        # removes only the provenance source ids, so aliases a later D-04 merge
+        # or a later merge added survive an undo (review consensus L671@3fab1ca).
+        merge_provenance: dict[str, Any] | None = None
+        if source == "merge":
+            marker = self.pending_merge(uuid)
+            merge_payload = proposal.get("merge")
+            if (
+                not isinstance(marker, Mapping)
+                or not isinstance(merge_payload, Mapping)
+                or str(marker.get("merge_id")) != str(merge_payload.get("merge_id"))
+            ):
+                raise ValueError(
+                    f"Pending merge for device {uuid} is gone or no longer matches"
+                )
+            merge_provenance = {
+                "sources": [
+                    {
+                        "signature_id": str(src.get("signature_id")),
+                        "name": src.get("name"),
+                        "artefact": dict(src.get("artefact") or {}),
+                        "pre_merge": src.get("pre_merge"),
+                    }
+                    for src in (marker.get("sources") or [])
+                    if isinstance(src, Mapping)
+                ],
+                "prev_v": int(rec.get("active_v") or 0),
+                "rolled_back_at": None,
+            }
         next_v = (
             max(
                 (
@@ -1365,13 +1662,73 @@ class DeviceRuntime:
                 "trained_at": proposal.get("trained_at"),
                 "scores": dict(proposal.get("scores") or {}),
                 "accepted_at": dt_util.utcnow().isoformat(),
-                "source": str(proposal.get("source") or "proposal"),
+                "source": source,
+                "merge": merge_provenance,
             }
         )
+        if merge_provenance is not None:
+            # D-01/MRG-05: the alias and alias_artefacts are written only on
+            # Accept; pending_merge and pending_proposal clear in the same save.
+            aliases = rec.setdefault("aliases", [])
+            alias_artefacts = rec.setdefault("alias_artefacts", {})
+            for src in merge_provenance["sources"]:
+                sig_id = str(src.get("signature_id") or "")
+                if sig_id and sig_id not in aliases:
+                    aliases.append(sig_id)
+                if sig_id:
+                    alias_artefacts[sig_id] = dict(src.get("artefact") or {})
+            rec["pending_merge"] = {}
         rec["pending_proposal"] = None
         await self._async_save_cold()
         await self.async_activate_version(uuid, next_v)
         return next_v
+
+    async def async_discard_proposal(
+        self, uuid: str, *, reason: str = "user"
+    ) -> None:
+        """Discard the pending proposal, changing no parameter version (D-03, D-16).
+
+        The pending proposal is cleared and a diagnostic record is written to
+        ``validation.last_discarded_proposal``
+        (``{run_id, proposed_at, source, reason, discarded_at}``), mirroring the
+        supersede diagnostic of :meth:`async_set_proposal`. Nothing else moves:
+        every version, the active version, the entity ids and both energy totals
+        stay exactly as they are, and a later learning run or capture can propose
+        the same artefact again (a discard carries no rejection memory —
+        :meth:`async_record_rejected_proposal` is the D-17 gate rejection, a
+        different thing). The ``reason`` keyword exists so Plan 04 can clear a
+        proposal whose input run was dismissed through this same method (D-16,
+        D-20).
+
+        The guard is :meth:`async_accept_proposal`'s (a missing record or a
+        non-Mapping pending proposal raises ``ValueError``) plus a deliberate
+        ``status == "confirmed"`` check accept does not have: only a confirmed
+        device can hold a proposal (``async_set_proposal`` returns early
+        otherwise), so the extra check is hardening, and accept stays
+        byte-identical per D-03.
+        """
+        rec = self._devices.get(uuid)
+        proposal = rec.get("pending_proposal") if rec is not None else None
+        if (
+            rec is None
+            or rec.get("status") != "confirmed"
+            or not isinstance(proposal, Mapping)
+        ):
+            raise ValueError(f"No pending proposal for device {uuid}")
+        validation = rec.get("validation")
+        if not isinstance(validation, dict):
+            validation = {}
+            rec["validation"] = validation
+        validation["last_discarded_proposal"] = {
+            "run_id": proposal.get("run_id"),
+            "proposed_at": proposal.get("proposed_at"),
+            "source": proposal.get("source") or "proposal",
+            "reason": str(reason),
+            "discarded_at": dt_util.utcnow().isoformat(),
+        }
+        rec["pending_proposal"] = None
+        await self._async_save_cold()
+        self._republish()
 
     async def async_retire(self, source_uuid: str, *, into: str) -> None:
         """Retire a confirmed device into another confirmed device (D-12, D-23).
@@ -1415,6 +1772,14 @@ class DeviceRuntime:
         self._republish()
         # The merge may have created a retired-device-in-Energy condition.
         await self.async_check_retired_issues()
+        # Plan 14-03 (D-02 target_gone): a source retired while it holds a
+        # pending-merge marker returns its candidates now. Its only caller
+        # already holds the review lock, so the return is inline (T-14-32).
+        marker = source.get("pending_merge")
+        if isinstance(marker, Mapping) and marker:
+            await self.hub.learning.async_return_merge_candidates(
+                source_uuid, "target_gone"
+            )
 
     # -- union retrain aliases and versions (D-13) ---------------------------
 
@@ -1436,6 +1801,50 @@ class DeviceRuntime:
         if rec is None or rec.get("status") != "confirmed":
             return
         rec["pending_refit"] = True
+        await self._async_save_cold()
+
+    async def async_set_pending_merge(
+        self, uuid: str, marker: Mapping[str, Any]
+    ) -> None:
+        """Write a device's pending-merge marker exactly as given (D-01, Plan 14-01).
+
+        The marker is stored under ``pending_merge`` and nothing else is written
+        in this one cold save: the device's versions, active version, aliases,
+        alias artefacts and energy totals are untouched. This is the marker
+        lifecycle's first-start method (the sole caller is
+        ``_async_merge_confirmed_devices``); an interim second start also reads
+        through here and replaces the marker until Plan 14-03's D-05 append
+        (``async_restart_merge``) lands.
+        """
+        rec = self._devices.get(uuid)
+        if rec is None or rec.get("status") != "confirmed":
+            return
+        rec["pending_merge"] = dict(marker)
+        await self._async_save_cold()
+
+    async def async_finish_merge(
+        self, uuid: str, *, last_refit: Mapping[str, Any] | None = None
+    ) -> None:
+        """End a pending merge on a non-accept path, in one cold save (D-01, Plan 14-01).
+
+        Clears ``pending_merge``, sets ``pending_refit`` False, clears a pending
+        proposal whose source is "merge" (a merge proposal only lives while its
+        marker does) and writes ``last_refit`` when given — all three record
+        changes plus the bookkeeping in ONE cold save (Pitfall 12). It replaces the
+        removed union-retrain bookkeeping method (its old boolean key no longer
+        exists). Callers: the non-gated verdict, the refit exception and the A8
+        no-marker slot of LearningSupervisor._async_run_refit.
+        """
+        rec = self._devices.get(uuid)
+        if rec is None:
+            return
+        rec["pending_merge"] = {}
+        rec["pending_refit"] = False
+        pending = rec.get("pending_proposal")
+        if isinstance(pending, Mapping) and pending.get("source") == "merge":
+            rec["pending_proposal"] = None
+        if last_refit is not None:
+            rec["last_refit"] = dict(last_refit)
         await self._async_save_cold()
 
     async def async_add_aliases(
@@ -1461,62 +1870,6 @@ class DeviceRuntime:
             if sig_id not in aliases:
                 aliases.append(str(sig_id))
             alias_artefacts[str(sig_id)] = dict(artefact)
-        await self._async_save_cold()
-
-    async def async_apply_refit(
-        self,
-        uuid: str,
-        artefact: Mapping[str, Any],
-        *,
-        trained_at: str | None,
-    ) -> int:
-        """Append an accepted union retrain as version n+1 and activate it (D-13).
-
-        The version carries source "union"; activation goes through
-        async_activate_version (the D-25 path shared with accept and rollback:
-        active_v, preview, review fingerprint, detector rebuild). The uuid,
-        unique_ids, entity_ids and energy totals never change.
-        """
-        rec = self._devices.get(uuid)
-        if rec is None:
-            raise ValueError(f"Unknown device: {uuid}")
-        next_v = (
-            max(
-                (
-                    int(entry.get("v") or 0)
-                    for entry in rec.get("versions") or []
-                    if isinstance(entry, Mapping)
-                ),
-                default=0,
-            )
-            + 1
-        )
-        rec["versions"].append(
-            {
-                "v": next_v,
-                "artefact": dict(artefact),
-                "trained_at": trained_at,
-                "scores": dict(artefact.get("scores") or {}),
-                "accepted_at": dt_util.utcnow().isoformat(),
-                "source": "union",
-            }
-        )
-        await self._async_save_cold()
-        await self.async_activate_version(uuid, next_v)
-        return next_v
-
-    async def async_record_refit(self, uuid: str, result: Mapping[str, Any]) -> None:
-        """Persist the outcome of a retrain attempt and clear the pending flag.
-
-        ``result`` is either {"at", "accepted", "current_S", "new_S"} for a
-        finished refit (kept or rejected) or {"at", "error"} for a failed one;
-        both shapes keep the device's current version and identity untouched.
-        """
-        rec = self._devices.get(uuid)
-        if rec is None:
-            return
-        rec["last_refit"] = dict(result)
-        rec["pending_refit"] = False
         await self._async_save_cold()
 
     async def async_check_retired_issues(self) -> None:
@@ -1649,6 +2002,30 @@ class DeviceRuntime:
             )
             out.append(cand)
         return out
+
+    def merge_plug_link_at_risk(
+        self, uuid: str, artefact: Mapping[str, Any]
+    ) -> bool:
+        """True when a merge into this device would put its plug link at risk (D-13, D-23).
+
+        The cheap structural check (RESEARCH A5): the device holds a stored,
+        non-revoked plug session, or ``derive_class`` of the refit artefact differs
+        from the class the device view already derives (the stored D-06 class with
+        hysteresis). Display only: it flags a merge proposal and never gates it
+        (D-12).
+        """
+        rec = self._devices.get(uuid)
+        if rec is None:
+            return False
+        validation = rec.get("validation")
+        validation = validation if isinstance(validation, Mapping) else {}
+        session = validation.get("session")
+        if isinstance(session, Mapping) and session.get("revoked") is None:
+            return True
+        previous = validation.get("class")
+        previous_s = str(previous) if previous else None
+        new_class = derive_class(artefact, previous=previous_s)
+        return new_class != previous_s
 
     def energy_wh(self, uuid: str) -> float:
         """Return the stored energy total for a device (0.0 when absent)."""
@@ -2426,6 +2803,7 @@ class DeviceRuntime:
                         "scores": scores,
                         "accepted_at": now,
                         "source": "confirm",
+                        "merge": None,
                     }
                 )
                 rec["active_v"] = next_v
@@ -2448,6 +2826,7 @@ class DeviceRuntime:
                         "scores": scores,
                         "accepted_at": now,
                         "source": "confirm",
+                        "merge": None,
                     }
                 ],
                 "active_v": 1,
@@ -2457,6 +2836,7 @@ class DeviceRuntime:
                 "pending_refit": False,
                 "last_refit": None,
                 "validation": {},
+                "pending_merge": {},
             }
             # No await between the dedupe check above and this in-memory write.
             self._devices[device_uuid] = rec
@@ -2502,6 +2882,8 @@ class DeviceRuntime:
             device_uuid=device_uuid,
             subentry_id=subentry_id,
         )
+        # UI-SPEC S30: a confirmed candidate clears its previous merge outcome.
+        await self.hub.learning.review.async_clear_merge_outcomes([signature_id])
         await self.hub.learning.async_after_confirm()
         # Plan 05-04: the confirmed device gains its D-06 class before the
         # reconcile adds its entities, so the first attribute write already
@@ -2529,7 +2911,16 @@ class DeviceRuntime:
         - A subentry whose title differs from the record name (rename through
           the Settings reconfigure flow) renames the record, the review
           record and the device registry entry; entity ids never change.
+
+        Plan 14-03 (D-02 target_gone): a record that leaves confirmed while
+        holding a pending-merge marker is collected under the lock and its
+        candidates returned through a background task after the lock is released,
+        never inline (T-14-32).
         """
+        # Uuids that left confirmed inside the lock while holding a marker; their
+        # return is scheduled after the lock is released (never awaited inline: a
+        # confirm awaits this reconcile while holding the review lock).
+        left_confirmed: list[str] = []
         async with self._lock:
             subs = self.entry.get_subentries_of_type(SUBENTRY_TYPE_DEVICE)
             # Backup-mismatch problems (T-04-13): a device subentry without a
@@ -2634,6 +3025,9 @@ class DeviceRuntime:
                     await self.hub.learning.review.async_clear_device_link(
                         str(rec.get("signature_id") or "")
                     )
+                    marker = rec.get("pending_merge")
+                    if isinstance(marker, Mapping) and marker:
+                        left_confirmed.append(str(dev_uuid))
                     continue
                 if rec.get("subentry_id") != sub.subentry_id:
                     rec["subentry_id"] = sub.subentry_id
@@ -2704,6 +3098,13 @@ class DeviceRuntime:
                     config_subentry_id=sub.subentry_id,
                 )
                 self._added_subentries.add(sub.subentry_id)
+        # Plan 14-03 (D-02 target_gone): a record that left confirmed holding a
+        # pending-merge marker returns its candidates now, off the lock. Never
+        # awaited inline: a confirm awaits this reconcile while holding the
+        # non-reentrant review lock, so an inline acquire would deadlock
+        # (T-14-32).
+        for target_uuid in left_confirmed:
+            self.hass.async_create_task(self._async_return_target_gone(target_uuid))
         # A new, removed or changed confirmed record must reach the detector
         # even when no entity was added (e.g. a second device confirmed while
         # one runs, or an un-confirm dropping a model).
@@ -2712,6 +3113,21 @@ class DeviceRuntime:
         # D-12: the retired_device_in_energy issues are re-evaluated at every
         # reconcile (a deleted retired device's issue disappears here).
         await self.async_check_retired_issues()
+
+    async def _async_return_target_gone(self, uuid: str) -> None:
+        """Return an un-confirmed device's merge candidates after the lock (D-02).
+
+        Scheduled as a background task by :meth:`async_reconcile`: it takes the
+        review lock and calls the single return path with ``target_gone``. It is
+        never awaited inline in the reconcile (T-14-32):
+        ``devices.async_confirm`` awaits the reconcile while
+        ``review_actions.async_confirm_candidate`` holds the review lock, so an
+        inline acquire would deadlock.
+        """
+        from . import review_actions
+
+        async with review_actions._review_lock(self.hub):
+            await self.hub.learning.async_return_merge_candidates(uuid, "target_gone")
 
 
 async def async_remove_device_data(hass: HomeAssistant) -> None:

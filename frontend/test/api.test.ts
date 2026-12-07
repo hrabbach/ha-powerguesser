@@ -7,6 +7,10 @@ import {
   confirmCandidate,
   createCapture,
   dismissCandidate,
+  dismissOccurrence,
+  restoreOccurrence,
+  acceptProposal,
+  discardProposal,
   cancelCapture,
   captureResidual,
   captureState,
@@ -24,9 +28,16 @@ import {
   mergeCandidates,
   rawCode,
   renameCandidate,
+  startMerge,
+  undoMerge,
   type CandidateRow,
   type HomeAssistant,
+  type MergeCandidate,
+  type MergeOutcome,
   type MergeSource,
+  type MergeTarget,
+  type MergeUndo,
+  type PendingMerge,
 } from "../src/lib/api.ts";
 import type { Draft } from "../src/lib/window-select.ts";
 
@@ -61,6 +72,7 @@ const KNOWN = [
   "invalid_request",
   "not_loaded",
   "unauthorized",
+  "plug_confirm_required",
 ];
 
 test("errorCode maps every known server code to itself (both reject shapes)", () => {
@@ -160,6 +172,26 @@ test("getDevice sends the devices/detail type and the uuid (PANEL-05)", async ()
   assert.deepEqual(messages[0], {
     type: "powerguesser/devices/detail",
     uuid: "dev-1",
+  });
+});
+
+test("acceptProposal sends exactly the type, uuid and expect (PROP-01, D-03)", async () => {
+  const { hass, messages } = recordingHass();
+  await acceptProposal(hass, "dev-1", "2026-11-19T00:00:00+00:00");
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/devices/proposal/accept",
+    uuid: "dev-1",
+    expect: "2026-11-19T00:00:00+00:00",
+  });
+});
+
+test("discardProposal sends exactly the type, uuid and expect (PROP-01, D-03)", async () => {
+  const { hass, messages } = recordingHass();
+  await discardProposal(hass, "dev-2", "2026-11-20T00:00:00+00:00");
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/devices/proposal/discard",
+    uuid: "dev-2",
+    expect: "2026-11-20T00:00:00+00:00",
   });
 });
 
@@ -302,5 +334,109 @@ test("createCapture carries the previewed rise and fall ms (D-02)", async () => 
     target: "Kettle",
     expect_rise_ms: null,
     expect_fall_ms: null,
+  });
+});
+
+test("dismissOccurrence sends exactly the target, start and confirm flag (DISM-01)", async () => {
+  const { hass, messages } = recordingHass();
+  await dismissOccurrence(hass, { kind: "candidate", id: "sig" }, 123, false);
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/occurrence/dismiss",
+    target_kind: "candidate",
+    target_id: "sig",
+    start_ms: 123,
+    confirm_plug_run: false,
+  });
+  await dismissOccurrence(hass, { kind: "device", id: "dev-1" }, 456, true);
+  assert.deepEqual(messages[1], {
+    type: "powerguesser/occurrence/dismiss",
+    target_kind: "device",
+    target_id: "dev-1",
+    start_ms: 456,
+    confirm_plug_run: true,
+  });
+});
+
+test("restoreOccurrence sends the tombstone id, never the protocol id (DISM-04)", async () => {
+  const { hass, messages } = recordingHass();
+  await restoreOccurrence(hass, "abc");
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/occurrence/restore",
+    tombstone_id: "abc",
+  });
+  assert.ok(
+    !("id" in (messages[0] as Record<string, unknown>)),
+    "the restore field must be tombstone_id, not id (Plan 04 rename)",
+  );
+});
+
+// --- Phase 14 merge contract (MRG-04, MRG-05, MRG-07) -----------------------
+
+/** A typed fixture of each of the five merge interfaces (Plan 14-05). These
+ *  compile under `tsc` and pin the named field set the parity test reads from
+ *  api.ts; MergeCandidate carries `share_train`, not `share` (review
+ *  L479/L502@3fab1ca). */
+const MERGE_CANDIDATE: MergeCandidate = {
+  signature_id: "sig-2",
+  expect: "CAND_TOKEN________",
+  name: "Kettle",
+  share_train: 0.42,
+};
+const MERGE_TARGET: MergeTarget = {
+  uuid: "dev-1",
+  name: "Oven",
+  unvalidated: false,
+  via: "class_holdout",
+  merge_pending: false,
+  expect_v: 3,
+};
+const MERGE_OUTCOME: MergeOutcome = {
+  reason: "gate_failed",
+  at_ms: 1_700_000_000_000,
+  current_S: 0.81,
+  new_S: 0.79,
+  target_name: "Oven",
+};
+const PENDING_MERGE: PendingMerge = { names: ["Kettle"], requested_at_ms: 1 };
+const MERGE_UNDO: MergeUndo = {
+  state: "available",
+  merged_names: ["Kettle"],
+  accepted_at_ms: 2,
+  expect_v: 3,
+};
+
+test("the five merge interfaces compile with their named fields (MRG-04)", () => {
+  assert.equal(MERGE_CANDIDATE.share_train, 0.42);
+  assert.equal(MERGE_TARGET.expect_v, 3);
+  assert.equal(MERGE_OUTCOME.reason, "gate_failed");
+  assert.equal(PENDING_MERGE.names.length, 1);
+  assert.equal(MERGE_UNDO.state, "available");
+});
+
+test("startMerge sends the type, uuid, expect_v and every source (MRG-04, D-09)", async () => {
+  const { hass, messages } = recordingHass();
+  const sources: MergeSource[] = [
+    { signature_id: "sig-2", expect: "CAND_TOKEN________" },
+    { signature_id: "sig-3", expect: "CAND_THREE_TOKEN__" },
+  ];
+  await startMerge(hass, "dev-1", 3, sources);
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/devices/merge/start",
+    uuid: "dev-1",
+    expect_v: 3,
+    sources: [
+      { signature_id: "sig-2", expect: "CAND_TOKEN________" },
+      { signature_id: "sig-3", expect: "CAND_THREE_TOKEN__" },
+    ],
+  });
+});
+
+test("undoMerge sends exactly the type, uuid and expect_v (MRG-07, D-15)", async () => {
+  const { hass, messages } = recordingHass();
+  await undoMerge(hass, "dev-1", 4);
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/devices/merge/undo",
+    uuid: "dev-1",
+    expect_v: 4,
   });
 });

@@ -40,6 +40,7 @@ from .episodes import (
 )
 from .evidence import build_evidence
 from .identity import match_identities
+from . import tombstones
 from .score import GATE_BASIS, ReplayResult, accept, block_score, gate_proposal, replay, scorecard
 from .series import load_residual
 from .split import (
@@ -56,6 +57,10 @@ from ..capture.exclusion import holdout_exclusion_mask
 from ..validation import overlap as overlap_metrics
 from ..validation.constants import (
     LINK_MIN_OVERLAP,
+    MERGE_AB_CONFLICT_ALLOWANCE,
+    MERGE_MULTIMODAL_BAND,
+    MERGE_RETENTION_MIN_PCT,
+    MIN_COVERED_HOLDOUT_DAYS,
     MIN_USABLE_DAYS,
     OVERLAP_MIN_TICKS,
     SHADOW_HOLDOUT_DAYS,
@@ -341,6 +346,18 @@ def extract(job: Mapping) -> dict:
     start_ts_arr = start_ms + table["start_i"] * step_ms
     blocks = block_of(start_ts_arr, day_bounds_ms, split)
     table["block"] = blocks
+
+    # Plan 13-05 (D-04/D-05): demote dismissed training rows before clustering, so
+    # the digest, the LLM examples drawn from train rows and every train-block
+    # replay stop using a dismissed run. Blocks 1 (val) and 2 (holdout) are never
+    # demoted, so validation figures cannot be cherry-picked. No-op without
+    # tombstones (the shadow extract carries none), so tombstone-free output stays
+    # byte-identical.
+    job_tombstones = job.get("tombstones") or ()
+    tombstones.apply_tombstones(
+        table, start_ms=start_ms, step_ms=step_ms, tombstones=job_tombstones
+    )
+    blocks = table["block"]
 
     # Pre-cluster TRAIN block episodes only
     train_mask = blocks == 0
@@ -705,6 +722,9 @@ def compile_score(job: Mapping) -> dict:
 
     run_id = str(job.get("run_id", "run-1"))
     round_no = int(job.get("round", 1))
+    # Plan 13-05: the tombstone revision the evidence entries were built with. A
+    # tombstone-free job leaves it "", so no entry gains the stamp (byte-identical).
+    job_tombstones_rev = job.get("tombstones_rev") or ""
     model = str(job.get("model", "model"))
     input_digest = str(meta.get("input_digest", ""))
     threshold_w = float(meta.get("edge_threshold_w", 120))
@@ -997,7 +1017,12 @@ def compile_score(job: Mapping) -> dict:
         updated_artefacts,
         prior,
         decisions,
-        episodes,
+        # D-06 (Plan 13-05): when the extract persisted the pre-exclusion block
+        # column, identity matching replays block_raw, so a dismissed run never
+        # drops Jaccard below the threshold, orphans a candidate or loses its
+        # stored review decisions. Every scoring replay elsewhere keeps the
+        # demoted table.
+        ({**episodes, "block": episodes["block_raw"]} if "block_raw" in episodes else episodes),
         owned=job.get("owned", []),
         anchors=anchors,
         capture_prior_ids=job.get("capture_prior_ids") or (),
@@ -1080,9 +1105,48 @@ def compile_score(job: Mapping) -> dict:
             )
             for art in updated_artefacts
         }
+        # D-05 amended (b) (Plan 13-05): ONLY the build_evidence copy drops the
+        # dismissed rows. The replay claim sets above feed the D-17 gate, round
+        # acceptance and the scorecard's validation figures and are never filtered
+        # or reassigned, so a dismissal cannot move a validation figure (DISM-06).
+        dismissed_rows = (
+            {int(r) for r in np.where(np.asarray(episodes["dismissed"]) == 1)[0]}
+            if "dismissed" in episodes
+            else set()
+        )
+        evidence_claims = tombstones.exclude_dismissed(claim_sets, dismissed_rows)
+        # Attribution (DISM-06, T-13-37): the demoted training rows are absent from
+        # train_res.claims, so one extra replay restricted to exactly those rows
+        # (claims are per row) recovers which signature claimed them. Its claims,
+        # unioned with the pre-exclusion claim sets, feed excluded_ids and nothing
+        # else — never a figure, the gate, acceptance or identity. It runs only when
+        # a dismissed training row exists and iterates only those rows.
+        attributed_claims = {sig: set(rows) for sig, rows in claim_sets.items()}
+        if dismissed_rows and "block_raw" in episodes:
+            block_raw = np.asarray(episodes["block_raw"])
+            dismissed_train = np.zeros(len(block_raw), dtype=bool)
+            for row_index in dismissed_rows:
+                if 0 <= row_index < len(dismissed_train):
+                    dismissed_train[row_index] = True
+            dismissed_train &= block_raw == 0
+            if bool(np.any(dismissed_train)):
+                attr_block = np.full(len(block_raw), -1, dtype=np.int32)
+                attr_block[dismissed_train] = 0
+                attr_res = replay(
+                    updated_artefacts, {**episodes, "block": attr_block}, block=0
+                )
+                for art in updated_artefacts:
+                    attributed_claims[art.signature_id] = set(
+                        attributed_claims.get(art.signature_id, set())
+                    ) | set(attr_res.claims.get(art.signature_id, set()))
+        excluded_map = (
+            tombstones.attributed_ids(attributed_claims, episodes["dismissed_id"])
+            if "dismissed_id" in episodes
+            else {}
+        )
         evidence = build_evidence(
             episodes,
-            claim_sets,
+            evidence_claims,
             start_ms=ev_start_ms,
             step_ms=ev_step_ms,
             day_bounds_ms=ev_bounds_ms,
@@ -1091,6 +1155,15 @@ def compile_score(job: Mapping) -> dict:
             source="run",
             tz_name=job.get("tz_name"),
         )
+        # Plan 13-05 stamps: the revision only when a tombstone set built this
+        # evidence, and each entry's excluded_ids only when it claimed a dismissed
+        # run, so tombstone-free outputs stay byte-identical.
+        if job_tombstones_rev:
+            for entry in evidence.values():
+                entry["tombstones_rev"] = job_tombstones_rev
+        for sig_id, ids in excluded_map.items():
+            if ids and sig_id in evidence:
+                evidence[sig_id]["excluded_ids"] = ids
         # Zip by index: match_identities returns to_dict() copies in the order
         # of updated_artefacts and may rewrite a signature id, so the original
         # artefact id is the evidence key.
@@ -1140,6 +1213,11 @@ def rescore(job: Mapping) -> dict:
     metered_channels = job.get("metered_channels", [])
     phase_channels = job.get("phase_channels", {})
     candidates_raw = job.get("candidates", [])
+    # Plan 13-05 (D-05): rescore never demotes a block; the tombstones list is used
+    # only to drop dismissed runs from the build_evidence copy below, never from the
+    # S / validation_error_pct replay (DISM-06).
+    job_tombstones = job.get("tombstones") or ()
+    job_tombstones_rev = job.get("tombstones_rev") or ""
 
     if len(day_bounds_ms) < 2:
         rescore_dict: dict[str, Any] = {
@@ -1278,12 +1356,28 @@ def rescore(job: Mapping) -> dict:
     # of every source "rescore" entry (Plan 07-04 Task 1 predicate); changing
     # either side needs the other reviewed.
     if job.get("with_evidence") is True:
+        # Plan 13-05: rejected rows are matched on this rescore table and dropped
+        # ONLY from the build_evidence copy; S and validation_error_pct keep
+        # reading val_res.claims unchanged (D-05).
+        pre_exclusion = {
+            art.signature_id: set(val_res.claims.get(art.signature_id, ()))
+            for art in artefacts
+        }
+        dismissed_rows: set[int] = set()
+        row_ids = None
+        if job_tombstones:
+            row_starts = start_ms + table["start_i"] * step_ms
+            matched = tombstones.match_rows(
+                row_starts, table["dur_s"], table["kind"], job_tombstones, step_ms=step_ms
+            )
+            row_ids = np.full(len(table["start_i"]), "", dtype="<U64")
+            for t_index, row in enumerate(matched):
+                if row >= 0:
+                    dismissed_rows.add(int(row))
+                    row_ids[int(row)] = str(job_tombstones[t_index].get("id") or "")
         evidence_map = build_evidence(
             table,
-            {
-                art.signature_id: set(val_res.claims.get(art.signature_id, ()))
-                for art in artefacts
-            },
+            tombstones.exclude_dismissed(pre_exclusion, dismissed_rows),
             start_ms=start_ms,
             step_ms=step_ms,
             day_bounds_ms=day_bounds_ms,
@@ -1292,6 +1386,14 @@ def rescore(job: Mapping) -> dict:
             source="rescore",
             tz_name=job.get("tz_name"),
         )
+        if job_tombstones_rev:
+            for entry in evidence_map.values():
+                entry["tombstones_rev"] = job_tombstones_rev
+        if row_ids is not None:
+            excluded_map = tombstones.attributed_ids(pre_exclusion, row_ids)
+            for sig_id, ids in excluded_map.items():
+                if ids and sig_id in evidence_map:
+                    evidence_map[sig_id]["excluded_ids"] = ids
         for sig_id, stats in per_signature.items():
             if sig_id in evidence_map:
                 stats["evidence"] = evidence_map[sig_id]
@@ -1335,6 +1437,10 @@ def evidence(job: Mapping) -> dict:
     first_weekday = int(job.get("first_weekday", 0))
     enabled_event_types = job.get("enabled_event_types", ["step", "cycle_shape", "continuous"])
     candidates_raw = job.get("candidates", [])
+    # Plan 13-05 (D-05): the evidence stage computes no validation figure, so the
+    # tombstones list only drops dismissed runs from the build_evidence copy below.
+    job_tombstones = job.get("tombstones") or ()
+    job_tombstones_rev = job.get("tombstones_rev") or ""
 
     # Fewer than 2 day bounds (mirroring rescore's guard): load no residual and
     # still write an n_runs-0 entry for every sent candidate, so the
@@ -1357,6 +1463,11 @@ def evidence(job: Mapping) -> dict:
             source="refresh",
             tz_name=job.get("tz_name"),
         )
+        # Plan 13-05: the n_runs 0 early return also carries the revision, so the
+        # supervisor can detect stale evidence without a recompute loop.
+        if job_tombstones_rev:
+            for entry in evidence_map.values():
+                entry["tombstones_rev"] = job_tombstones_rev
         evidence_path = stage_dir / "evidence.json"
         _write_atomic(evidence_path, canonical_json(evidence_map))
         return {
@@ -1466,9 +1577,23 @@ def evidence(job: Mapping) -> dict:
     }
     for sig_id in skipped_ids:
         claims.setdefault(sig_id, set())
+    # Plan 13-05 (D-05): the stage computes no validation figure, so val_res.claims is
+    # left untouched; only the build_evidence copy drops the rows a tombstone matched.
+    dismissed_rows: set[int] = set()
+    row_ids = None
+    if job_tombstones:
+        row_starts = start_ms + table["start_i"] * step_ms
+        matched = tombstones.match_rows(
+            row_starts, table["dur_s"], table["kind"], job_tombstones, step_ms=step_ms
+        )
+        row_ids = np.full(len(table["start_i"]), "", dtype="<U64")
+        for t_index, row in enumerate(matched):
+            if row >= 0:
+                dismissed_rows.add(int(row))
+                row_ids[int(row)] = str(job_tombstones[t_index].get("id") or "")
     evidence_map = build_evidence(
         table,
-        claims,
+        tombstones.exclude_dismissed(claims, dismissed_rows),
         start_ms=start_ms,
         step_ms=step_ms,
         day_bounds_ms=day_bounds_ms,
@@ -1477,6 +1602,14 @@ def evidence(job: Mapping) -> dict:
         source="refresh",
         tz_name=job.get("tz_name"),
     )
+    if job_tombstones_rev:
+        for entry in evidence_map.values():
+            entry["tombstones_rev"] = job_tombstones_rev
+    if row_ids is not None:
+        excluded_map = tombstones.attributed_ids(claims, row_ids)
+        for sig_id, ids in excluded_map.items():
+            if ids and sig_id in evidence_map:
+                evidence_map[sig_id]["excluded_ids"] = ids
     evidence_path = stage_dir / "evidence.json"
     _write_atomic(evidence_path, canonical_json(evidence_map))
     return {
@@ -1747,28 +1880,107 @@ def _refit_scores(
     ), val_res
 
 
+def _refit_insufficient(
+    *, holdout_days: int, step_ms: int, fit_cutoff_ms: int | None = None
+) -> dict[str, object]:
+    """The one insufficient_data refit verdict (D-21, review L359@3fab1ca).
+
+    Every insufficient_data exit — a split_days ValueError (fewer than two
+    pre-holdout days), a zero validation-block residual energy, an empty
+    validation block — is built here, so the key set can never differ by exit
+    path: the D-17 gate and the score pair are null, the difference counters are
+    zero and the fit-run list is empty. ``fit_cutoff_ms`` is carried when the
+    split already fixed it, else None.
+    """
+    return {
+        "reason": "insufficient_data",
+        "passed": False,
+        "gate": None,
+        "current_S": None,
+        "new_S": None,
+        "holdout_days": int(holdout_days),
+        "step_ms": int(step_ms),
+        "fit_cutoff_ms": None if fit_cutoff_ms is None else int(fit_cutoff_ms),
+        "n_added": 0,
+        "n_already_counted": 0,
+        "added_first_ms": None,
+        "added_last_ms": None,
+        "fit_runs": [],
+    }
+
+
+def _retention_passes(kept_x: int, kept_y: int) -> bool:
+    """D-24: the refit keeps at least MERGE_RETENTION_MIN_PCT % of the current
+    model's claimed pre-holdout rows. Integer arithmetic so the boundary is exact
+    (100 * kept_x >= MERGE_RETENTION_MIN_PCT * kept_y), never a float fraction.
+    A device with no such rows (kept_y == 0) passes.
+    """
+    if kept_y <= 0:
+        return True
+    return 100 * int(kept_x) >= MERGE_RETENTION_MIN_PCT * int(kept_y)
+
+
+def _multimodal(
+    added: Sequence[int],
+    claimed: Sequence[int],
+    table: Mapping[str, np.ndarray],
+) -> bool:
+    """D-24 display-only flag: True when the runs the merge adds and the runs the
+    device already claims have rise_w or dur_s p10-p90 bands that do not overlap
+    (lo_added > hi_claimed or lo_claimed > hi_added). False when either side is
+    empty. The flag never changes the verdict.
+    """
+    if len(added) == 0 or len(claimed) == 0:
+        return False
+    added_arr = np.asarray(list(added), dtype=np.int64)
+    claimed_arr = np.asarray(list(claimed), dtype=np.int64)
+    lo_p, hi_p = MERGE_MULTIMODAL_BAND
+    for feat in ("rise_w", "dur_s"):
+        a_lo, a_hi = (float(x) for x in np.percentile(table[feat][added_arr], [lo_p, hi_p]))
+        c_lo, c_hi = (float(x) for x in np.percentile(table[feat][claimed_arr], [lo_p, hi_p]))
+        if a_lo > c_hi or c_lo > a_hi:
+            return True
+    return False
+
+
 def refit(job: Mapping) -> dict:
     """Execute the refit stage: locally retrain a device on the union of its own
-    and its merged candidates' train episodes (D-13).
+    and its merged candidates' train episodes (D-13, D-14, MRG-03).
 
     The episode table comes from the shared build_episode_table helper (Plan
-    04-13) with extract's split_days/block_of block marking on a fresh 70/30
-    split over the current buffer; every refitted state comes from
-    compile.fit_state_boxes on that same table (no copy of either sequence).
-    The union = the kind-0 train episodes claimed by the current artefact or any
-    extra (merged-candidate) artefact; each union episode is assigned to the
-    current artefact's state whose rise box contains its rise_w, else the state
-    with the nearest rise p50. A state with fewer than MIN_TRAIN_EPISODES union
-    episodes keeps its current boxes, so a retrain never drops a state.
+    04-13) with extract's split_days/block_of block marking on a fresh split over
+    the current buffer; every refitted state comes from compile.fit_state_boxes on
+    that same table (no copy of either sequence). The union = the kind-0 train
+    episodes claimed by the current artefact or any extra (merged-candidate)
+    artefact, as a SET so a run claimed by both is fitted once (D-14); each union
+    episode is assigned to the current artefact's state whose rise box contains
+    its rise_w, else the state with the nearest rise p50. A state with fewer than
+    MIN_TRAIN_EPISODES union episodes keeps its current boxes, so a retrain never
+    drops a state.
 
-    The refitted artefact keeps the current signature_id, kind and label, with
-    provenance {"source": "union", "aliases": [extra signature ids]}. Scores are
-    computed like compile_score: train/val shares of block residual energy, val
-    null and validated false when the job is not validated, and the D-16
-    validation_error_pct via replay.validation_error_pct on the validation days.
-    current_S and new_S are block 1 replay scores of the current and refitted
-    parameters on the same fresh validation days; the refit is accepted only
-    when new_S >= current_S (no worse, D-13 — no ACCEPT_MARGIN).
+    MRG-03: the job's ``holdout_calendar_days`` is a REQUIRED key (no default) and
+    must be at least one day, so a fit can never run over the 7-day holdout; the
+    split uses ``holdout_from_day=calendar_holdout_start(total_days, ...)`` exactly
+    as extract does for the shadow pass. Fitting and validation use only days
+    before the holdout; a run starting exactly at the first holdout day counts as
+    a holdout run (block_of), never a fit run.
+
+    The stage no longer decides acceptance: it runs the D-17 gate on the block-1
+    validation days (the same capture-free gate a learning proposal passes, no
+    second gate), then — only if the gate passed — the MRG-03 competitive
+    same-holdout A/B (D-20) and the D-24 retention gate. reason is the first check
+    that failed: insufficient_data (split, covered holdout days), gate_failed,
+    ab_failed, retention_failed, else gated. Every gated/ab_failed/retention_failed
+    verdict carries ``ab`` {current_S, new_S, current_conflict_wh, new_conflict_wh}
+    (5-decimal floats), ``kept_x``/``kept_y`` (ints) and ``multimodal`` (bool); a
+    gate_failed verdict carries none of these, and insufficient_data keeps Plan
+    14-01's one helper key set. The refitted artefact (with proposal_gate) is
+    written only for a gated verdict. The refitted artefact keeps the current
+    signature_id, kind and label, with provenance {"source": "union", "aliases":
+    [extra signature ids]}. Every result carries the interfaces key set of
+    Plan 14-01: reason, passed, gate, current_S, new_S, holdout_days, step_ms,
+    fit_cutoff_ms, n_added, n_already_counted, added_first_ms, added_last_ms,
+    fit_runs and — only when the gate passes — artefact (with proposal_gate).
     """
     buffer_path = job["buffer_path"]
     stage_dir = Path(job["stage_dir"])
@@ -1777,12 +1989,20 @@ def refit(job: Mapping) -> dict:
     grid_s = int(job.get("grid_s", 30))
     day_bounds_ms = job["day_bounds_ms"]
     first_weekday = int(job.get("first_weekday", 0))
-    holdout_days = int(job.get("holdout_days", 0))
+    # MRG-03/T-14-31: the holdout is a required key with no default; an inherited
+    # 0 (the job_extract spread carries 0 for a production extract) raises here,
+    # which the HA side records as a refit error, so a fit can never run on the
+    # holdout.
+    holdout_calendar_days = int(job["holdout_calendar_days"])
+    if holdout_calendar_days < 1:
+        raise ValueError("refit: holdout_calendar_days must be at least 1 day")
     train_fraction = float(job.get("train_fraction", 0.7))
     enabled_event_types = job.get("enabled_event_types", ["step", "cycle_shape", "continuous"])
     metered_channels = job.get("metered_channels", [])
     phase_channels = job.get("phase_channels", {})
     validated = bool(job.get("validated", False))
+    # Plan 13-05 (D-04/D-05): a dismissed run never enters a device refit's union.
+    job_tombstones = job.get("tombstones") or ()
 
     start_ms = day_bounds_ms[0]
     end_ms = day_bounds_ms[-1]
@@ -1799,14 +2019,48 @@ def refit(job: Mapping) -> dict:
     r = series.residual
 
     total_days = len(day_bounds_ms) - 1
+    holdout_from_day = calendar_holdout_start(total_days, holdout_calendar_days)
+    fit_cutoff_ms = (
+        int(day_bounds_ms[holdout_from_day])
+        if 0 <= holdout_from_day < len(day_bounds_ms)
+        else None
+    )
     valid_days = data_days(r, start_ms, step_ms, day_bounds_ms)
     n_dropped = total_days - len(valid_days)
-    split = split_days(
-        valid_days,
-        train_fraction=train_fraction,
-        holdout_days=holdout_days,
-        n_dropped=n_dropped,
-    )
+
+    def _insufficient() -> dict:
+        result = _refit_insufficient(
+            holdout_days=holdout_calendar_days,
+            step_ms=step_ms,
+            fit_cutoff_ms=fit_cutoff_ms,
+        )
+        _write_atomic(stage_dir / "refit.json", canonical_json(result))
+        return {
+            "stage_dir": str(stage_dir),
+            "result": str(stage_dir / "refit.json"),
+            "reason": "insufficient_data",
+            "passed": False,
+        }
+
+    try:
+        split = split_days(
+            valid_days,
+            train_fraction=train_fraction,
+            holdout_from_day=holdout_from_day,
+            n_dropped=n_dropped,
+        )
+    except ValueError:
+        # D-21: fewer than two pre-holdout days is a normal outcome, not a crash.
+        return _insufficient()
+
+    # D-21 (MRG-03): the covered-holdout check runs BEFORE the D-17 gate. A
+    # holdout with fewer than MIN_COVERED_HOLDOUT_DAYS valid days is a normal
+    # insufficient_data outcome, so no gate and no A/B ever run on too few
+    # held-out days. "Covered" is split.holdout's length: the valid holdout days
+    # (>= MIN_DAY_COVERAGE finite samples), the same notion
+    # engine/validation/report.py's `_refusal_reason` uses (review L70@3fab1ca).
+    if len(split.holdout) < MIN_COVERED_HOLDOUT_DAYS:
+        return _insufficient()
 
     # Episode table through the shared helper (block assignment below stays
     # here, exactly like extract). The transient session-only clustering
@@ -1827,22 +2081,53 @@ def refit(job: Mapping) -> dict:
     blocks = block_of(start_ts_arr, day_bounds_ms, split)
     table["block"] = blocks
 
+    # Plan 13-05 (D-04/D-05): demote dismissed training rows before the union and the
+    # refitted scores, so a dismissed run never enters a refit; block 1 (validation)
+    # is untouched, so the gate verdict is unchanged.
+    tombstones.apply_tombstones(
+        table, start_ms=start_ms, step_ms=step_ms, tombstones=job_tombstones
+    )
+
     block_residual_wh = {
         "train": residual_energy_wh(r, start_ms, step_ms, day_bounds_ms, split.train),
         "val": residual_energy_wh(r, start_ms, step_ms, day_bounds_ms, split.val),
     }
+    # D-21: an empty validation block or a zero validation residual is a normal
+    # outcome, never a vacuous 0.0 >= 0.0 pass on the gate.
+    if not bool(np.any(table["block"] == 1)) or float(block_residual_wh["val"]) <= 0.0:
+        return _insufficient()
 
     current = SignatureArtefact.from_dict(job["current"])
     extra = [SignatureArtefact.from_dict(a) for a in job.get("extra", [])]
     artefacts = [current, *extra]
 
-    # Union of kind-0 train episodes claimed by any of the artefacts.
+    # Union of kind-0 train episodes claimed by any of the artefacts (D-14: a SET,
+    # so a row claimed by both the device and a merged candidate is fitted once).
     union_res = replay(artefacts, table, block=0, residual_wh=float(block_residual_wh["train"]))
-    union_idx = sorted(
+    device_claims = {
         int(i)
-        for art in artefacts
-        for i in union_res.claims.get(art.signature_id, set())
+        for i in union_res.claims.get(current.signature_id, set())
         if int(table["kind"][int(i)]) == 0
+    }
+    alias_claims: set[int] = set()
+    for art in extra:
+        alias_claims |= {
+            int(i)
+            for i in union_res.claims.get(art.signature_id, set())
+            if int(table["kind"][int(i)]) == 0
+        }
+    union_idx = sorted(device_claims | alias_claims)
+
+    added = sorted(alias_claims - device_claims)
+    n_added = len(added)
+    n_already_counted = len(device_claims)
+    added_starts = [int(start_ms) + int(table["start_i"][int(i)]) * step_ms for i in added]
+    fit_runs = sorted(
+        (
+            [int(start_ms) + int(table["start_i"][int(i)]) * step_ms, float(table["dur_s"][int(i)])]
+            for i in union_idx
+        ),
+        key=lambda row: row[0],
     )
 
     # Fit the states from the union (shared with the capture_refit stage), then
@@ -1855,7 +2140,7 @@ def refit(job: Mapping) -> dict:
         provenance={"source": "union", "aliases": [a.signature_id for a in extra]},
     )
     conflicts_cnt = len(union_res.conflicts_with.get(current.signature_id, set()))
-    new_art, new_val = _refit_scores(
+    new_art, _new_val = _refit_scores(
         new_art,
         table,
         block_residual_wh,
@@ -1870,28 +2155,152 @@ def refit(job: Mapping) -> dict:
         conflicts=conflicts_cnt,
     )
 
-    # Keep-or-reject (D-13): same validation days, no-worse rule, no margin.
-    cur_val = replay([current], table, block=1, residual_wh=float(block_residual_wh["val"]))
-    current_S, _cur_conf = block_score(cur_val)
-    # _refit_scores already replayed the refitted artefact on block 1; reuse it.
-    new_S, _new_conf = block_score(new_val)
-    accepted = bool(new_S >= current_S)
+    # D-17 gate, capture-free (a merge carries no capture windows), the same gate
+    # a learning proposal passes; current_S/new_S are its block-1 pair.
+    gate = _gate_excluding_captures(
+        new_art,
+        current,
+        table,
+        float(block_residual_wh["val"]),
+        capture_windows=(),
+        start_ms=start_ms,
+        step_ms=step_ms,
+    )
+    gate_passed = bool(gate.get("passed"))
 
-    refit_dict = {
-        "accepted": accepted,
-        "current_S": round(float(current_S), 5),
-        "new_S": round(float(new_S), 5),
-        "artefact": new_art.to_dict(),
+    # MRG-03/D-20 (RESEARCH Pitfall 3): a union that widens its boxes into another
+    # confirmed device's runs must not be proposed merely because it scores no
+    # worse replayed alone. Check the reasons in order — insufficient_data (split,
+    # covered days, val block), gate_failed, ab_failed, then (Task 2) retention —
+    # and report the first failing one; the later checks do not run. A gate_failed
+    # verdict carries no `ab` (the A/B never ran).
+    reason = "gate_failed"
+    ab: dict[str, float] | None = None
+    retained = 0
+    retention_y = 0
+    multimodal = False
+    if gate_passed:
+        # The other confirmed devices (job "competitors", artefact dicts, may be
+        # empty), deduplicated by signature id in list order and with the target's
+        # own id dropped: score.replay keys claims and per_signature by signature
+        # id, so a duplicate or a self competitor would collide and read as a
+        # conflict (review L360@3fab1ca).
+        target_sig = current.signature_id
+        competitors: list[SignatureArtefact] = []
+        seen_comp: set[str] = {target_sig}
+        for raw in job.get("competitors") or []:
+            comp = SignatureArtefact.from_dict(raw)
+            if comp.signature_id in seen_comp:
+                continue
+            seen_comp.add(comp.signature_id)
+            competitors.append(comp)
+
+        # Replay current vs refit on block 2 (the held-out days) with every
+        # competitor present, against the block-2 residual energy. Target S counts
+        # only the target's UNIQUE energy (its conflicted energy is excluded), so a
+        # refit that only gains by taking contested rows does not score higher;
+        # conflict share is the block's total conflict energy over the residual.
+        holdout_residual_wh = residual_energy_wh(
+            r, start_ms, step_ms, day_bounds_ms, split.holdout
+        )
+        cur_ab = replay(
+            [current, *competitors], table, block=2, residual_wh=holdout_residual_wh
+        )
+        new_ab = replay(
+            [new_art, *competitors], table, block=2, residual_wh=holdout_residual_wh
+        )
+        denom = cur_ab.denominator_wh
+        if denom > 0.0:
+            cur_S = (
+                float(cur_ab.per_signature.get(target_sig, {}).get("unique_wh", 0.0)) / denom
+            )
+            new_S = (
+                float(new_ab.per_signature.get(target_sig, {}).get("unique_wh", 0.0)) / denom
+            )
+            cur_conflict = float(cur_ab.conflict_wh) / denom
+            new_conflict = float(new_ab.conflict_wh) / denom
+        else:
+            cur_S = new_S = cur_conflict = new_conflict = 0.0
+        ab = {
+            "current_S": round(cur_S, 5),
+            "new_S": round(new_S, 5),
+            "current_conflict_wh": round(float(cur_ab.conflict_wh), 5),
+            "new_conflict_wh": round(float(new_ab.conflict_wh), 5),
+        }
+        # MRG-04 edge (precision): a NaN/inf never reaches the result; the exit
+        # goes through the one insufficient_data builder (carrying no ab).
+        if not all(np.isfinite(v) for v in ab.values()):
+            return _insufficient()
+        ab_passed = (
+            new_S >= cur_S
+            and new_conflict <= cur_conflict + MERGE_AB_CONFLICT_ALLOWANCE
+        )
+        # D-24 retention: kept_y = the kind-0 rows on blocks 0 and 1 the current
+        # model claims ALONE (one replay per block, union of claims); kept_x = how
+        # many of exactly those rows the refit still claims alone. A device with no
+        # such rows (kept_y == 0) passes.
+        cur0 = replay(
+            [current], table, block=0, residual_wh=float(block_residual_wh["train"])
+        )
+        cur1 = replay(
+            [current], table, block=1, residual_wh=float(block_residual_wh["val"])
+        )
+        kept_y_rows = {
+            int(i)
+            for i in (
+                cur0.claims.get(target_sig, set()) | cur1.claims.get(target_sig, set())
+            )
+            if int(table["kind"][int(i)]) == 0
+        }
+        new0 = replay(
+            [new_art], table, block=0, residual_wh=float(block_residual_wh["train"])
+        )
+        new_rows = {int(i) for i in new0.claims.get(target_sig, set())}
+        new_rows |= {int(i) for i in _new_val.claims.get(target_sig, set())}
+        retained = len(kept_y_rows & new_rows)
+        retention_y = len(kept_y_rows)
+        # D-12/D-24 display-only multimodality: the added runs vs the device's own.
+        multimodal = _multimodal(added, device_claims, table)
+        if not ab_passed:
+            reason = "ab_failed"
+        elif _retention_passes(retained, retention_y):
+            reason = "gated"
+        else:
+            reason = "retention_failed"
+
+    passed = reason == "gated"
+    refit_dict: dict[str, object] = {
+        "reason": reason,
+        "passed": passed,
+        "gate": dict(gate),
+        "current_S": gate.get("active_S"),
+        "new_S": gate.get("proposed_S"),
+        "holdout_days": holdout_calendar_days,
+        "step_ms": step_ms,
+        "fit_cutoff_ms": fit_cutoff_ms,
+        "n_added": n_added,
+        "n_already_counted": n_already_counted,
+        "added_first_ms": min(added_starts) if added_starts else None,
+        "added_last_ms": max(added_starts) if added_starts else None,
+        "fit_runs": fit_runs,
     }
+    if ab is not None:
+        refit_dict["ab"] = ab
+        refit_dict["kept_x"] = int(retained)
+        refit_dict["kept_y"] = int(retention_y)
+        refit_dict["multimodal"] = bool(multimodal)
+    if passed:
+        art = new_art.to_dict()
+        art["proposal_gate"] = dict(gate)
+        refit_dict["artefact"] = art
     refit_path = stage_dir / "refit.json"
     _write_atomic(refit_path, canonical_json(refit_dict))
 
     return {
         "stage_dir": str(stage_dir),
         "result": str(refit_path),
-        "accepted": accepted,
-        "current_S": float(refit_dict["current_S"]),
-        "new_S": float(refit_dict["new_S"]),
+        "reason": str(refit_dict["reason"]),
+        "passed": passed,
     }
 
 
@@ -1997,7 +2406,14 @@ def capture_refit(job: Mapping) -> dict:
                 except (KeyError, TypeError, ValueError):
                     rows = set()
             if rows:
-                union_rows |= rows
+                # Plan 13-05 (D-04 global): a capture over a run the extract marked
+                # dismissed never pulls it back into a refit, whichever target
+                # dismissed it. capture_refit still never calls apply_tombstones.
+                if "dismissed" in episodes:
+                    dismissed_col = episodes["dismissed"]
+                    rows = {r for r in rows if int(dismissed_col[r]) != 1}
+                if rows:
+                    union_rows |= rows
             else:
                 feature_rows.append(capture)
         entry["n_unmapped"] = len(feature_rows)
@@ -3084,6 +3500,13 @@ def stage_outputs(stage: str, result: Mapping) -> dict:
         # Capture-free rounds carry no reason key, so their shape is unchanged.
         if "reason" in result:
             out["reason"] = str(result["reason"])
+        # CLEAN-04 (Phase 13 Plan 01): the supervisor reads
+        # compile_out.get("anchors_unmapped") to debug-log a capture anchor that
+        # mapped to no episode row (learning.py). Copy it only when the stage
+        # result carries the key, so a capture-free compile output keeps its
+        # exact shape (the Plan 04-13 golden and the shadow job carry no key).
+        if "anchors_unmapped" in result:
+            out["anchors_unmapped"] = [str(x) for x in result["anchors_unmapped"]]
         return out
     if stage == "rescore":
         return {
@@ -3111,9 +3534,8 @@ def stage_outputs(stage: str, result: Mapping) -> dict:
         return {
             "stage_dir": str(stage_dir),
             "result": str(result["result"]),
-            "accepted": bool(result["accepted"]),
-            "current_S": float(result["current_S"]),
-            "new_S": float(result["new_S"]),
+            "reason": str(result["reason"]),
+            "passed": bool(result["passed"]),
         }
     if stage == "capture_refit":
         return {

@@ -475,7 +475,12 @@ async def test_detail_unvalidated_carries_no_figure(
     assert result["device"]["unvalidated"] is True
     assert result["device"]["split_pct"] == 3.2
     validation = result["validation"]
-    assert all(value is None for value in validation.values())
+    # DISM-06 adds excluded_n (a count, 0 here) beside the figures; every figure
+    # itself stays None for an unvalidated device.
+    assert validation["excluded_n"] == 0
+    assert all(
+        value is None for key, value in validation.items() if key != "excluded_n"
+    )
 
 
 async def test_detail_drift_insufficient(

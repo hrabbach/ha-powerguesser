@@ -17,6 +17,7 @@ from ..learning import episodes
 from ..learning.worker import _load_job_residual
 from ..reader import load_gross_layout, open_readonly, read_range
 from .config import DEFAULT_CONFIG, CaptureConfig
+from .grid import align_down, align_up
 
 
 def retro_ranges(
@@ -333,14 +334,6 @@ def _native_max_gap_s(
         conn.close()
 
 
-def _align_down(value_ms: int, step_ms: int) -> int:
-    return (value_ms // step_ms) * step_ms
-
-
-def _align_up(value_ms: int, step_ms: int) -> int:
-    return -((-value_ms) // step_ms) * step_ms
-
-
 def _day_bounds_ms(ctx_start_ms: int, ctx_end_ms: int, tz_name: str) -> tuple[list[int], int]:
     """Local-midnight day bounds covering the context, and the first weekday."""
     tz = ZoneInfo(tz_name)
@@ -406,8 +399,8 @@ def snap_run(
 
     raw_start = min(rise_range_ms) - config.context_before_s * 1000
     raw_end = max(fall_range_ms) + config.context_after_s * 1000
-    ctx_start = _align_down(raw_start, step_ms)
-    ctx_end = _align_up(raw_end, step_ms)
+    ctx_start = align_down(raw_start, step_ms)
+    ctx_end = align_up(raw_end, step_ms)
 
     job = {**dict(context), "day_bounds_ms": [ctx_start, ctx_end]}
     series, _window_by_key = _load_job_residual(job)

@@ -12,6 +12,7 @@
 // No DOM access at import: the functions are pure until called in the browser.
 import { session } from "../src/lib/store.ts";
 import { drawEnabled } from "../src/lib/chart.ts";
+import { t, type Lang } from "../src/lib/i18n.ts";
 
 export interface AuditOutcome {
   ok: boolean;
@@ -592,6 +593,102 @@ export function xssReasons(): string[] {
   return reasons;
 }
 
+/** The Phase 14 merge-surface checks (UI-SPEC items 45, 47, 52, 55). Each
+ *  returns [] when its element is not on the page, so the other surfaces are
+ *  unaffected. */
+export function mergeSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+
+  // Item 55: the panel adds no retrain, retire, rollback or run_validation
+  // control; a forbidden label on any visible control fails.
+  const forbidden = /\b(retrain|retire|rollback|run_validation|run validation)\b/i;
+  for (const el of allElements()) {
+    if (!isInteractive(el) || !isVisible(el)) {
+      continue;
+    }
+    const label = `${nodeText(el)} ${el.getAttribute("aria-label") ?? ""}`.trim();
+    if (label && forbidden.test(label)) {
+      reasons.push(`item 55: forbidden write control "${label.slice(0, 40)}"`);
+    }
+  }
+
+  // Item 47: no Add a candidate… control on a program device.
+  const detail = hostOf("PG-DEVICE-DETAIL");
+  if (detail && (detail.device as { kind?: string } | null)?.kind === "program") {
+    const open = t(lang, "mrg.dev.open");
+    if (
+      allElements().some(
+        (el) => el.tagName === "PG-BUTTON" && nodeText(el).includes(open),
+      )
+    ) {
+      reasons.push("item 47: Add a candidate… present on a program device");
+    }
+  }
+
+  // Item 47: a row with both flags shows chip.update_available, never
+  // chip.merge_pending.
+  const mergeChip = t(lang, "chip.merge_pending");
+  for (const row of allElements()) {
+    if (row.tagName !== "PG-DEVICE-ROW") {
+      continue;
+    }
+    const data = (
+      row as Element & {
+        row?: { merge_pending?: boolean; update_available?: boolean };
+      }
+    ).row;
+    if (
+      data?.merge_pending &&
+      data?.update_available &&
+      nodeText(row).includes(mergeChip)
+    ) {
+      reasons.push("item 47: chip.merge_pending shown beside chip.update_available");
+    }
+  }
+
+  // Item 52: the blocked Undo merge… button's aria-describedby resolves, inside
+  // pg-button's shadow root, to the D-15 sentence, character for character.
+  const card = hostOf("PG-MERGE-APPLIED-CARD");
+  const undo = card?.undo as { state?: string } | null;
+  if (card && undo?.state === "blocked_newer") {
+    const btn = card.shadowRoot?.querySelector("pg-button") as HTMLElement | null;
+    const inner = btn?.shadowRoot?.querySelector(
+      "button",
+    ) as HTMLButtonElement | null;
+    const idref = inner?.getAttribute("aria-describedby") ?? "";
+    const target = idref ? (btn?.shadowRoot?.getElementById(idref) ?? null) : null;
+    const want = t(lang, "mrg.undo.blocked");
+    const shown = target?.textContent ?? null;
+    if (shown === null) {
+      reasons.push("item 52: the blocked Undo button's aria-describedby does not resolve");
+    } else if (shown !== want) {
+      reasons.push(`item 52: refusal "${shown}" != the D-15 sentence`);
+    }
+  }
+
+  // Item 45: the S26 picker's unchecked radio mark measures >= 3:1 against its
+  // surface (a non-text control pair; no new token).
+  const picker = hostOf("PG-MERGE-DEVICE-DIALOG");
+  if (picker?.shadowRoot) {
+    for (const mark of Array.from(picker.shadowRoot.querySelectorAll(".mark"))) {
+      if (!isVisible(mark)) {
+        continue;
+      }
+      const border = parseColor(getComputedStyle(mark).borderTopColor);
+      const bg = effectiveBg(mark);
+      if (border && bg) {
+        const ratio = contrast(border, bg);
+        if (ratio < 3.0 - 0.01) {
+          reasons.push(`item 45: unchecked radio mark contrast ${ratio.toFixed(2)} < 3`);
+        }
+      }
+    }
+  }
+
+  return reasons;
+}
+
 /** The row checks that apply to a surface, run per scenario (plan 11-08). */
 export function rowCheckReasons(surface: string): string[] {
   const reasons: string[] = [];
@@ -602,6 +699,9 @@ export function rowCheckReasons(surface: string): string[] {
   }
   if (surface === "capture" || surface === "compare" || surface === "devices" || surface === "traces") {
     reasons.push(...phoneLayoutReasons());
+  }
+  if (surface === "merge") {
+    reasons.push(...mergeSurfaceReasons());
   }
   reasons.push(...xssReasons());
   return reasons;

@@ -30,6 +30,8 @@ from tests.ha.test_device_confirm import _setup_entry
 # Plan 05-04 deliberately adds exactly one key, "validation" (D-06 per-device
 # validation state: the derived class today, drift and rejected proposals in
 # 05-05/05-06); plans never add further record keys (RESEARCH Pitfall 8).
+# Plan 14-01 deliberately adds exactly one further key, "pending_merge" (the
+# D-01 pending-merge marker, {} = none).
 DEVICE_RECORD_KEYS = {
     "name",
     "signature_id",
@@ -47,9 +49,12 @@ DEVICE_RECORD_KEYS = {
     "pending_refit",
     "last_refit",
     "validation",
+    "pending_merge",
 }
 
-VERSION_KEYS = {"v", "artefact", "trained_at", "scores", "accepted_at", "source"}
+# Plan 14-01 adds exactly one version key, "merge" (a merge version's
+# {sources, prev_v, rolled_back_at} provenance; None on every other version).
+VERSION_KEYS = {"v", "artefact", "trained_at", "scores", "accepted_at", "source", "merge"}
 
 
 async def test_device_store_schema(
@@ -100,6 +105,9 @@ async def test_device_store_schema(
     # Plan 05-04: a record stored before the validation key existed loads
     # with the default empty dict.
     assert legacy["validation"] == {}
+    # Plan 14-01: a record stored before the pending_merge key existed loads
+    # with the default empty marker.
+    assert legacy["pending_merge"] == {}
 
     # Confirm Kettle (the only candidate; the review list then holds only the
     # confirmed device entry as a form, Review contract C2 / Plan 04-10)
@@ -126,3 +134,89 @@ async def test_device_store_schema(
     assert hot["energy_wh"][uuid] == 0.0
     assert hass_storage[DEVICES_STORE_KEY]["version"] == DEVICES_STORE_VERSION
     assert hass_storage[DEVICE_STATE_STORE_KEY]["version"] == DEVICES_STORE_VERSION
+
+
+async def test_merge_provenance_survives_reload(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """A stored merge version's provenance is byte-identical after async_load
+    (Plan 14-01, Pitfall 2): exactly {sources, prev_v, rolled_back_at}, every
+    other version carries merge None, and the record has pending_merge {}."""
+    import copy
+
+    cand = make_switched_candidate("sig-merge", "Merge Probe")
+    artefact = {k: v for k, v in cand.items() if k not in ("fingerprint",)}
+    artefact.pop("scores", None)
+    merge = {
+        "sources": [
+            {
+                "signature_id": "sig-absorbed",
+                "name": "Absorbed",
+                "artefact": {"signature_id": "sig-absorbed"},
+                "pre_merge": None,
+            }
+        ],
+        "prev_v": 1,
+        "rolled_back_at": None,
+    }
+    uuid = "e" * 32
+    record = {
+        "name": "Merge Probe",
+        "signature_id": "sig-merge",
+        "aliases": ["sig-absorbed"],
+        "kind": "switched",
+        "preview": False,
+        "status": "confirmed",
+        "retired_into": None,
+        "subentry_id": None,
+        "versions": [
+            {
+                "v": 1,
+                "artefact": copy.deepcopy(artefact),
+                "trained_at": "2026-11-10T12:00:00Z",
+                "scores": {},
+                "accepted_at": "2026-11-10T12:00:00Z",
+                "source": "confirm",
+                "merge": None,
+            },
+            {
+                "v": 2,
+                "artefact": copy.deepcopy(artefact),
+                "trained_at": "2026-11-11T12:00:00Z",
+                "scores": {},
+                "accepted_at": "2026-11-11T12:00:00Z",
+                "source": "merge",
+                "merge": copy.deepcopy(merge),
+            },
+        ],
+        "active_v": 2,
+        "pending_proposal": None,
+        "created_at": "2026-11-10T12:00:00Z",
+        "alias_artefacts": {"sig-absorbed": copy.deepcopy(artefact)},
+        "pending_refit": False,
+        "last_refit": None,
+        "validation": {},
+        "pending_merge": {},
+    }
+    hass_storage[DEVICES_STORE_KEY] = {
+        "version": DEVICES_STORE_VERSION,
+        "minor_version": 1,
+        "key": DEVICES_STORE_KEY,
+        "data": {"devices": {uuid: record}},
+    }
+    entry = await _setup_entry(hass, energy_manager, std_prefs)
+    devices = entry.runtime_data.devices
+
+    loaded = devices.record(uuid)
+    assert loaded is not None
+    assert set(loaded.keys()) == DEVICE_RECORD_KEYS
+    assert loaded["pending_merge"] == {}
+    assert len(loaded["versions"]) == 2
+    for version in loaded["versions"]:
+        assert set(version.keys()) == VERSION_KEYS
+    assert loaded["versions"][0]["merge"] is None
+    assert loaded["versions"][1]["merge"] == merge

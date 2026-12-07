@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # WR-01: pinned to the home-assistant/actions 2026.11.0 release commit
       # (the action lives in that monorepo); @master would be unpinned.
       - uses: home-assistant/actions/hassfest@07f46fd2e19967768b5fd3000f91f857452b767c # 2026.11.0
@@ -39,7 +39,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Release gate
         run: sh ci/release_check.sh "$GITHUB_REF_NAME"
       - name: Create GitHub Release

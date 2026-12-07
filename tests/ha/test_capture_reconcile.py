@@ -8,6 +8,7 @@ data.
 
 import copy
 import json
+import logging
 from collections import Counter
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.powerguesser.const import (
     BUFFER_DIR,
+    CAPTURES_STORE_KEY,
+    CAPTURES_STORE_VERSION,
     DOMAIN,
     LEARNING_DIR,
 )
@@ -456,3 +459,103 @@ async def test_shadow_pass_carries_no_capture_data(
             body = json.dumps(body)
         assert cap_id not in body
         assert _CAPTURE_LABEL not in body
+
+
+# --- CLEAN-04 (Phase 13 Plan 01): an unmapped capture anchor is debug-logged ---
+
+
+def _seed_clean_capture_over_quiet_stretch(
+    hass_storage: dict[str, Any], capture_id: str, target_id: str, rise_ms: int
+) -> None:
+    """Seed the captures Store with one clean window record over a quiet stretch.
+
+    The record's snapped pair sits far outside every episode row of the learning
+    run, so its anchor maps to no row and the supervisor must debug-log it. The
+    record splits into a preview too (the result block carries the fit values), so
+    the anchor does not depend on the preview being absent.
+    """
+    record = {
+        "capture_id": capture_id,
+        "mode": "window",
+        "state": "done",
+        "target_kind": "candidate",
+        "target_id": target_id,
+        "new_device_name": "Quiet stretch",
+        "label": "Quiet stretch",
+        "press_start_ts": None,
+        "press_stop_ts": None,
+        "window_start_ms": int(rise_ms),
+        "window_end_ms": int(rise_ms) + 180_000,
+        "created_at": "2026-11-20T00:00:00+00:00",
+        "resolved_at": "2026-11-20T00:05:00+00:00",
+        "reassigned_at": None,
+        "reason_code": None,
+        "gap_flagged": False,
+        "result": {
+            "verdict": "clean",
+            "rise_ms": int(rise_ms),
+            "fall_ms": int(rise_ms) + 180_000,
+            "step_w": 900.0,
+            "fall_w": -900.0,
+            "plateau_w": 900.0,
+            "dur_s": 180.0,
+            "threshold_w": 120.0,
+            "grid_s": 30.0,
+        },
+        "features": None,
+        "trace": None,
+        "holdout_excluded": True,
+        "holdout_window_ms": None,
+        "replay": None,
+    }
+    hass_storage[CAPTURES_STORE_KEY] = {
+        "version": CAPTURES_STORE_VERSION,
+        "minor_version": 1,
+        "key": CAPTURES_STORE_KEY,
+        "data": {"captures": [record]},
+    }
+
+
+async def test_unmapped_capture_anchor_is_logged(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    inprocess_worker: None,
+    aioclient_mock: Any,
+    hass_storage: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CLEAN-04: a clean capture whose window maps to no episode row is debug-logged by name.
+
+    This harness runs the in-process worker (it never spawns the real subprocess),
+    so the passthrough proven here is the shared worker.stage_outputs contract;
+    the slow test_real_worker_forwards_unmapped_anchor proves the same through the
+    real subprocess.
+    """
+    quiet_id = "cap_quiet_stretch"
+    # 2000-01-01T00:00:00Z sits far before every episode row of the 2026 buffer.
+    _seed_clean_capture_over_quiet_stretch(
+        hass_storage, "cap01", quiet_id, 946_684_800_000
+    )
+
+    entry, _data = await _setup(hass, energy_manager, std_prefs, monkeypatch)
+    supervisor = entry.runtime_data.learning
+    anchors = entry.runtime_data.captures.capture_anchors()
+    assert [a["signature_id"] for a in anchors] == [quiet_id]
+
+    _kettle_responder(aioclient_mock)
+    caplog.set_level(
+        logging.DEBUG, logger="custom_components.powerguesser.learning"
+    )
+    await _run_learning(entry)
+
+    lines = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.getMessage().startswith("capture anchor maps to no episode row")
+    ]
+    assert lines, [r.getMessage() for r in caplog.records]
+    assert any(quiet_id in line for line in lines)
+    # The run still produced its candidate; the log is diagnostic only.
+    assert len(supervisor.visible_candidates()) >= 1

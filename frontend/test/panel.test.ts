@@ -589,3 +589,141 @@ test("history.pushState stays the only pushed entry", () => {
   );
 });
 
+test("_submitProposal clears a stale conflict banner on entry and on success (review round 2, #16)", () => {
+  const body = block(PANEL_SRC, "private async _submitProposal(");
+  assert.match(
+    body,
+    /this\._devProposalError = null;[\s\S]*?this\._devProposalConflict = false;/,
+    "the attempt clears a previous conflict before it runs (#16)",
+  );
+  assert.match(
+    body,
+    /this\._devProposalPending = null;[\s\S]*?this\._devProposalConflict = false;/,
+    "a successful answer clears the conflict flag (#16)",
+  );
+});
+
+test("the toast-Undo restore guards against a double fire (review round 2, #15/#17)", () => {
+  const body = block(PANEL_SRC, "private async _restoreOccurrence(");
+  assert.match(
+    body,
+    /if \(this\._occPendingRestore !== null\) \{\s*return;\s*\}/,
+    "a second Undo press is rejected while one is in flight (#17)",
+  );
+  assert.match(
+    body,
+    /this\._occPendingRestore = id;/,
+    "the in-flight tombstone id is recorded (#17)",
+  );
+});
+
+// Round 4: a list refresh that replaces the selection must not strand an
+// in-flight action's pending guard on the new selection, and a tab switch must
+// clear the stale banners of the surface it leaves.
+test("a device reload that replaces the selection settles its action transients (review round 4, #12)", () => {
+  const body = block(PANEL_SRC, "private async _loadDevices");
+  assert.match(
+    body,
+    /previousSelected !== null &&\s*previousSelected !== this\._devSelected/,
+    "_loadDevices must detect a selection it replaced (review round 4, #12)",
+  );
+  assert.match(
+    body,
+    /this\._settleProposalTransients\(\)/,
+    "a replaced device selection must settle the proposal guards so a stale completion cannot strand them (#12)",
+  );
+});
+
+test("a list reload that replaces the selection settles the occurrence guards (review round 4, #13)", () => {
+  const list = block(PANEL_SRC, "private async _loadList(");
+  assert.match(
+    list,
+    /const previousSelected = this\._selected;/,
+    "_loadList must capture the pre-refresh selection (review round 4, #13)",
+  );
+  assert.match(
+    list,
+    /this\._settleOccurrenceTransients\(\)/,
+    "a replaced review selection must settle the occurrence guards so a stale completion cannot strand them (#13)",
+  );
+  const same = block(PANEL_SRC, "private _sameOccurrenceTarget(");
+  assert.match(
+    same,
+    /const selected = target\.kind === "device" \? this\._devSelected : this\._selected;/,
+    "_sameOccurrenceTarget must also compare the live selection, not only the (possibly stale) target (#13)",
+  );
+});
+
+test("a tab switch clears the stale proposal and occurrence banners (review round 4, #10)", () => {
+  const body = block(PANEL_SRC, "private _onTab = (event: Event): void => {");
+  assert.match(
+    body,
+    /this\._devProposalConflict = false;/,
+    "_onTab must clear a Devices proposal conflict banner (#10)",
+  );
+  assert.match(
+    body,
+    /this\._occConflict = false;/,
+    "_onTab must clear a Review stale-run banner (#10)",
+  );
+});
+
+// Phase 14 (S28): a merge proposal's toast choice is fixed from the source read
+// before the request, so a re-read after the await can never switch it
+// (review L481@3fab1ca).
+test("_submitProposal captures the proposal source before its first await (S28)", () => {
+  const body = block(PANEL_SRC, "private async _submitProposal(");
+  const captureAt = body.indexOf("const source = proposal.source;");
+  const awaitAt = body.indexOf("await acceptProposal");
+  assert.ok(captureAt >= 0, "_submitProposal must read proposal.source into a local");
+  assert.ok(
+    awaitAt >= 0 && captureAt < awaitAt,
+    "the source local must be set before the first await (L481@3fab1ca)",
+  );
+  assert.match(
+    body,
+    /this\._showProposalToast\(kind, detail\.device\.name, source\)/,
+    "the captured local, never a re-read after the await, drives the toast",
+  );
+});
+
+// Phase 14 (S26, MRG-01): starting a merge from Review into a picked device.
+test("the Review merge-into-device submit sends startMerge with the picked guard (S26)", () => {
+  const submit = block(PANEL_SRC, "private _onReviewMergeSubmit = async");
+  assert.match(submit, /startMerge\(this\.hass/, "the submit calls startMerge (MRG-01)");
+  assert.match(submit, /picked\.expect_v/, "the device's expect_v guards the write (S26)");
+  assert.match(submit, /row\.expect/, "the candidate's expect guards the write (S26)");
+  assert.match(
+    submit,
+    /await startMerge\(\s*this\.hass,\s*picked\.uuid,\s*picked\.expect_v,\s*\[/,
+    "the request carries the picked uuid, its expect_v and the one source",
+  );
+  assert.match(PANEL_SRC, /"toast\.mrg_started_device"/, "success shows the action toast (S26)");
+  assert.match(PANEL_SRC, /mrg\.open_device/, "Open device is offered in the toast (S26)");
+  assert.match(PANEL_SRC, /pg-merge-device-dialog/, "the picker element is mounted (S26)");
+  assert.match(
+    PANEL_SRC,
+    /@pg-action=\$\{this\._onAction\}/,
+    "the candidate detail's merge-device action routes through _onAction",
+  );
+});
+
+test("Open device from the merge toast switches to the Devices tab and selects it (S26)", () => {
+  const body = block(PANEL_SRC, "private _openDeviceFromToast");
+  assert.match(body, /this\._tab = "devices"/, "Open device switches to the Devices tab (S26)");
+  assert.match(body, /this\._devSelected = uuid/, "the device becomes the selection (S26)");
+  assert.match(body, /_focusDeviceName/, "focus lands on the device name (S26)");
+});
+
+test("a failed device re-read of a loaded detail raises the action-error banner (S27)", () => {
+  // Check again (the pending card) re-reads the device; a failure must surface
+  // the Phase 13 action-error banner with the code while the card stays visible
+  // (UI-SPEC S27 error), not vanish silently behind the loaded detail.
+  const body = block(PANEL_SRC, "private async _loadDeviceDetail");
+  assert.match(
+    body,
+    /this\._devDetail !== null[\s\S]*?this\._actionError = code/,
+    "a re-read failure of a loaded detail rides the action-error banner (S27)",
+  );
+});
+

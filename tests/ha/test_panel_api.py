@@ -66,6 +66,16 @@ SAMPLE_MESSAGES: dict[str, dict[str, Any]] = {
         "expect": _SAMPLE_TOKEN,
         "sources": [{"signature_id": "sig-2", "expect": _SAMPLE_TOKEN}],
     },
+    "powerguesser/occurrence/dismiss": {
+        "type": "powerguesser/occurrence/dismiss",
+        "target_kind": "candidate",
+        "target_id": "sig-1",
+        "start_ms": 1_700_000_000_000,
+    },
+    "powerguesser/occurrence/restore": {
+        "type": "powerguesser/occurrence/restore",
+        "tombstone_id": "tombstone-1",
+    },
     "powerguesser/traces": {
         "type": "powerguesser/traces",
         "target": {"kind": "candidate", "id": "sig-1"},
@@ -82,6 +92,27 @@ SAMPLE_MESSAGES: dict[str, dict[str, Any]] = {
         "uuid": "dev-1",
     },
     "powerguesser/devices/report": {"type": "powerguesser/devices/report"},
+    "powerguesser/devices/proposal/accept": {
+        "type": "powerguesser/devices/proposal/accept",
+        "uuid": "dev-1",
+        "expect": "2026-11-19T00:00:00+00:00",
+    },
+    "powerguesser/devices/proposal/discard": {
+        "type": "powerguesser/devices/proposal/discard",
+        "uuid": "dev-1",
+        "expect": "2026-11-19T00:00:00+00:00",
+    },
+    "powerguesser/devices/merge/start": {
+        "type": "powerguesser/devices/merge/start",
+        "uuid": "dev-1",
+        "expect_v": 1,
+        "sources": [{"signature_id": "sig-2", "expect": _SAMPLE_TOKEN}],
+    },
+    "powerguesser/devices/merge/undo": {
+        "type": "powerguesser/devices/merge/undo",
+        "uuid": "dev-1",
+        "expect_v": 1,
+    },
     "powerguesser/capture/state": {"type": "powerguesser/capture/state"},
     "powerguesser/capture/start": {
         "type": "powerguesser/capture/start",

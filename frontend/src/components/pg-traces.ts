@@ -14,7 +14,7 @@ import { LitElement, css, html, nothing } from "lit";
 import { tokens } from "../styles/tokens.ts";
 import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatDuration, formatStep, formatWhen } from "../lib/format.ts";
-import { moreCount, nextStarts, niceMax, tracePoints } from "../lib/chart.ts";
+import { moreCount, nextStarts, niceMax, tracePoints, visibleLoadedStarts } from "../lib/chart.ts";
 import { getTraces, session, setTraces, type TracesState } from "../lib/store.ts";
 import {
   loadTraces,
@@ -31,6 +31,8 @@ interface Occurrence {
   start_ms?: number;
   dur_s?: number | null;
   step_w?: number | null;
+  // A run that overlaps a plug-labelled capture (D-22), forwarded on a dismissal.
+  plug_labelled?: boolean;
 }
 
 /** The first page and each Load more page size (D-11). */
@@ -44,6 +46,9 @@ export class PgTraces extends LitElement {
     id: { type: String },
     evidence: { attribute: false },
     disabled: { type: Boolean },
+    // The start_ms whose dismissal is in flight: that tile's footer shows the
+    // pending label (UI-SPEC S18 loading).
+    pendingStart: { type: Number },
   };
 
   declare lang: Lang;
@@ -52,6 +57,7 @@ export class PgTraces extends LitElement {
   declare id: string;
   declare evidence: Evidence | null;
   declare disabled: boolean;
+  declare pendingStart: number | null;
 
   /** The request sequence: a stale answer never overwrites a newer one. */
   private _seq = 0;
@@ -89,6 +95,8 @@ export class PgTraces extends LitElement {
 
       .tile {
         box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
         margin: 0;
         padding: 8px;
         border: 1px solid var(--pg-divider);
@@ -101,7 +109,7 @@ export class PgTraces extends LitElement {
         flex-direction: column;
         gap: 0;
         min-height: 56px;
-        margin: 4px 0 0;
+        margin: 4px 0;
         color: var(--pg-text);
       }
 
@@ -110,9 +118,18 @@ export class PgTraces extends LitElement {
         color: var(--pg-text-2);
       }
 
+      /* The footer button is full width and sits at the bottom of the tile, so
+         every footer in a grid row aligns at any caption length (UI-SPEC S18).
+         A grid host stretches its (shadow) button to the tile width. */
+      .tile .footer {
+        display: grid;
+        width: 100%;
+        margin-top: auto;
+      }
+
       .placeholder {
         box-sizing: border-box;
-        height: 174px;
+        height: 222px;
         border-radius: 8px;
         background: var(--pg-chip);
       }
@@ -159,6 +176,12 @@ export class PgTraces extends LitElement {
       }
     }
     return out;
+  }
+
+  /** How many stored runs the read model hides (DISM-04); 0 when none apply. */
+  private _dismissedCount(): number {
+    const list = this.evidence?.data?.dismissed;
+    return Array.isArray(list) ? list.length : 0;
   }
 
   private _ready(): boolean {
@@ -240,7 +263,7 @@ export class PgTraces extends LitElement {
     if (kind === "first") {
       page = all.slice(0, PAGE);
     } else if (kind === "more") {
-      page = nextStarts(all, state.starts.length);
+      page = nextStarts(all, visibleLoadedStarts(state.starts, all).length);
     } else {
       page = [...state.starts];
     }
@@ -331,7 +354,9 @@ export class PgTraces extends LitElement {
   }
 
   private _orderedRuns(state: TracesState): RunTrace[] {
-    return state.starts
+    // Only the loaded starts still in the evidence's current starts: a dismissed
+    // run leaves the cache entry (kept for Undo/Restore) but not the tiles (S18).
+    return visibleLoadedStarts(state.starts, this._starts())
       .map((start) => state.runs.get(start))
       .filter((run): run is RunTrace => run !== undefined);
   }
@@ -363,6 +388,7 @@ export class PgTraces extends LitElement {
     // A run with no known duration has no fall marker: defaulting to 0 drew it
     // at t=0 on top of the rise (review !26).
     const durS = run.dur_s ?? occurrence?.dur_s ?? null;
+    const pending = run.start_ms === this.pendingStart;
     return html`
       <figure class="tile">
         ${ok && run.trace
@@ -391,13 +417,59 @@ export class PgTraces extends LitElement {
           ${hasGap ? html`<span class="gaps">${t(lang, "traces.gaps")}</span>` : nothing}
           ${ok ? nothing : html`<span class="gaps">${t(lang, "traces.aged_tile")}</span>`}
         </figcaption>
+        <pg-button
+          class="footer"
+          variant="text"
+          focus="inset"
+          data-tile=${run.start_ms}
+          .label=${pending
+            ? t(lang, "occ.dismiss_pending")
+            : t(lang, "occ.dismiss")}
+          .ariaLabel=${t(lang, "occ.dismiss_aria", { when })}
+          .disabled=${this.disabled === true || pending}
+          @click=${() => this._dismiss(run, occurrence)}
+        ></pg-button>
       </figure>
     `;
   }
 
+  /** One-tap dismissal of a run from its tile: the panel owns the request (S18). */
+  private _dismiss(run: RunTrace, occurrence: Occurrence | undefined): void {
+    if (this.disabled === true) {
+      return;
+    }
+    this.dispatchEvent(
+      new CustomEvent("pg-occurrence-dismiss", {
+        detail: {
+          start_ms: run.start_ms,
+          plug_labelled: occurrence?.plug_labelled === true,
+          when_ms: run.start_ms,
+          origin: "tile",
+        },
+        bubbles: true,
+        composed: true,
+      }),
+    );
+  }
+
+  /** Focus the footer button of the tile with `startMs` (UI-SPEC S18 focus). */
+  focusTile(startMs: number): void {
+    const host = this.renderRoot.querySelector(
+      `pg-button[data-tile="${startMs}"]`,
+    ) as HTMLElement | null;
+    const button = host?.shadowRoot?.querySelector("button") ?? host;
+    (button as HTMLElement | null)?.focus();
+  }
+
+  /** Focus the traces heading (`tabindex="-1"`, UI-SPEC S18 focus). */
+  focusHeading(): void {
+    const heading = this.renderRoot.querySelector("h3") as HTMLElement | null;
+    heading?.focus();
+  }
+
   private _header(lang: Lang) {
     return html`
-      <h3 class="pg-heading">${t(lang, "traces.heading")}</h3>
+      <h3 class="pg-heading" tabindex="-1">${t(lang, "traces.heading")}</h3>
       <p class="intro pg-body">${t(lang, "traces.intro")}</p>
     `;
   }
@@ -442,7 +514,7 @@ export class PgTraces extends LitElement {
       shown: runs.length,
       total,
     });
-    const more = moreCount(total, state.starts.length);
+    const more = moreCount(total, runs.length);
 
     if (allAged) {
       return html`${this._header(lang)}
@@ -514,7 +586,8 @@ export class PgTraces extends LitElement {
               .lang=${lang}
               .ariaLabel=${overlayLabel}
             ></pg-trace-chart>
-          </div>`}
+          </div>
+          <p class="note pg-label">${t(lang, "traces.overlay_dismiss_hint")}</p>`}
       <div class="actions">
         ${more > 0
           ? html`<pg-button
@@ -532,7 +605,12 @@ export class PgTraces extends LitElement {
           .disabled=${this.disabled === true}
           @click=${this._onHide}
         ></pg-button>
-      </div>`;
+      </div>
+      ${this._dismissedCount() > 0
+        ? html`<p class="note pg-label">
+            ${tn(lang, "traces.dismissed_note", this._dismissedCount())}
+          </p>`
+        : nothing}`;
   }
 
   protected render() {
@@ -547,7 +625,19 @@ export class PgTraces extends LitElement {
 
     const occurrences = this._occurrences();
     const all = this._starts();
+    const dismissed = this._dismissedCount();
     if (all.length === 0) {
+      // Everything dismissed (nothing stored left, a non-empty dismissed list):
+      // traces.all_dismissed replaces the grid and the dismissed note remains
+      // (UI-SPEC S18 empty/all-dismissed). A truly empty target shows traces.none.
+      if (dismissed > 0) {
+        return html`${this._header(lang)}
+          <div class="actions">${this._loadButton(lang, true)}</div>
+          <p class="note pg-body">${t(lang, "traces.all_dismissed")}</p>
+          <p class="note pg-label">
+            ${tn(lang, "traces.dismissed_note", dismissed)}
+          </p>`;
+      }
       return html`${this._header(lang)}
         <div class="actions">${this._loadButton(lang, true)}</div>
         <p class="note pg-body">${t(lang, "traces.none")}</p>`;
@@ -576,6 +666,20 @@ export class PgTraces extends LitElement {
     }
 
     if (runs.length === 0) {
+      // Every LOADED tile was dismissed, but stored runs remain (`all.length > 0`,
+      // so the block above did not fire). This is neither the truly-empty
+      // `traces.none` state nor `traces.all_dismissed` (which is factual only when
+      // every stored run is dismissed, `all.length === 0 && dismissed > 0`): show
+      // the neutral "no loaded runs left" copy with the dismissed note; the Load
+      // button re-reads the current runs (review round 3, #10).
+      if (dismissed > 0) {
+        return html`${this._header(lang)}
+          <div class="actions">${this._loadButton(lang, disabled)}</div>
+          <p class="note pg-body">${t(lang, "traces.no_loaded_runs")}</p>
+          <p class="note pg-label">
+            ${tn(lang, "traces.dismissed_note", dismissed)}
+          </p>`;
+      }
       return html`${this._header(lang)}
         <div class="actions">${this._loadButton(lang, disabled)}</div>
         <p class="note pg-body">${t(lang, "traces.none")}</p>`;

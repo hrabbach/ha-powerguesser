@@ -109,6 +109,24 @@ export class PgDeviceRow extends LitElement {
 
   private _chips(lang: Lang) {
     const out = [html`<pg-chip .label=${t(lang, validationChip(this.row))}></pg-chip>`];
+    // The S27 merge chip sits right after the update chip and never together
+    // with it: while a merge proposal is pending the action belongs to the user,
+    // so only chip.update_available is shown (UI-SPEC S27 chip precedence).
+    if (this.row.merge_pending && !this.row.update_available) {
+      out.unshift(
+        html`<pg-chip .label=${t(lang, "chip.merge_pending")}></pg-chip>`,
+      );
+    }
+    // The S16 update chip is the first chip of the row, only while a proposal
+    // is pending (D-01); the list order itself is untouched.
+    if (this.row.update_available) {
+      out.unshift(
+        html`<pg-chip
+          emphasis
+          .label=${t(lang, "chip.update_available")}
+        ></pg-chip>`,
+      );
+    }
     if (this.row.drift) {
       out.push(html`<pg-chip .label=${t(lang, "dev.chip.drift")}></pg-chip>`);
     }
