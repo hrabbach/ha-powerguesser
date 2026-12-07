@@ -1,6 +1,12 @@
 // Pure panel decision rules (UI-SPEC, D-08): no DOM, no Lit, no I/O.
 import type { StringKey } from "../i18n/en.ts";
-import type { CandidateRow, MergeSource, TargetKind } from "./api.ts";
+import type {
+  BelowMin,
+  CandidateRow,
+  DismissedOwner,
+  MergeSource,
+  TargetKind,
+} from "./api.ts";
 //
 // Every rule that decides *what* the panel renders lives here as a testable
 // function, so the views stay thin and a behavioural change is a change to a
@@ -205,7 +211,10 @@ export type DialogKind =
   | "merge"
   | "dismiss"
   | "capdel"
-  | "capre";
+  | "capre"
+  // The S29 undo dialog overrides both its cancel and its submit label, so this
+  // kind's `${kind}.cancel` / `${kind}.cta` fallbacks are never resolved.
+  | "mrgundo";
 
 /** The submit label key of a dialog: its `*.cta` text, or `*.pending` while a
  *  request is in flight (UI-SPEC Dialogs, "submit label switches to its
@@ -289,7 +298,7 @@ export function mergeSubmitEnabled(tickedIds: readonly string[]): boolean {
 /** The merge sources to send: the ticked rows only, in list order, never the
  *  target. The server re-resolves the target and every source (D-10). */
 export function mergeSources(
-  rows: readonly CandidateRow[],
+  rows: readonly Pick<CandidateRow, "signature_id" | "expect">[],
   tickedIds: readonly string[],
   targetId: string,
 ): MergeSource[] {
@@ -394,6 +403,10 @@ export function toastKey(action: DialogKind): StringKey {
       return "toast.capture_deleted";
     case "capre":
       return "toast.capture_reassigned";
+    case "mrgundo":
+      // The S29 undo's completion toast (S29 success); its dialog footer labels
+      // come from the dialog's own hooks, not from `submitLabelKey`.
+      return "toast.mrg_undone";
   }
 }
 
@@ -476,5 +489,88 @@ export function afterAction(
     backToList: false,
     focus: select === null ? "heading" : "row",
   };
+}
+
+/** Where focus lands after a run row (or tile) is removed (UI-SPEC S17/S18).
+ *
+ *  The next row's Dismiss button at the same index, the previous one when the
+ *  removed row was last, and the runs heading (`tabindex="-1"`) when no row is
+ *  left (or the removed key is not in the list). */
+export type FocusTarget =
+  | { kind: "item"; key: string }
+  | { kind: "heading" };
+
+export function focusAfterRemoval(
+  keys: readonly string[],
+  removedKey: string,
+): FocusTarget {
+  const index = keys.indexOf(removedKey);
+  if (index < 0 || keys.length <= 1) {
+    return { kind: "heading" };
+  }
+  const next = keys[index + 1] ?? keys[index - 1];
+  return next === undefined ? { kind: "heading" } : { kind: "item", key: next };
+}
+
+/** The dismissal toast key (UI-SPEC S19): the below-minimum variant while the
+ *  D-15 flag is set, else the plain dismissed sentence. */
+export function dismissToastKey(belowMin: BelowMin | null | undefined): StringKey {
+  return belowMin ? "toast.occ_dismissed_low" : "toast.occ_dismissed";
+}
+
+/** Whether a `Show all` expansion must be reset (review !24, UI-SPEC S17/S21).
+ *
+ *  True only when the target key (`"kind:id"` of the open detail) changed: a
+ *  reused element showing another target collapses, while a re-read of the same
+ *  target's occurrences keeps the expansion. */
+export function expansionReset(
+  prevKey: string | null | undefined,
+  nextKey: string | null | undefined,
+): boolean {
+  return (prevKey ?? null) !== (nextKey ?? null);
+}
+
+/** The provenance line key of a dismissed run's owner (D-04, UI-SPEC S21).
+ *
+ *  `here` is the target being viewed, `other` another candidate or device
+ *  (rendered with `{name}`), `gone` an owner that no longer exists. The panel
+ *  never resolves owners itself: the read model sends the state. */
+export function provenanceKey(owner: DismissedOwner): StringKey {
+  switch (owner.state) {
+    case "here":
+      return "occ.from_here";
+    case "other":
+      return "occ.from_other";
+    case "gone":
+      return "occ.from_gone";
+    default:
+      // A future/unknown owner state from the websocket must not fall off the
+      // switch as `undefined` (t() would throw on it during render); fall back to
+      // the "owner gone" copy (review round 2, #19).
+      return "occ.from_gone";
+  }
+}
+
+/** Where focus lands after a run is restored from the dismissed list (S21).
+ *
+ *  The next Restore button at the same index (the removed row was not the last
+ *  one), the disclosure button when the removed row was the last but the
+ *  section remains, and the runs heading when the section disappears (N -> 0). */
+export type RestoreFocusTarget =
+  | { kind: "item"; key: string }
+  | { kind: "disclosure" }
+  | { kind: "heading" };
+
+export function focusAfterRestore(
+  ids: readonly string[],
+  removedId: string,
+  disclosureAvailable: boolean,
+): RestoreFocusTarget {
+  const index = ids.indexOf(removedId);
+  const next = index >= 0 ? ids[index + 1] : undefined;
+  if (next !== undefined && next !== removedId) {
+    return { kind: "item", key: next };
+  }
+  return disclosureAvailable ? { kind: "disclosure" } : { kind: "heading" };
 }
 

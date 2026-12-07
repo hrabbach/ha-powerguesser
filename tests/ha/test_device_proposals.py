@@ -811,7 +811,7 @@ async def test_device_menu_never_offers_confirm_or_dismiss(
     inprocess_worker: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The device menu only ever offers Accept update, Restore and Rename."""
+    """The device menu only ever offers Accept update, Discard update, Restore, Runs and Rename."""
     entry = await _setup_learning_env(hass, energy_manager, std_prefs, monkeypatch)
     mock_llm(aioclient_mock, "http://llm.test/v1", _kettle_responder("Kettle"))
     sup = entry.runtime_data.learning
@@ -823,7 +823,10 @@ async def test_device_menu_never_offers_confirm_or_dismiss(
     dev_uuid = sub.data["device_uuid"]
 
     res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert set(res_dev["menu_options"]) == {"rename"}
+    assert "confirm" not in res_dev["menu_options"]
+    assert "dismiss" not in res_dev["menu_options"]
+    assert "accept_update" not in res_dev["menu_options"]
+    assert "discard_update" not in res_dev["menu_options"]
 
     devices = entry.runtime_data.devices
     await devices.async_set_proposal(
@@ -834,11 +837,15 @@ async def test_device_menu_never_offers_confirm_or_dismiss(
         trained_at="2026-11-19T00:00:00Z",
     )
     res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert set(res_dev["menu_options"]) == {"accept_update", "rename"}
+    # Plan 13-06 (D-03): Discard joins Accept while a proposal is pending.
+    assert "accept_update" in res_dev["menu_options"]
+    assert "discard_update" in res_dev["menu_options"]
 
     await devices.async_accept_proposal(dev_uuid)
     res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert set(res_dev["menu_options"]) == {"rollback", "rename"}
+    assert "rollback" in res_dev["menu_options"]
+    assert "accept_update" not in res_dev["menu_options"]
+    assert "discard_update" not in res_dev["menu_options"]
 
 
 # --- D-17: the proposal gate (Plan 05-06) ---

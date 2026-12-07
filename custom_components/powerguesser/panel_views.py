@@ -26,6 +26,15 @@ from .engine.validation.constants import MIN_COVERED_HOLDOUT_DAYS, MIN_USABLE_DA
 NAME_SEND_MAX = 200
 # Occurrences sent per evidence payload (the stored list is already capped at 25).
 OCCURRENCES_SENT = 25
+# The list cap (RESEARCH A2): each row costs one candidate token, i.e. one
+# canonical JSON plus sha256 plus a fingerprint, computed synchronously on the
+# event loop, so the cap is not raised without measuring (review L140@bb5ab4c).
+# The visible list is cut to this before any row is built, so a request over a
+# long candidate list never pays for a row it does not send. It lives here and
+# panel_api imports it: panel_api imports panel_views at module level (never the
+# other way round), so the shared helpers and this cap must not live in panel_api
+# (review L453@3fab1ca, T-14-34).
+MAX_LIST_ROWS = 100
 # English backend placeholders D-08 forbids showing in the UI: sent as a null name.
 PLACEHOLDER_NAMES = (UNNAMED_CAPTURE_NAME, "Unknown")
 
@@ -70,6 +79,36 @@ def _int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _share(mapping: Any) -> float | None:
+    """The ``share`` of a scores sub-mapping, or None (never 0, never NaN/Inf).
+
+    Finite-guarded through ``_finite_or_none`` so a NaN or infinite share reads
+    null in the review list rows and in the S25 merge-candidate rows alike
+    (review L453@3fab1ca).
+    """
+    if not isinstance(mapping, Mapping):
+        return None
+    return _finite_or_none(mapping.get("share"))
+
+
+def candidate_display_name(
+    cand: Mapping[str, Any], decision: Mapping[str, Any]
+) -> str | None:
+    """A candidate's displayed name: the decision record's name, else the label.
+
+    The decision record's name wins (through ``_plain_name``); otherwise the
+    candidate label unless it is empty or a backend placeholder, else None. The
+    single rule the review list rows (:func:`panel_api.candidate_row`) and the S25
+    merge-candidate rows share, so a candidate never reads two names (D-08; review
+    L453@3fab1ca).
+    """
+    name = decision.get("name")
+    if name:
+        return _plain_name(name)
+    label = cand.get("label")
+    return None if not label or label in PLACEHOLDER_NAMES else _plain_name(label)
 
 
 def _dt_to_ms(value: Any) -> int | None:
@@ -123,6 +162,102 @@ _VALIDATION_KEYS = (
 )
 
 
+def _pending_merge_view(devices: Any, uuid: str) -> dict[str, Any] | None:
+    """The device's pending-merge marker as ``{names, requested_at_ms}`` or None (D-07, S27).
+
+    The names come from the marker snapshot in request order (never the live
+    Review list), each through the placeholder filter and the cap (T-14-15). The
+    marker is authoritative over a re-emitted signature; an empty or non-mapping
+    marker reads None. A missing ``requested_at`` is null (never a plausible 0).
+    """
+    marker = devices.pending_merge(uuid)
+    if not isinstance(marker, Mapping):
+        return None
+    names = [
+        _safe_name(source.get("name"))
+        for source in (marker.get("sources") or [])
+        if isinstance(source, Mapping)
+    ]
+    return {
+        "names": names,
+        "requested_at_ms": _iso_to_ms(marker.get("requested_at")),
+    }
+
+
+def _merge_undo_view(
+    devices: Any, uuid: str, active_v: int | None
+) -> dict[str, Any] | None:
+    """The undoable or blocked merge as ``{state, merged_names, accepted_at_ms, expect_v}`` (D-15, S29).
+
+    ``state`` is the device layer's ``available`` (the active version is an
+    un-rolled merge) or ``blocked_newer`` (a newer version sits on top of an
+    un-rolled merge below it); None when neither applies. ``merged_names`` are the
+    merge version's provenance source names in order (safe names, T-14-15),
+    ``accepted_at_ms`` its accepted timestamp and ``expect_v`` the active-version
+    guard token the panel sends back.
+    """
+    state = devices.merge_undo_state(uuid)
+    if not isinstance(state, Mapping):
+        return None
+    version_no = _int_or_none(state.get("version"))
+    rec = devices.record(uuid)
+    entry: Mapping[str, Any] | None = None
+    for candidate in (rec.get("versions") or []) if isinstance(rec, Mapping) else []:
+        if isinstance(candidate, Mapping) and _int_or_none(candidate.get("v")) == version_no:
+            entry = candidate
+            break
+    merge = entry.get("merge") if isinstance(entry, Mapping) else None
+    names: list[str | None] = []
+    if isinstance(merge, Mapping):
+        for source in merge.get("sources") or []:
+            if isinstance(source, Mapping):
+                names.append(_safe_name(source.get("name")))
+    return {
+        "state": str(state.get("state") or ""),
+        "merged_names": names,
+        "accepted_at_ms": (
+            _iso_to_ms(entry.get("accepted_at")) if isinstance(entry, Mapping) else None
+        ),
+        "expect_v": active_v,
+    }
+
+
+def _merge_candidates(hub: Any, kind: str) -> list[dict[str, Any]]:
+    """The S25 "Add a candidate…" list: eligible visible switched candidates (D-09).
+
+    Empty for a program device (programs are never a merge target, D-40). The
+    visible list is cut to :data:`MAX_LIST_ROWS` BEFORE any token is computed
+    (each :func:`review_actions.candidate_token` is a canonical JSON plus sha256
+    plus a fingerprint on the event loop, so the cap bounds the cost, T-14-34;
+    the same rule ``ws_review_list`` applies, review L454@3fab1ca): each row is
+    ``{signature_id, expect, name, share_train}`` and a NaN or infinite train
+    share reads null.
+    """
+    if kind == "program":
+        return []
+    review = getattr(getattr(hub, "learning", None), "review", None)
+    decisions = getattr(review, "decisions", None)
+    visible = hub.learning.visible_candidates()
+    rows: list[dict[str, Any]] = []
+    for cand in visible[:MAX_LIST_ROWS]:
+        if str(cand.get("kind") or "") != "switched":
+            continue
+        sig = str(cand.get("signature_id") or "")
+        record = decisions.get(sig) if isinstance(decisions, Mapping) else None
+        decision = record if isinstance(record, Mapping) else {}
+        scores = cand.get("scores") if isinstance(cand.get("scores"), Mapping) else {}
+        train = scores.get("train") if isinstance(scores.get("train"), Mapping) else None
+        rows.append(
+            {
+                "signature_id": sig,
+                "expect": review_actions.candidate_token(hub, cand),
+                "name": candidate_display_name(cand, decision),
+                "share_train": _share(train),
+            }
+        )
+    return rows
+
+
 def device_detail(hub: Any, uuid: str) -> dict[str, Any]:
     """A device's detail: its row plus its validation figures and its drift (D-15, D-16).
 
@@ -138,6 +273,8 @@ def device_detail(hub: Any, uuid: str) -> dict[str, Any]:
     """
     devices = hub.devices
     row = device_row(hub, uuid)
+    rec = devices.record(uuid)
+    active_v = _int_or_none(rec.get("active_v")) if isinstance(rec, Mapping) else None
     _state, details = devices.validation_details(uuid)
     attrs = devices.attributes(uuid)
     drift_view = devices._drift_view(uuid)
@@ -156,6 +293,10 @@ def device_detail(hub: Any, uuid: str) -> dict[str, Any]:
         validation["holdout_start_ms"] = _iso_to_ms(details.get("holdout_start"))
         validation["holdout_end_ms"] = _iso_to_ms(details.get("holdout_end"))
         validation["train_cutoff_ms"] = _iso_to_ms(details.get("train_cutoff"))
+    # DISM-06: how many runs this device's dismissal list holds (D-11). It never
+    # changes a validation figure; it only makes the dismissals visible at the
+    # figure. 0 without a Store.
+    validation["excluded_n"] = len(review_actions.dismissed_for(hub, dev_uuid=uuid))
     reason = drift_view.get("reason")
     return {
         "device": row,
@@ -166,6 +307,13 @@ def device_detail(hub: Any, uuid: str) -> dict[str, Any]:
             "since_ms": _iso_to_ms(drift_view.get("since")),
             "evidence": str(details.get("drift_evidence") or "insufficient"),
         },
+        "proposal": _proposal_view(hub, uuid),
+        "active_v": active_v,
+        "pending_merge": (
+            _pending_merge_view(devices, uuid) if row["merge_pending"] else None
+        ),
+        "merge_undo": _merge_undo_view(devices, uuid, active_v),
+        "merge_candidates": _merge_candidates(hub, row["kind"]),
     }
 
 
@@ -189,6 +337,14 @@ def _device_name(hub: Any, uuid: Any) -> str | None:
     if not isinstance(record, Mapping):
         return None
     return _safe_name(record.get("name"))
+
+
+def _excluded_total(hub: Any) -> int:
+    """The size of the dismissal Store, 0 without one (DISM-06)."""
+    store = getattr(hub, "dismissals", None)
+    if store is None:
+        return 0
+    return len(store.records())
 
 
 def report_view(hub: Any) -> dict[str, Any]:
@@ -217,6 +373,7 @@ def report_view(hub: Any) -> dict[str, Any]:
         "sessions_passed": None,
         "holdout": None,
         "train_cutoff_ms": None,
+        "excluded_total": _excluded_total(hub),
     }
     if not isinstance(report, Mapping):
         return empty
@@ -293,6 +450,7 @@ def report_view(hub: Any) -> dict[str, Any]:
         "classes_passed": classes_passed,
         "sessions": sessions,
         "sessions_passed": sessions_passed,
+        "excluded_total": _excluded_total(hub),
     }
 
 
@@ -315,6 +473,119 @@ def evidence_payload(evidence: Any, state: str) -> dict[str, Any]:
         data["rhythm"] = review_actions.rhythm_view(data.get("rhythm"))
         data["rhythm_min_runs"] = MIN_RHYTHM_RUNS
     return {"state": state, "data": data}
+
+
+def _pending_proposal(hub: Any, uuid: str) -> Mapping[str, Any] | None:
+    """The device's pending proposal, or None when it has no usable one (PROP-01, D-03).
+
+    A hand-edited record whose pending proposal is not a mapping or has no
+    non-empty string ``proposed_at`` is treated as absent: it can never be
+    accepted or discarded (the stale guard refuses it), so the panel must not
+    offer the card or the row chip for it (T-13-34).
+    """
+    rec = hub.devices.record(uuid)
+    pending = rec.get("pending_proposal") if isinstance(rec, Mapping) else None
+    if not isinstance(pending, Mapping):
+        return None
+    proposed_at = pending.get("proposed_at")
+    if not isinstance(proposed_at, str) or not proposed_at:
+        return None
+    return pending
+
+
+def _proposal_view(hub: Any, uuid: str) -> dict[str, Any] | None:
+    """The device's proposal read model, or None with no usable pending proposal (PROP-01; D-02, D-25).
+
+    Source-agnostic (D-02): ``source`` defaults to ``"learning"`` (the LLM path
+    stores no source) and an unknown code passes through unchanged, so Phase 14's
+    ``"merge"`` fits without a redesign. ``active_S``/``proposed_S`` come from the
+    stored ``artefact.proposal_gate`` through ``_finite_or_none`` (never a coerced
+    0; a NaN score is null); ``basis`` is the gate's code or null. For a merge
+    source the same pair comes from the refit's ``merge.ab`` when present (Phase 13
+    D-25 same-holdout delta), else the gate pair, and the whole S28 preview group
+    (``merged_names`` marker order, the run counts, the retention pair, the fit
+    cutoff and holdout days, the plug-link and multimodality flags) is filled from
+    the stored ``merge`` payload, null when it is absent or not a mapping (D-11).
+    Every value is a finite number, an int, a bool or None: a merge flag is a bool
+    only when it was stored as one, else null.
+    """
+    pending = _pending_proposal(hub, uuid)
+    if pending is None:
+        return None
+    artefact = pending.get("artefact")
+    gate = artefact.get("proposal_gate") if isinstance(artefact, Mapping) else None
+    gate = gate if isinstance(gate, Mapping) else {}
+    source = str(pending.get("source") or "learning")
+    capture_ids = pending.get("capture_ids")
+
+    basis = gate.get("basis")
+    active_S = _finite_or_none(gate.get("active_S"))
+    proposed_S = _finite_or_none(gate.get("proposed_S"))
+    merged_names: list[str | None] | None = None
+    n_added_runs: int | None = None
+    added_first_ms: int | None = None
+    added_last_ms: int | None = None
+    n_already_counted: int | None = None
+    kept_x: int | None = None
+    kept_y: int | None = None
+    fit_cutoff_ms: int | None = None
+    holdout_days: int | None = None
+    plug_link_at_risk: bool | None = None
+    multimodal: bool | None = None
+
+    if source == "merge":
+        basis = "merge_holdout"
+        merge = pending.get("merge")
+        merge = merge if isinstance(merge, Mapping) else None
+        if merge is not None:
+            raw_names = merge.get("names")
+            merged_names = (
+                [_safe_name(name) for name in raw_names]
+                if isinstance(raw_names, (list, tuple))
+                else []
+            )
+            n_added_runs = _int_or_none(merge.get("n_added"))
+            added_first_ms = _int_or_none(merge.get("added_first_ms"))
+            added_last_ms = _int_or_none(merge.get("added_last_ms"))
+            n_already_counted = _int_or_none(merge.get("n_already_counted"))
+            kept_x = _int_or_none(merge.get("kept_x"))
+            kept_y = _int_or_none(merge.get("kept_y"))
+            fit_cutoff_ms = _int_or_none(merge.get("fit_cutoff_ms"))
+            holdout_days = _int_or_none(merge.get("holdout_days"))
+            raw_risk = merge.get("plug_link_at_risk")
+            plug_link_at_risk = raw_risk if isinstance(raw_risk, bool) else None
+            raw_multi = merge.get("multimodal")
+            multimodal = raw_multi if isinstance(raw_multi, bool) else None
+            # Phase 13 D-25: the same-holdout A/B pair when the refit carried it,
+            # else the stored proposal_gate pair.
+            ab = merge.get("ab")
+            if isinstance(ab, Mapping):
+                active_S = _finite_or_none(ab.get("current_S"))
+                proposed_S = _finite_or_none(ab.get("new_S"))
+
+    return {
+        "source": source,
+        "proposed_at": str(pending.get("proposed_at")),
+        "proposed_at_ms": _iso_to_ms(pending.get("proposed_at")),
+        "trained_at_ms": _iso_to_ms(pending.get("trained_at")),
+        "active_S": active_S,
+        "proposed_S": proposed_S,
+        "basis": str(basis) if basis else None,
+        "capture_ids_n": (
+            len(capture_ids) if isinstance(capture_ids, (list, tuple)) else 0
+        ),
+        "added_first_ms": added_first_ms,
+        "added_last_ms": added_last_ms,
+        "n_already_counted": n_already_counted,
+        "kept_x": kept_x,
+        "kept_y": kept_y,
+        "fit_cutoff_ms": fit_cutoff_ms,
+        "holdout_days": holdout_days,
+        "plug_link_at_risk": plug_link_at_risk,
+        "multimodal": multimodal,
+        "merged_names": merged_names,
+        "n_added_runs": n_added_runs,
+    }
 
 
 def device_row(hub: Any, uuid: str) -> dict[str, Any]:
@@ -344,6 +615,16 @@ def device_row(hub: Any, uuid: str) -> dict[str, Any]:
         split_pct = None
     kind = str(rec.get("kind") or "switched") if isinstance(rec, Mapping) else "switched"
     raw_name = rec.get("name") if isinstance(rec, Mapping) else None
+    # D-01/D-07: the row carries the merge chip while a pending-merge marker
+    # exists and no merge proposal is pending (once the proposal arrives the
+    # action is the user's, so the UI-SPEC shows the update chip instead).
+    pending = _pending_proposal(hub, uuid)
+    merge_proposal_pending = (
+        pending is not None and str(pending.get("source")) == "merge"
+    )
+    merge_pending = (
+        devices.pending_merge(uuid) is not None and not merge_proposal_pending
+    )
     return {
         "uuid": uuid,
         "name": _safe_name(raw_name),
@@ -353,6 +634,9 @@ def device_row(hub: Any, uuid: str) -> dict[str, Any]:
         "error_pct": error_pct,
         "split_pct": split_pct,
         "drift": bool(attrs.get("drift")),
+        "update_available": bool(devices.update_available(uuid))
+        and _pending_proposal(hub, uuid) is not None,
+        "merge_pending": merge_pending,
     }
 
 
@@ -485,11 +769,7 @@ def _candidate_name(hub: Any, cand: Mapping[str, Any]) -> str | None:
         else None
     )
     decision = record if isinstance(record, Mapping) else {}
-    name = decision.get("name")
-    if name:
-        return _plain_name(name)
-    label = cand.get("label")
-    return None if not label or label in PLACEHOLDER_NAMES else _plain_name(label)
+    return candidate_display_name(cand, decision)
 
 
 def capture_targets(

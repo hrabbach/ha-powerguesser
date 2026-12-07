@@ -54,6 +54,8 @@ export const en = {
     "Evidence is being computed in the background. Check again in a few minutes.",
   "evidence.pending_action": "Check again",
   "evidence.failed": "Evidence unavailable, will retry at the next learning run.",
+  "evidence.recomputing":
+    "Dismissed runs are already left out of the runs, counts and heatmap. The stored figures are being refreshed in the background after a dismissal or restore; some figures update only after that refresh.",
 
   "ov.runs": "Runs",
   "ov.captured": "Captured",
@@ -76,6 +78,9 @@ export const en = {
   "runs.more": "…and {n} more",
   "runs.show_all": "Show all {n}",
   "runs.show_less": "Show fewer",
+  "runs.col.action": "Action",
+  "runs.all_dismissed":
+    "Every run is dismissed. Restore runs under Dismissed to use them again.",
 
   "rhythm.heading": "Rhythm",
   "rhythm.too_few": "Too few runs yet ({n} of {min} needed)",
@@ -143,6 +148,31 @@ export const en = {
   "dismiss.cancel": "Keep candidate",
   "dismiss.pending": "Dismissing…",
 
+  "occ.dismiss": "Dismiss run",
+  "occ.dismiss_aria": "Dismiss run from {when}",
+  "occ.dismiss_pending": "Dismissing…",
+  "occ.undo": "Undo",
+  "occ.restore": "Restore run",
+  "occ.restore_aria": "Restore run from {when}",
+  "occ.restore_pending": "Restoring…",
+  "occ.section": "Dismissed ({n})",
+  "occ.list_label": "Dismissed runs ({n})",
+  "occ.global_note":
+    "Dismissed runs are left out of learning, refits and LLM examples for every candidate and device, not only this one. They stay in the buffer, and validation figures do not change.",
+  "occ.from_here": "Dismissed here",
+  "occ.from_other": "Dismissed from {name}",
+  "occ.from_gone": "Dismissed from a candidate or device that no longer exists",
+  "occ.below_min.one":
+    "Too few runs remain after this dismissal: 1, fewer than the {min} needed for dependable results. Restore runs or wait for more.",
+  "occ.below_min.other":
+    "Too few runs remain after this dismissal: {n}, fewer than the {min} needed for dependable results. Restore runs or wait for more.",
+
+  "occcfm.title": "Dismiss the plug-labelled capture from {when}?",
+  "occcfm.body":
+    "This run is a capture labelled by a smart plug, so it is measured ground truth. Dismissing it leaves it out of learning, refits and LLM examples for every candidate and device. It stays in the buffer, validation figures do not change, and you can restore it under Dismissed.",
+  "occcfm.cta": "Dismiss run",
+  "occcfm.cancel": "Keep run",
+
   "toast.confirmed": "\u201C{name}\u201D confirmed as a device.",
   "toast.renamed": "Renamed to \u201C{name}\u201D.",
   "toast.merged": "Candidates merged into \u201C{name}\u201D.",
@@ -207,6 +237,14 @@ export const en = {
   "traces.error": "Could not load the power traces.",
   "traces.tile_label": "Run {when}: {duration}, {step}, peak {peak}",
   "traces.overlay_label": "{n} runs overlaid, peak up to {peak}",
+  "traces.overlay_dismiss_hint": "To dismiss a run, use Small multiples or Recent runs.",
+  "traces.dismissed_note.one":
+    "1 dismissed run is hidden here. See Dismissed under Recent runs.",
+  "traces.dismissed_note.other":
+    "{n} dismissed runs are hidden here. See Dismissed under Recent runs.",
+  "traces.all_dismissed": "Every stored run is dismissed.",
+  "traces.no_loaded_runs":
+    "No loaded runs are left; the rest are dismissed. Load again to read the current runs.",
 
   "heat.heading": "Weekday and hour",
   "heat.caption.one":
@@ -428,7 +466,7 @@ export const en = {
 
   "dev.heading_count": "Devices ({n})",
   "dev.note":
-    "Confirmed devices with their validation and drift status. Read-only.",
+    "Confirmed devices with their validation and drift status. Pending updates can be accepted or discarded here, and candidates can be merged into a device.",
   "dev.empty.heading": "No confirmed devices yet",
   "dev.empty.body": "Confirm a candidate in Review and it appears here.",
   "dev.error_heading": "Could not load devices",
@@ -459,6 +497,11 @@ export const en = {
     "No plug measurement has confirmed this device yet, so its estimates are provisional.",
   "dev.val.split":
     "Consistency check on the learning data: {pct} % energy difference. This is not measured accuracy.",
+
+  "val.excluded.one":
+    "1 run excluded from learning. Validation figures are not affected.",
+  "val.excluded.other":
+    "{n} runs excluded from learning. Validation figures are not affected.",
 
   "drift.heading": "Drift",
   "drift.none": "No drift detected.",
@@ -525,6 +568,176 @@ export const en = {
   "report.th.class_max_peer_pct": "Largest single peer error",
   "report.holdout": "Holdout window",
   "report.cutoff": "Trained up to",
+
+  "prop.heading": "Update available",
+  "prop.source.learning": "From a learning run",
+  "prop.source.capture": "From your captures",
+  "prop.source.merge": "From a merge",
+  "prop.source.unknown": "From another source ({code})",
+  "prop.intro":
+    "PowerGuesser proposes new detection parameters for this device. Nothing changes until you accept. The device keeps its sensors, entity IDs and energy total.",
+  "prop.score": "Validation-day score",
+  "prop.active": "Active version",
+  "prop.proposed": "Proposed version",
+  "prop.change": "Change",
+  "prop.score_note":
+    "Both versions were replayed on the validation days of the same learning run. This is a no-regression check, not measured accuracy.",
+  "prop.score_basis_unknown":
+    "Score basis: {code}. This is a consistency check, not measured accuracy.",
+  "prop.ev.heading": "What this update is based on",
+  "prop.ev.proposed_at": "Proposed",
+  "prop.ev.captures": "Captured runs used",
+  "prop.ev.merged": "Merged from",
+  "prop.ev.added": "Runs added",
+  "prop.validation_note":
+    "Validation against real plug measurements belongs to the active version and is not changed by this proposal.",
+  "prop.reversible":
+    'The previous version is kept. Restore it in the device options under "Restore an earlier parameter version".',
+  "prop.discard_hint":
+    "Discarding keeps the active version. A later learning run or capture can propose again.",
+  "prop.accept": "Accept update",
+  "prop.accept_pending": "Accepting\u2026",
+  "prop.discard": "Discard update",
+  "prop.discard_pending": "Discarding\u2026",
+
+  "chip.update_available": "Update available",
+  "toast.prop_accepted": "Update accepted for \u201C{name}\u201D.",
+  "toast.prop_discarded": "Update for \u201C{name}\u201D discarded.",
+  "banner.prop_stale":
+    "This update changed or is no longer available because a newer one replaced it. Reload the device, then try again.",
+  "banner.prop_stale_action": "Reload device",
+
+  "toast.occ_dismissed": "Run from {when} dismissed.",
+  "toast.occ_dismissed_low":
+    "Run from {when} dismissed. Runs are now below the recommended minimum, see the note under Recent runs.",
+  "toast.occ_restored": "Run restored.",
+  "banner.occ_stale":
+    "This run is no longer listed because the evidence was recomputed. Reload to see the current runs.",
+  "banner.occ_stale_action": "Reload runs",
+
+  // --- Phase 14: merge into a confirmed device (MRG-04, MRG-05, MRG-07) -----
+
+  "action.merge_device": "Merge into device…",
+  "chip.merge_pending": "Merge pending",
+  "chip.merge_returned": "Merge not applied",
+
+  "mrg.dev.open": "Add a candidate…",
+  "mrg.dev.title": "Add candidates to {name}",
+  "mrg.dev.body":
+    "PowerGuesser refits this device with the runs of the candidates you select and checks the result on held-out days. Nothing changes now: if the refit passes, it appears on this page as an update you can accept or discard. The selected candidates are hidden from Review while the merge is pending.",
+  "mrg.dev.field": "Candidates to add to this device",
+  "mrg.dev.none":
+    "No candidate can be added right now. Only switched candidates that are visible in Review and not already pending a merge can be added.",
+  "mrg.dev.replace_note":
+    "A merge is already pending for this device. Starting another one refits with all pending candidates and replaces the open proposal.",
+  "mrg.dev.cta": "Start merge",
+  "mrg.dev.cancel": "Cancel merge",
+  "mrg.dev.pending": "Starting merge…",
+
+  "mrg.cand.title": "Merge {name} into a device",
+  "mrg.cand.body":
+    "PowerGuesser refits the device you pick with this candidate's runs and checks the result on held-out days. Nothing changes now: if the refit passes, it appears on the device as an update you can accept or discard. This candidate is hidden from Review while the merge is pending. To combine candidates with each other, use Merge candidates instead.",
+  "mrg.cand.field": "Device",
+  "mrg.cand.none":
+    "No confirmed switched device is available. Confirm a candidate as a device first.",
+  "mrg.cand.none_selected": "Select a device.",
+  "mrg.cand.cta": "Start merge",
+  "mrg.cand.cancel": "Cancel merge",
+  "mrg.cand.pending": "Starting merge…",
+
+  "mrg.open_device": "Open device",
+  "toast.mrg_started":
+    "Merge started. \u201C{name}\u201D is hidden from Review until the result is ready.",
+  "toast.mrg_started_device":
+    "Merge of \u201C{name}\u201D into \u201C{device}\u201D started. Review the proposal on the device page.",
+  "banner.mrg_start_stale":
+    "A candidate or this device changed while you were choosing. Reload, then try again.",
+
+  "mrg.review_note.one":
+    "1 candidate is hidden while its merge into a device is pending. It returns here if the merge does not go ahead.",
+  "mrg.review_note.other":
+    "{n} candidates are hidden while their merge into a device is pending. They return here if the merge does not go ahead.",
+
+  "mrg.pend.heading": "Merge in progress",
+  "mrg.pend.body":
+    "PowerGuesser is refitting this device with the runs of the candidates below. This can take several minutes. Nothing about the device has changed. If the result passes the checks, it appears here as an update you can accept.",
+  "mrg.pend.list_label": "Candidates in this merge",
+  "mrg.pend.outcome_hint":
+    "If a check fails, the candidates return to Review with the reason.",
+
+  "prop.intro_merge":
+    "You asked to merge candidates into this device. PowerGuesser refitted it with their runs and proposes the result. Nothing changes until you accept. The candidates stay hidden from Review until then. The device keeps its sensors, entity IDs and energy total.",
+  "prop.score_note.merge_holdout":
+    "Both versions were replayed on the same {days} held-out days, which the refit never saw. This is a no-regression check, not measured accuracy.",
+  "prop.mrg.heading": "What this merge changes",
+  "prop.mrg.runs.one": "1 run",
+  "prop.mrg.runs.other": "{n} runs",
+  "prop.mrg.range": "{first} to {last}",
+  "prop.mrg.dup": "Already counted",
+  "prop.mrg.kept": "Current runs still claimed",
+  "prop.mrg.kept_value": "{x} of {y}",
+  "prop.mrg.cutoff": "Fitted on data before",
+  "prop.mrg.cutoff_note":
+    "The last {days} days were held out and never used to fit.",
+  "prop.mrg.checks":
+    "This update was only proposed because it passed the quality gate, the comparison with the current version on the same days, and the check that the device's current runs are still matched.",
+  "prop.mrg.plug_notice":
+    "The plug link may drop or change with this merge. Accepting ends the current plug validation session, as any new version does. Check the link afterwards.",
+  "prop.mrg.multimodal_notice":
+    "The runs being added look like two different modes. Merging them may blur this device's model. Check the score change before you accept.",
+  "prop.mrg.undo_hint":
+    "After you accept, you can undo this merge on this page while no newer version is active. The candidates then return to Review.",
+  "prop.mrg.discard_hint":
+    "Discarding returns the candidates to Review with the reason. The device stays as it is.",
+
+  "toast.mrg_accepted": "Merge accepted for \u201C{name}\u201D.",
+  "toast.mrg_discarded":
+    "Merge for \u201C{name}\u201D discarded. The candidates are back in Review.",
+
+  "mrg.undo.heading": "Last merge",
+  "mrg.undo.body": "Merged on {when}:",
+  "mrg.undo.body_nonames": "Merged on {when}.",
+  "mrg.undo.list_label": "Merged candidates",
+  "mrg.undo.hint":
+    "Undoing restores the version from before the merge, removes the merged names from this device and returns the candidates to Review. Sensors, entity IDs and the energy total stay.",
+  "mrg.undo.open": "Undo merge…",
+  "mrg.undo.blocked": "Newer versions exist; roll back those first, then undo the merge.",
+  "mrg.undo.title": "Undo the merge into \u201C{name}\u201D?",
+  "mrg.undo.dialog_body":
+    "This restores the parameter version from before the merge and removes the merged names from this device. The candidates return to Review. Nothing is deleted: versions, sensors, entity IDs, the energy total and the candidates' runs are kept. A later merge needs a new refit and a new proposal.",
+  "mrg.undo.cta": "Undo merge",
+  "mrg.undo.cancel": "Keep merge",
+  "mrg.undo.pending": "Undoing…",
+  "toast.mrg_undone":
+    "Merge undone for \u201C{name}\u201D. The candidates are back in Review.",
+  "banner.mrg_undo_stale":
+    "This merge can no longer be undone because the device changed. Reload the device to see its current state.",
+  "banner.mrg_undo_blocked":
+    "Newer versions exist; roll back those first, then undo the merge.",
+
+  "mrg.out.title": "Merge into \u201C{device}\u201D not applied",
+  "mrg.out.title_noname": "Merge not applied",
+  "mrg.out.scores": "Active {current}, refit {new}",
+  "mrg.out.reason.gate_failed":
+    "The refit did not pass the quality gate. The device was not changed.",
+  "mrg.out.reason.ab_failed":
+    "On the same held-out days the refit scored worse than the current version. The device was not changed.",
+  "mrg.out.reason.retention_failed":
+    "The refit would have stopped matching too many of the device's current runs. The device was not changed.",
+  "mrg.out.reason.refit_error":
+    "The refit failed with an error. The device was not changed. Try again later; the Home Assistant log has details.",
+  "mrg.out.reason.discarded":
+    "You discarded the proposed merge. The device was not changed.",
+  "mrg.out.reason.target_gone":
+    "The target device was retired, deleted or is no longer confirmed.",
+  "mrg.out.reason.run_dismissed":
+    "A run used by this merge was dismissed, so the proposal was withdrawn. Merge again to refit without it.",
+  "mrg.out.reason.undone":
+    "The merge into this device was undone. This candidate is back in Review.",
+  "mrg.out.reason.insufficient_data":
+    "There was not enough data before and during the held-out days to check the refit. The device was not changed. Try again when more days are recorded.",
+  "mrg.out.reason.unknown":
+    "Merge not applied ({code}). The device was not changed.",
 } as const;
 
 export type StringKey = keyof typeof en;

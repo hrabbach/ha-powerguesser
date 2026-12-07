@@ -112,6 +112,97 @@ def _format_score(value: Any) -> str:
         return str(value)
 
 
+# UI-SPEC S28/S31: the English-only lines of the merge {proposal} block (the
+# options flow stays en-only, like the existing {proposal} block). The notices
+# are shown only when the refit flagged them (D-12 display-only checks).
+PLUG_LINK_NOTICE_EN = (
+    "The plug link may drop or change with this merge. Accepting ends the "
+    "current plug validation session, as any new version does. Check the "
+    "link afterwards."
+)
+MULTIMODAL_NOTICE_EN = (
+    "The runs being added look like two different modes. Merging them may "
+    "blur this device's model. Check the score change before you accept."
+)
+
+# UI-SPEC S31 {merge_note}: the trailing rollback sentence shown while an
+# un-rolled merge version exists (a rollback past it undoes that merge).
+MERGE_NOTE_EN = (
+    "Restoring the version from before an accepted merge also undoes that "
+    "merge and returns its candidates to Review."
+)
+
+
+def _merge_preview_line(merge: Any) -> str:
+    """The S31 merge-preview sentence from a pending merge's payload (MRG-04).
+
+    ``Merge preview: {n} run(s) added ({first} to {last}), {m} already counted,
+    the device still claims {x} of {y} current runs.`` — the run dates are the
+    local ``%Y-%m-%d`` of the payload's ``added_first_ms``/``added_last_ms``;
+    the parenthesis is left out when either date is null.
+    """
+    if not isinstance(merge, Mapping):
+        return "Merge preview: unavailable"
+    try:
+        n = int(merge.get("n_added") or 0)
+    except (TypeError, ValueError):
+        n = 0
+    noun = "run" if n == 1 else "runs"
+    first_ms = merge.get("added_first_ms")
+    last_ms = merge.get("added_last_ms")
+    if first_ms is not None and last_ms is not None:
+        first = dt_util.as_local(
+            dt_util.utc_from_timestamp(int(first_ms) / 1000)
+        ).strftime("%Y-%m-%d")
+        last = dt_util.as_local(
+            dt_util.utc_from_timestamp(int(last_ms) / 1000)
+        ).strftime("%Y-%m-%d")
+        added = f"{n} {noun} added ({first} to {last})"
+    else:
+        added = f"{n} {noun} added"
+    already = merge.get("n_already_counted")
+    kept_x = merge.get("kept_x")
+    kept_y = merge.get("kept_y")
+    return (
+        f"Merge preview: {added}, {already} already counted, the device still "
+        f"claims {kept_x} of {kept_y} current runs."
+    )
+
+
+def _runs_available(evidence: Any, state: str) -> bool:
+    """True when the runs step has something to list (D-13, S24).
+
+    Only ready evidence with at least one current occurrence or one
+    attributable dismissed row offers the ``runs`` menu entry, so the device and
+    candidate menus never open a required selector with no option.
+    """
+    if state != "ready" or not isinstance(evidence, Mapping):
+        return False
+    return bool(evidence.get("occurrences") or evidence.get("dismissed"))
+
+
+def _run_option_label(row: Mapping[str, Any], *, dismissed: bool = False) -> str:
+    """One run's selector label: local time, duration and energy, or n/a (S24).
+
+    The same local-time/duration/energy formatting the evidence block uses,
+    without the step line, plus a fixed `` (dismissed)`` suffix for a
+    restorable row.
+    """
+    start_ms = row.get("start_ms")
+    when = (
+        dt_util.as_local(dt_util.utc_from_timestamp(int(start_ms) / 1000)).strftime(
+            "%a %Y-%m-%d %H:%M"
+        )
+        if start_ms is not None
+        else "n/a"
+    )
+    label = (
+        f"{when}, {review_actions.format_duration(row.get('dur_s'))}, "
+        f"{review_actions.format_energy_wh(row.get('energy_wh'))}"
+    )
+    return f"{label} (dismissed)" if dismissed else label
+
+
 def _as_iso_utc(value: Any) -> str | None:
     """Normalise a DateTimeSelector value to an ISO 8601 UTC string, or None."""
     if value is None or value == "":
@@ -318,6 +409,28 @@ class PowerGuesserOptionsFlow(OptionsFlow):
         self._device_uuid: str | None = None
         self._review_errors: dict[str, str] = {}
         self._capture_result: str = ""
+        # The proposed_at remembered when the device menu was shown, passed to the
+        # shared proposal guard as ``expect`` (PROP-01, D-03). None until a device
+        # menu render: a step reached without one passes "" and is refused stale.
+        self._proposal_expect: str | None = None
+        # Plan 14-01 (D-10): the target active version and the candidate tokens
+        # remembered when the device Merge form was shown, passed to
+        # review_actions.async_merge_device as ``expect_v`` and ``source_expects``.
+        # None/{} until a Merge render: a step reached without them refuses the
+        # merge (a stale expect_v, or an empty token for every candidate).
+        self._merge_expect_v: int | None = None
+        self._merge_source_tokens: dict[str, str] = {}
+        # Plan 14-04: the target active version remembered when the device menu
+        # was shown, passed to review_actions.async_undo_merge /
+        # async_rollback_version as ``expect_v`` (the value the user saw). None
+        # until a device menu render: a step reached without one passes -1 and
+        # is refused stale.
+        self._device_active_v: int | None = None
+        # Occurrence-dismissal state (D-13): the run selector's errors, the target
+        # the runs step acts on and the picked run key ("r:<start_ms>" / "d:<id>").
+        self._run_errors: dict[str, str] = {}
+        self._run_target: tuple[str, str] | None = None
+        self._run_pick: str | None = None
 
     def _get_grid_device_sensors(self) -> str:
         """Find power sensors on the grid meter's device as suggestions."""
@@ -1638,6 +1751,38 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             None,
         )
 
+    def _merge_pending_text(self, hub: Any, uuid: str | None) -> str:
+        """The S31 ``{merge_pending}`` line for the device menu (Plan 14-04).
+
+        Shown only while the device holds a pending-merge marker AND no merge
+        proposal is pending (once the proposal exists the {proposal} block shows
+        the preview instead) — the same rule as the panel's pending_merge read
+        model. The line is a leading blank line plus the markdown-escaped S31
+        sentence with the marker's names (``", "``-joined); "" otherwise, so the
+        block separates from ``{evidence}`` (which has no trailing newline).
+        """
+        if uuid is None:
+            return ""
+        devices = getattr(hub, "devices", None)
+        if devices is None:
+            return ""
+        marker = devices.pending_merge(uuid)
+        if not isinstance(marker, Mapping):
+            return ""
+        rec = devices.record(uuid)
+        pending = rec.get("pending_proposal") if isinstance(rec, Mapping) else None
+        if isinstance(pending, Mapping) and pending.get("source") == "merge":
+            return ""
+        names = ", ".join(
+            str(src.get("name"))
+            for src in marker.get("sources") or []
+            if isinstance(src, Mapping) and src.get("name")
+        )
+        return "\n\n" + _escape_markdown(
+            f"Merge pending: {names}. A refit is running; the result appears "
+            "as a proposed update."
+        )
+
     def _proposal_text(self, hub: Any, uuid: str) -> str:
         """The pending-proposal block of the device menu (D-09, D-10).
 
@@ -1659,6 +1804,17 @@ class PowerGuesserOptionsFlow(OptionsFlow):
                 n_runs = len(pending.get("capture_ids") or [])
                 noun = "run" if n_runs == 1 else "runs"
                 lines.append(f"Update available from your captures ({n_runs} captured {noun})")
+            elif pending.get("source") == "merge":
+                # Plan 14-04 (review L427@3fab1ca): a merge proposal's block
+                # starts with the S31 merge-preview line and never says the
+                # update comes from a learning run.
+                merge = pending.get("merge")
+                lines.append(_merge_preview_line(merge))
+                if isinstance(merge, Mapping):
+                    if merge.get("plug_link_at_risk"):
+                        lines.append(PLUG_LINK_NOTICE_EN)
+                    if merge.get("multimodal"):
+                        lines.append(MULTIMODAL_NOTICE_EN)
             else:
                 lines.append("Update available from a learning run")
             artefact = pending.get("artefact")
@@ -1737,17 +1893,57 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             self._review_errors = {"base": "candidate_gone"}
             return await self.async_step_review()
 
-        menu_opts: list[str] = []
-        if entry["update_available"]:
-            menu_opts.append("accept_update")
-        if entry["versions_count"] >= 2:
-            menu_opts.append("rollback")
-        if self._device_merge_sources(hub, self._device_uuid):
-            menu_opts.append("merge")
-        menu_opts.append("rename")
         evidence, state = review_actions.evidence_view(
             hub, dev_uuid=self._device_uuid
         )
+        # D-13: remember the target the runs step acts on; clear the remembered
+        # proposal token and re-read it from the record this render (D-03).
+        self._run_target = ("device", str(self._device_uuid or ""))
+        self._proposal_expect = None
+        if entry["update_available"]:
+            rec = hub.devices.record(self._device_uuid)
+            pending = rec.get("pending_proposal") if isinstance(rec, Mapping) else None
+            proposed_at = (
+                pending.get("proposed_at") if isinstance(pending, Mapping) else None
+            )
+            self._proposal_expect = (
+                proposed_at if isinstance(proposed_at, str) else None
+            )
+
+        menu_opts: list[str] = []
+        if entry["update_available"]:
+            menu_opts.append("accept_update")
+            # D-03: Discard sits right after Accept; both go through review_actions.
+            menu_opts.append("discard_update")
+        # Plan 14-04 (review L423@3fab1ca): offer the rollback only while at least
+        # one stored version can be selected — not the active one and not a
+        # rolled-back merge version (which the rollback step refuses server-side).
+        rec = hub.devices.record(self._device_uuid)
+        active_v = int((rec or {}).get("active_v") or 0)
+        self._device_active_v = active_v
+        selectable = [
+            v
+            for v in (
+                (rec.get("versions") if isinstance(rec, Mapping) else []) or []
+            )
+            if isinstance(v, Mapping)
+            and v.get("v") != active_v
+            and not (
+                isinstance(v.get("merge"), Mapping)
+                and v["merge"].get("rolled_back_at") is not None
+            )
+        ]
+        if selectable:
+            menu_opts.append("rollback")
+        if self._device_merge_sources(hub, self._device_uuid):
+            menu_opts.append("merge")
+        # D-15/D-16: undo is offered only while the merge is undoable.
+        undo_state = hub.devices.merge_undo_state(self._device_uuid)
+        if isinstance(undo_state, Mapping) and undo_state.get("state") == "available":
+            menu_opts.append("undo_merge")
+        menu_opts.append("rename")
+        if _runs_available(evidence, state):
+            menu_opts.append("runs")
         return self.async_show_menu(
             step_id="device",
             menu_options=menu_opts,
@@ -1763,6 +1959,9 @@ class PowerGuesserOptionsFlow(OptionsFlow):
                         hub, "device", str(self._device_uuid or "")
                     ),
                 ),
+                # S31: the merge-pending line while a marker exists and no merge
+                # proposal is pending, separated from the evidence block.
+                "merge_pending": self._merge_pending_text(hub, self._device_uuid),
                 # D-09/D-10 (Plan 09-06): where a pending update comes from, how
                 # it scored, which captures do not train and the replay evidence.
                 "proposal": self._proposal_text(hub, self._device_uuid),
@@ -1772,14 +1971,18 @@ class PowerGuesserOptionsFlow(OptionsFlow):
     async def async_step_rollback(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Restore an earlier stored parameter version (D-25).
+        """Restore an earlier stored parameter version (D-25, D-16, D-22).
 
-        Lists every stored version except the active one (so an undone
-        rollback can be redone) and re-activates the pick through
-        hub.devices.async_activate_version — the same path Accept uses. No
-        version is appended or removed, the uuid, unique_ids, entity_ids
-        and energy totals never change, and a pending proposal is left as it
-        is.
+        Lists every stored version that can be selected — not the active one and
+        not a rolled-back merge version (which the backend refuses, T-14-12) —
+        and routes the pick through ``review_actions.async_rollback_version``: a
+        rollback out of an active merge version IS the undo, and a rollback past
+        an un-rolled merge version implicitly undoes it (newest first) before the
+        chosen version is activated. When no version is selectable the step
+        returns to the device menu rather than render an empty selector (review
+        L423@3fab1ca). No version is appended or removed, the uuid, unique_ids,
+        entity_ids and energy totals never change, and a pending proposal is
+        left as it is.
         """
         hub = getattr(self.config_entry, "runtime_data", None)
         if hub is None or getattr(hub, "learning", None) is None:
@@ -1790,8 +1993,21 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             self._review_errors = {"base": "candidate_gone"}
             return await self.async_step_review()
         rec = hub.devices.record(self._device_uuid)
-        versions = [v for v in rec.get("versions") or [] if isinstance(v, dict)]
-        others = [v for v in versions if v.get("v") != rec.get("active_v")]
+        versions = [v for v in rec.get("versions") or [] if isinstance(v, Mapping)]
+        active_v = int(rec.get("active_v") or 0)
+        # Remember the active version this render showed the user (the expect).
+        self._device_active_v = active_v
+        others = [
+            v
+            for v in versions
+            if v.get("v") != active_v
+            and not (
+                isinstance(v.get("merge"), Mapping)
+                and v["merge"].get("rolled_back_at") is not None
+            )
+        ]
+        if not others:
+            return await self.async_step_device()
 
         errors: dict[str, str] = {}
         if user_input is not None:
@@ -1803,8 +2019,23 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             if not any(int(v.get("v") or 0) == target_v for v in others):
                 errors["base"] = "candidate_gone"
             else:
-                await hub.devices.async_activate_version(self._device_uuid, target_v)
-                return await self.async_step_review()
+                try:
+                    await review_actions.async_rollback_version(
+                        hub,
+                        self._device_uuid,
+                        target_v,
+                        expect_v=(
+                            self._device_active_v
+                            if isinstance(self._device_active_v, int)
+                            else -1
+                        ),
+                    )
+                except review_actions.ProposalStale:
+                    errors["base"] = "merge_stale"
+                except ValueError:
+                    errors["base"] = "candidate_gone"
+                else:
+                    return await self.async_step_review()
 
         options = [
             selector.SelectOptionDict(
@@ -1831,14 +2062,123 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             data_schema=schema,
             errors=errors,
             description_placeholders={
-                "candidate": _escape_markdown(hub.learning.candidate_label(entry))
+                "candidate": _escape_markdown(hub.learning.candidate_label(entry)),
+                # S31: the trailing merge note while an un-rolled merge version
+                # exists (a rollback past it undoes that merge).
+                "merge_note": self._rollback_merge_note(hub, self._device_uuid),
             },
         )
+
+    def _rollback_merge_note(self, hub: Any, uuid: str | None) -> str:
+        """The S31 ``{merge_note}`` for the rollback step (Plan 14-04).
+
+        The leading-blank-line sentence shown while the device has an un-rolled
+        merge version (a rollback past it undoes that merge); "" otherwise.
+        """
+        if uuid is None:
+            return ""
+        rec = hub.devices.record(uuid)
+        if not isinstance(rec, Mapping):
+            return ""
+        if not any(
+            isinstance(v, Mapping)
+            and isinstance(v.get("merge"), Mapping)
+            and v["merge"].get("rolled_back_at") is None
+            for v in rec.get("versions") or []
+        ):
+            return ""
+        return "\n\n" + _escape_markdown(MERGE_NOTE_EN)
+
+    async def async_step_undo_merge(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Undo the active merge version (D-15, D-16, S31).
+
+        A form with no fields: its description names the merge (the provenance
+        names) and the submit calls ``review_actions.async_undo_merge`` with the
+        active version remembered at the device menu render. A merge that can no
+        longer be undone (a newer version appeared) answers ``merge_undo_blocked``
+        and a device that changed answers ``merge_stale``; on success the flow
+        returns to Review (the candidates are visible again).
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        entry = self._device_entry(hub, self._device_uuid)
+        if entry is None:
+            self._review_errors = {"base": "candidate_gone"}
+            return await self.async_step_review()
+
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            try:
+                await review_actions.async_undo_merge(
+                    hub,
+                    self._device_uuid,
+                    expect_v=(
+                        self._device_active_v
+                        if isinstance(self._device_active_v, int)
+                        else -1
+                    ),
+                )
+            except review_actions.MergeUndoBlocked:
+                errors["base"] = "merge_undo_blocked"
+            except review_actions.ProposalStale:
+                errors["base"] = "merge_stale"
+            else:
+                return await self.async_step_review()
+
+        rec = hub.devices.record(self._device_uuid)
+        merged_names = self._merge_source_names(rec)
+        return self.async_show_form(
+            step_id="undo_merge",
+            data_schema=vol.Schema({}),
+            errors=errors,
+            description_placeholders={
+                "candidate": _escape_markdown(hub.learning.candidate_label(entry)),
+                "merged": _escape_markdown(merged_names),
+            },
+        )
+
+    @staticmethod
+    def _merge_source_names(rec: Any) -> str:
+        """The provenance source names of the record's ACTIVE merge version.
+
+        The undo step is reachable only while the active version is an un-rolled
+        merge version (merge_undo_state is available); otherwise "".
+        """
+        if not isinstance(rec, Mapping):
+            return ""
+        active_v = int(rec.get("active_v") or 0)
+        for entry in rec.get("versions") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            if int(entry.get("v") or 0) != active_v:
+                continue
+            merge = entry.get("merge")
+            if not isinstance(merge, Mapping):
+                return ""
+            return ", ".join(
+                str(src.get("name"))
+                for src in merge.get("sources") or []
+                if isinstance(src, Mapping) and src.get("name")
+            )
+        return ""
 
     async def async_step_accept_update(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Accept the pending proposal as a new parameter version (D-11)."""
+        """Accept the pending proposal through the shared backend (D-03, PROP-01).
+
+        The devices accept method is reached only through
+        ``review_actions.async_accept_proposal`` with the ``proposed_at`` the
+        device menu remembered as ``expect``: a proposal that was replaced,
+        accepted or discarded since the menu was shown is refused with
+        ``proposal_stale`` and nothing is applied. A missing remembered value
+        passes ``""``, which the shared guard refuses as stale (no unguarded
+        path).
+        """
         hub = getattr(self.config_entry, "runtime_data", None)
         if hub is None or getattr(hub, "learning", None) is None:
             return self.async_abort(reason="not_loaded")
@@ -1847,8 +2187,369 @@ class PowerGuesserOptionsFlow(OptionsFlow):
         if entry is None or not entry["update_available"]:
             self._review_errors = {"base": "candidate_gone"}
             return await self.async_step_review()
-        await hub.devices.async_accept_proposal(self._device_uuid)
+        try:
+            await review_actions.async_accept_proposal(
+                hub, self._device_uuid, expect=self._proposal_expect or ""
+            )
+        except review_actions.ProposalStale:
+            self._review_errors = {"base": "proposal_stale"}
+            return await self.async_step_review()
         return await self.async_step_review()
+
+    async def async_step_discard_update(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Discard the pending proposal through the shared backend (D-03, PROP-01).
+
+        Same remembered ``proposed_at`` guard as Accept: a stale proposal is
+        refused with ``proposal_stale`` and nothing is applied. Discard clears
+        the proposal without touching the versions, the active version, entity
+        ids or either energy total.
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        entry = self._device_entry(hub, self._device_uuid)
+        if entry is None or not entry["update_available"]:
+            self._review_errors = {"base": "candidate_gone"}
+            return await self.async_step_review()
+        try:
+            await review_actions.async_discard_proposal(
+                hub, self._device_uuid, expect=self._proposal_expect or ""
+            )
+        except review_actions.ProposalStale:
+            self._review_errors = {"base": "proposal_stale"}
+            return await self.async_step_review()
+        return await self.async_step_review()
+
+    # -- Occurrence dismissal in the options flow (D-13, DISM-01/04/05) --------
+
+    def _dismissed_note(self, evidence: Any) -> str:
+        """The runs step's ``{dismissed_note}`` (S24).
+
+        Empty when nothing is dismissed; otherwise two newlines and the same
+        English wording the panel's ``occ.*`` strings use — the dismissed
+        summary plus the below-minimum sentence when the backend flags it —
+        markdown-escaped as the existing proposal block is.
+        """
+        if not isinstance(evidence, Mapping):
+            return ""
+        rows = evidence.get("dismissed") or []
+        if not rows:
+            return ""
+        lines = [f"Dismissed runs ({len(rows)})"]
+        below = evidence.get("below_min")
+        if isinstance(below, Mapping) and below.get("n") is not None:
+            remaining = int(below.get("n") or 0)
+            minimum = int(below.get("min") or 0)
+            verb = "remains" if remaining == 1 else "remain"
+            lines.append(
+                f"Few runs left: {remaining} {verb} after dismissals, fewer than the "
+                f"{minimum} needed for dependable results. Restore runs or wait for more."
+            )
+        return "\n\n" + _escape_markdown("\n\n".join(lines))
+
+    def _run_options(self, evidence: Any) -> list[tuple[str, str]]:
+        """The runs selector's ``(key, label)`` list: current runs then dismissed rows (S24).
+
+        Current occurrences are keyed ``r:<start_ms>`` and dismissed rows
+        ``d:<tombstone id>``, so the picked key carries which action applies.
+        """
+        if not isinstance(evidence, Mapping):
+            return []
+        options: list[tuple[str, str]] = []
+        for occurrence in evidence.get("occurrences") or []:
+            if (
+                not isinstance(occurrence, Mapping)
+                or occurrence.get("start_ms") is None
+            ):
+                continue
+            options.append(
+                (f"r:{int(occurrence['start_ms'])}", _run_option_label(occurrence))
+            )
+        for row in evidence.get("dismissed") or []:
+            if not isinstance(row, Mapping) or row.get("id") is None:
+                continue
+            options.append((f"d:{row['id']}", _run_option_label(row, dismissed=True)))
+        return options
+
+    def _resolve_run_view(self, hub: Any) -> tuple[Any, str, Any]:
+        """``(evidence, state, cand)`` for ``self._run_target``, or ``(None, "gone", None)`` (D-13).
+
+        A candidate target is looked up in ``visible_candidates()`` (a
+        dismissed or replaced candidate resolves to nothing); a device target
+        must be a confirmed record. The same resolution ``review_actions``
+        uses, so the runs step and the actions agree on what still exists.
+        """
+        if self._run_target is None:
+            return None, "gone", None
+        kind, ident = self._run_target
+        if kind == "candidate":
+            cand = next(
+                (
+                    c
+                    for c in hub.learning.visible_candidates()
+                    if str(c.get("signature_id") or "") == ident
+                ),
+                None,
+            )
+            if cand is None:
+                return None, "gone", None
+            evidence, state = review_actions.evidence_view(hub, cand=cand)
+            return evidence, state, cand
+        if kind == "device":
+            rec = hub.devices.record(ident)
+            if rec is None or rec.get("status") != "confirmed":
+                return None, "gone", None
+            evidence, state = review_actions.evidence_view(hub, dev_uuid=ident)
+            return evidence, state, None
+        return None, "gone", None
+
+    def _run_target_label(self, hub: Any, cand: Any) -> str:
+        """The escaped ``{candidate}`` label for the runs step (S24)."""
+        if cand is not None:
+            return _escape_markdown(hub.learning.candidate_label(cand))
+        entry = self._device_entry(hub, self._device_uuid)
+        if entry is None:
+            return ""
+        return _escape_markdown(hub.learning.candidate_label(entry))
+
+    def _pick_start_ms(self) -> int | None:
+        """The selected current run's ``start_ms`` from ``self._run_pick``, or None."""
+        pick = self._run_pick or ""
+        if not pick.startswith("r:"):
+            return None
+        try:
+            return int(pick[2:])
+        except ValueError:
+            return None
+
+    def _pick_tombstone_id(self) -> str | None:
+        """The selected dismissed row's tombstone id from ``self._run_pick``, or None."""
+        pick = self._run_pick or ""
+        if not pick.startswith("d:"):
+            return None
+        return pick[2:] or None
+
+    async def _return_to_run_opener(self, hub: Any) -> ConfigFlowResult:
+        """Return to the menu that opened the runs step when it has nothing to list (D-13)."""
+        if self._run_target and self._run_target[0] == "candidate":
+            return await self.async_step_candidate()
+        return await self.async_step_device()
+
+    async def async_step_runs(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Dismiss or restore one run of the target (D-13, DISM-01, DISM-04).
+
+        Lists the target's current runs and its dismissed rows from the same
+        ``review_actions.evidence_view`` the menus read; the picked key is
+        remembered for the run action. A target that no longer resolves returns
+        to Review with ``candidate_gone``; an emptied selector returns to the
+        menu that opened it rather than rendering a required field with no
+        option.
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        evidence, state, cand = self._resolve_run_view(hub)
+        if evidence is None:
+            self._review_errors = {"base": "candidate_gone"}
+            return await self.async_step_review()
+
+        errors: dict[str, str] = {}
+        if self._run_errors:
+            errors = dict(self._run_errors)
+            self._run_errors.clear()
+
+        options = self._run_options(evidence)
+        if not options:
+            return await self._return_to_run_opener(hub)
+
+        if user_input is not None:
+            pick = str(user_input.get("run") or "")
+            if pick in {key for key, _ in options}:
+                self._run_pick = pick
+                return await self.async_step_run_action()
+            errors = {"base": "run_gone"}
+
+        schema = vol.Schema(
+            {
+                vol.Required("run"): selector.SelectSelector(
+                    selector.SelectSelectorConfig(
+                        options=[
+                            selector.SelectOptionDict(value=key, label=label)
+                            for key, label in options
+                        ],
+                        mode=selector.SelectSelectorMode.LIST,
+                    )
+                ),
+            }
+        )
+        return self.async_show_form(
+            step_id="runs",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "candidate": self._run_target_label(hub, cand),
+                "dismissed_note": self._dismissed_note(evidence),
+            },
+        )
+
+    async def async_step_run_action(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Offer Dismiss for a current run or Restore for a dismissed row (S24)."""
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        pick = self._run_pick or ""
+        if pick.startswith("r:"):
+            menu = ["dismiss_run"]
+        elif pick.startswith("d:"):
+            menu = ["restore_run"]
+        else:
+            self._run_errors = {"base": "run_gone"}
+            return await self.async_step_runs()
+        return self.async_show_menu(step_id="run_action", menu_options=menu)
+
+    async def async_step_dismiss_run(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Dismiss the picked run through the shared backend (D-13, DISM-01, DISM-05).
+
+        A vanished target returns to Review with ``candidate_gone``; a run the
+        backend refuses (evidence recomputed, or restored elsewhere) re-shows
+        the runs step with ``run_gone``; a plug-labelled run goes to the confirm
+        step. On success the flow returns to the runs step, or to Review when
+        the dismissal took the last run of a capture preview (D-23).
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        start_ms = self._pick_start_ms()
+        if start_ms is None or self._run_target is None:
+            self._run_errors = {"base": "run_gone"}
+            return await self.async_step_runs()
+        evidence, _state, _cand = self._resolve_run_view(hub)
+        if evidence is None:
+            self._review_errors = {"base": "candidate_gone"}
+            return await self.async_step_review()
+
+        kind, ident = self._run_target
+        try:
+            await review_actions.async_dismiss_occurrence(hub, kind, ident, start_ms)
+        except review_actions.PlugConfirmRequired:
+            return await self.async_step_dismiss_run_confirm()
+        except review_actions.OccurrenceGone:
+            self._run_errors = {"base": "run_gone"}
+            return await self.async_step_runs()
+        # Defensive: async_dismiss_occurrence never raises CandidateGone (only
+        # learning.async_record_decision does), so this clause is unreachable.
+        except CandidateGone:
+            self._review_errors = {"base": "candidate_gone"}
+            return await self.async_step_review()
+        return await self._after_run_change(hub)
+
+    async def async_step_dismiss_run_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The plug-labelled confirmation before dismissing measured ground truth (DISM-05, D-22).
+
+        The backend raises ``PlugConfirmRequired``; the step only supplies the
+        flag. Unticking ``confirm_plug_run`` stores nothing and re-shows the
+        step; ticking it runs the same coroutine with ``confirm_plug_run=True``.
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        start_ms = self._pick_start_ms()
+        if start_ms is None or self._run_target is None:
+            self._run_errors = {"base": "run_gone"}
+            return await self.async_step_runs()
+
+        if user_input is not None and bool(user_input.get("confirm_plug_run")):
+            kind, ident = self._run_target
+            try:
+                await review_actions.async_dismiss_occurrence(
+                    hub, kind, ident, start_ms, confirm_plug_run=True
+                )
+            # Defensive only: with confirm_plug_run=True the backend cannot raise
+            # PlugConfirmRequired, and async_dismiss_occurrence never raises
+            # CandidateGone (only learning.async_record_decision does).
+            except review_actions.PlugConfirmRequired:
+                return await self.async_step_dismiss_run_confirm()
+            except review_actions.OccurrenceGone:
+                self._run_errors = {"base": "run_gone"}
+                return await self.async_step_runs()
+            except CandidateGone:
+                self._review_errors = {"base": "candidate_gone"}
+                return await self.async_step_review()
+            return await self._after_run_change(hub)
+
+        schema = vol.Schema(
+            {vol.Required("confirm_plug_run", default=False): bool}
+        )
+        return self.async_show_form(
+            step_id="dismiss_run_confirm", data_schema=schema
+        )
+
+    async def async_step_restore_run(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Restore the picked dismissed run by its tombstone id (DISM-04).
+
+        An unknown or already-restored id re-shows the runs step with
+        ``run_gone`` and changes nothing.
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+
+        tombstone_id = self._pick_tombstone_id()
+        if tombstone_id is None:
+            self._run_errors = {"base": "run_gone"}
+            return await self.async_step_runs()
+        try:
+            await review_actions.async_restore_occurrence(hub, tombstone_id)
+        except review_actions.OccurrenceGone:
+            self._run_errors = {"base": "run_gone"}
+            return await self.async_step_runs()
+        evidence, state, _cand = self._resolve_run_view(hub)
+        if evidence is None or state != "ready":
+            # IN-01: the target's own menu, not the candidate Review list. A
+            # device target goes back to its device menu (which itself falls back
+            # to Review when the device is gone); a candidate keeps returning to
+            # Review (D-23: a fully-dismissed capture preview has left it).
+            if self._run_target and self._run_target[0] == "device":
+                return await self.async_step_device()
+            return await self.async_step_review()
+        return await self.async_step_runs()
+
+    async def _after_run_change(self, hub: Any) -> ConfigFlowResult:
+        """Return to the runs step after a change, or to Review when the target is gone (D-23).
+
+        A dismissal that takes the last run of a capture preview leaves Review
+        (no active clean capture remains to fit it), so the flow returns to the
+        review step with no error; a learned candidate or device keeps the runs
+        step, where a fully dismissed target still lists its restorable rows.
+        """
+        evidence, state, cand = self._resolve_run_view(hub)
+        if evidence is None or state != "ready":
+            # IN-01: a device target returns to its device menu; a candidate to
+            # Review (D-23). See async_step_restore_run for the same rule.
+            if self._run_target and self._run_target[0] == "device":
+                return await self.async_step_device()
+            return await self.async_step_review()
+        if cand is not None and str(cand.get("origin") or "") == "capture":
+            if not (evidence.get("occurrences") or []):
+                return await self.async_step_review()
+        return await self.async_step_runs()
 
     async def async_step_candidate(
         self, user_input: dict[str, Any] | None = None
@@ -1867,6 +2568,8 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             return await self.async_step_review()
 
         label = hub.learning.candidate_label(cand)
+        evidence, state = review_actions.evidence_view(hub, cand=cand)
+        self._run_target = ("candidate", str(self._candidate_id or ""))
         menu_opts = []
         # D-05 lifts the P4 D-22 restriction: a program or session candidate
         # gets the same Confirm action, subentry, UUID unique_id and
@@ -1878,7 +2581,8 @@ class PowerGuesserOptionsFlow(OptionsFlow):
         if len(visible) > 1:
             menu_opts.append("merge")
         menu_opts.append("dismiss")
-        evidence, state = review_actions.evidence_view(hub, cand=cand)
+        if _runs_available(evidence, state):
+            menu_opts.append("runs")
         return self.async_show_menu(
             step_id="candidate",
             menu_options=menu_opts,
@@ -2175,8 +2879,15 @@ class PowerGuesserOptionsFlow(OptionsFlow):
         ``device_<uuid>``, never the device itself or a retired device) and
         the visible unconfirmed switched candidates (signature ids, D-13,
         C3); each picked option maps to its signature id for the review
-        decision. After the merge the device menu offers Merge again only
-        while another source exists.
+        decision. Plan 14-01 (D-10): the render that lists the sources
+        remembers the target's active version and a candidate_token for every
+        candidate option, and the submit passes them as ``expect_v`` and
+        ``source_expects`` to ``review_actions.async_merge_device``, so a source
+        or target that changed since it was shown refuses the whole merge. The
+        options flow merges through the shared guarded backend; a device source
+        retires immediately (D-04) while candidate sources become one pending
+        merge that the refit turns into a proposal. After the merge the device
+        menu offers Merge again only while another source exists.
         """
         entry = self._device_entry(hub, self._device_uuid)
         if entry is None:
@@ -2190,10 +2901,22 @@ class PowerGuesserOptionsFlow(OptionsFlow):
 
         errors: dict[str, str] = {}
         if user_input is not None:
+            # D-10: use the tokens remembered at the listing render. A missing
+            # remembered value refuses the merge (a stale expect_v, an empty
+            # source token) rather than writing anything.
+            expect_v = self._merge_expect_v
             try:
                 await review_actions.async_merge_device(
-                    hub, self._device_uuid, user_input.get("sources")
+                    hub,
+                    self._device_uuid,
+                    user_input.get("sources"),
+                    expect_v=expect_v if isinstance(expect_v, int) else -1,
+                    source_expects=self._merge_source_tokens or {},
                 )
+            except review_actions.MergeUnsupported:
+                errors["base"] = "merge_unsupported"
+            except (review_actions.ProposalStale, review_actions.StaleCandidate):
+                errors["base"] = "candidate_gone"
             except review_actions.InvalidSource:
                 errors["base"] = "candidate_gone"
             except (CandidateGone, ValueError):
@@ -2201,6 +2924,22 @@ class PowerGuesserOptionsFlow(OptionsFlow):
                 return await self.async_step_review()
             else:
                 return await self.async_step_review()
+
+        # Remember the guard values for the submit (an error re-render refreshes
+        # them): the target active version and a token per candidate option.
+        visible = hub.learning.visible_candidates()
+        self._merge_expect_v = int((rec or {}).get("active_v") or 0)
+        self._merge_source_tokens = {}
+        for e in sources:
+            value = str(e.get("option_value") or e.get("signature_id") or "")
+            if value.startswith("device_"):
+                continue
+            cand = next(
+                (c for c in visible if c.get("signature_id") == value), None
+            )
+            self._merge_source_tokens[value] = (
+                review_actions.candidate_token(hub, cand) if cand is not None else ""
+            )
 
         options = [
             selector.SelectOptionDict(
@@ -2225,13 +2964,28 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             }
         )
         return self.async_show_form(
-            step_id="merge",
+            step_id="device_merge",
             data_schema=schema,
             errors=errors,
             description_placeholders={
                 "candidate": _escape_markdown(hub.learning.candidate_label(entry))
             },
         )
+
+    async def async_step_device_merge(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """The device Merge form's submit step (Plan 14-04, review L418@3fab1ca).
+
+        The device merge renders step_id ``device_merge`` so the candidate merge
+        form (step_id ``merge``) keeps its candidate-only text; HA routes the
+        submit of that form here. Delegates to ``_async_device_merge`` (the
+        Plan 14-01 tokens and the ``merge_unsupported`` mapping move with it).
+        """
+        hub = getattr(self.config_entry, "runtime_data", None)
+        if hub is None or getattr(hub, "learning", None) is None:
+            return self.async_abort(reason="not_loaded")
+        return await self._async_device_merge(hub, user_input)
 
     async def async_step_dismiss(
         self, user_input: dict[str, Any] | None = None

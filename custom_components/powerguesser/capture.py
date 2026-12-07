@@ -6,7 +6,8 @@ snapped capture record plus a read-time preview candidate for Review.
 """
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+import bisect
 import copy
 import functools
 import logging
@@ -49,6 +50,12 @@ from .engine.capture.similar import similar
 from .engine.capture.window import CaptureRefused
 from .engine.learning.artefact import SignatureArtefact
 from .engine.learning.identity import similar_dismissed
+from .engine.learning.tombstones import (
+    d07_tolerance_ms,
+    float_or_none,
+    int_or_zero,
+    same_run,
+)
 from .engine.trace import TRACE_BUCKETS, read_trace
 from .review_store import normalise_name, resolve_session_target
 
@@ -74,6 +81,23 @@ UNNAMED_CAPTURE_NAME = "Unnamed capture"
 # fallback for a nameless candidate.
 _EXAMPLE_LABEL_PLACEHOLDERS = (UNNAMED_CAPTURE_NAME, "Unknown")
 
+# CLEAN-05 (IN-04, D-17 (Phase 13, CLEAN-05)): the closed set of reasons a stored
+# holdout window can be refused. holdout_windows() skips the record and logs one
+# WARNING naming the reason; a still-open live record (window None) is skipped
+# before any check, unchanged.
+HOLDOUT_WINDOW_REASONS = (
+    "not_a_sequence",
+    "wrong_length",
+    "non_integer",
+    "out_of_range",
+    "end_before_start",
+)
+# The same year-2100 bound panel_api uses as TRACE_START_MAX_MS (capture.py does
+# not import panel_api): a stored window component must fit it so a hand-edited
+# huge int can never reach the worker's int64 holdout_exclusion_mask
+# (engine/capture/exclusion.py), where it would raise OverflowError.
+HOLDOUT_WINDOW_MAX_MS = 4_102_444_800_000
+
 
 def _example_number(
     features: Mapping[str, Any], result: Mapping[str, Any], key: str, result_key: str
@@ -88,6 +112,37 @@ def _match_key(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(unicodedata.normalize("NFC", value).split()).casefold()
+
+
+def holdout_window_problem(value: Any) -> tuple[int | None, int | None, str | None]:
+    """Validate one stored holdout window; return ``(start, end, None)`` or a reason.
+
+    A window is a list or tuple of exactly two ints (a bool is refused as
+    non_integer) with ``0 <= start`` and ``end <= HOLDOUT_WINDOW_MAX_MS`` and
+    ``end >= start``; a str or bytes is not_a_sequence. The checks run in the
+    order of :data:`HOLDOUT_WINDOW_REASONS`. A zero-length window (start == end)
+    is valid: the exclusion mask's half-open padded window
+    ``[start - pad, end + pad)`` handles it (engine/capture/exclusion.py). The
+    upper bound keeps a hand-edited huge int out of the worker's int64
+    ``holdout_exclusion_mask``, where it would raise OverflowError.
+    """
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        return None, None, HOLDOUT_WINDOW_REASONS[0]
+    if len(value) != 2:
+        return None, None, HOLDOUT_WINDOW_REASONS[1]
+    start, end = value[0], value[1]
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, int)
+        or not isinstance(end, int)
+    ):
+        return None, None, HOLDOUT_WINDOW_REASONS[2]
+    if start < 0 or end > HOLDOUT_WINDOW_MAX_MS:
+        return None, None, HOLDOUT_WINDOW_REASONS[3]
+    if end < start:
+        return None, None, HOLDOUT_WINDOW_REASONS[4]
+    return start, end, None
 
 
 class CaptureResnapped(Exception):
@@ -1552,6 +1607,70 @@ class CaptureManager:
 
         return await self.hass.async_add_executor_job(_job)
 
+    def _active_records(self) -> list[dict[str, Any]]:
+        """The records still active for learning, previews and LLM examples (DISM-02, D-04).
+
+        A record is dropped when its capture id is named by any tombstone, or when
+        its snapped run matches any tombstone by time (``same_run`` with the D-07
+        tolerance of the tombstone's step and the record's own grid). The time
+        match implements D-04's "excluded for every target": another target's
+        capture of the dismissed physical run, or one recorded after the dismissal,
+        is dropped even though the tombstone's ``capture_ids`` cannot name it. The
+        tombstone starts are sorted once and bisected per record (T-13-39).
+
+        Validation holdouts and the Capture tab read ``self._records`` directly
+        (DISM-06): only learning, previews and LLM examples go through here.
+        """
+        store = getattr(self.hub, "dismissals", None)
+        if store is None:
+            return self._records
+        tombstones = store.tombstones()
+        if not tombstones:
+            return self._records
+        dismissed_ids = store.dismissed_capture_ids()
+        starts = [int(t["start_ms"]) for t in tombstones]
+        # The tombstone step feeds the D-07 tolerance through the shared helper,
+        # never an inline ``int()``: a hand-edited store with a non-numeric
+        # ``step_ms`` must not raise ValueError here (review round 2, #7).
+        max_step = max(
+            (d07_tolerance_ms(t.get("step_ms"), 0) for t in tombstones), default=0
+        )
+        out: list[dict[str, Any]] = []
+        for record in self._records:
+            if str(record.get("capture_id")) in dismissed_ids:
+                continue
+            result = record.get("result")
+            if not isinstance(result, Mapping):
+                result = {}
+            rise = result.get("rise_ms")
+            if rise is None:
+                out.append(record)
+                continue
+            grid_s = result.get("grid_s")
+            # Reuse the shared tolerant coercion (review round 3, #1): a
+            # hand-edited store's non-numeric ``grid_s``/``rise_ms`` reads as 0
+            # here instead of raising ValueError from an inline cast.
+            grid_ms = int(round((float_or_none(grid_s) or 0.0) * 1000))
+            tol = d07_tolerance_ms(max_step, grid_ms)
+            rise_int = int_or_zero(rise)
+            lo = bisect.bisect_left(starts, rise_int - tol)
+            hi = bisect.bisect_right(starts, rise_int + tol)
+            matched = False
+            for index in range(lo, hi):
+                tomb = tombstones[index]
+                if same_run(
+                    rise,
+                    result.get("dur_s"),
+                    tomb.get("start_ms"),
+                    tomb.get("dur_s"),
+                    tol_ms=d07_tolerance_ms(tomb.get("step_ms"), grid_ms),
+                ):
+                    matched = True
+                    break
+            if not matched:
+                out.append(record)
+        return out
+
     def orphans(self) -> list[dict[str, Any]]:
         """Return records whose target no longer resolves (D-06)."""
         decisions = self.hub.learning.review.decisions
@@ -1562,10 +1681,28 @@ class CaptureManager:
         ]
 
     def captured_runs(self, target_kind: str, target_id: str) -> list[dict[str, Any]]:
-        """Return the snapped pair of every record resolving to a target (used by 08-07)."""
+        """Return the snapped pair of every active record resolving to a target (used by 08-07)."""
+        return self._captured_runs_for(target_kind, target_id, self._active_records())
+
+    def captured_runs_all(self, target_kind: str, target_id: str) -> list[dict[str, Any]]:
+        """The snapped pair of every *stored* record resolving to a target, dismissed included.
+
+        The unfiltered sibling of :meth:`captured_runs`, used only by the DISM-06
+        attribution path (``review_actions._dismissal_claims``): a tombstone that
+        dropped one of the target's captured runs must still be listed as
+        dismissed for that target even though ``_active_records`` (D-04) removed
+        the run from every learning, preview and read model. Iterating
+        ``self._records`` is what makes the captured-run attribution branch
+        reachable; a filtered list never contains the run being attributed.
+        """
+        return self._captured_runs_for(target_kind, target_id, self._records)
+
+    def _captured_runs_for(
+        self, target_kind: str, target_id: str, records: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         decisions = self.hub.learning.review.decisions
         out: list[dict[str, Any]] = []
-        for rec in self._records:
+        for rec in records:
             resolved = resolve_session_target(rec, decisions, self._device_lookup)
             if resolved is None or resolved != (target_kind, target_id):
                 continue
@@ -1599,7 +1736,7 @@ class CaptureManager:
         """
         decisions = self.hub.learning.review.decisions
         out: dict[str, list[dict[str, Any]]] = {}
-        for rec in self._records:
+        for rec in self._active_records():
             if rec.get("state") != "done":
                 continue
             result = rec.get("result")
@@ -1638,7 +1775,7 @@ class CaptureManager:
         """
         decisions = self.hub.learning.review.decisions
         counts = {"clean": 0, "not_clean": 0, "replay_checked": 0, "replay_claimed": 0}
-        for rec in self._records:
+        for rec in self._active_records():
             if rec.get("state") != "done":
                 continue
             resolved = resolve_session_target(rec, decisions, self._device_lookup)
@@ -1701,7 +1838,7 @@ class CaptureManager:
         """
         decisions = self.hub.learning.review.decisions
         anchors: list[dict[str, Any]] = []
-        for rec in self._records:
+        for rec in self._active_records():
             result = rec.get("result")
             if not isinstance(result, Mapping):
                 continue
@@ -1723,7 +1860,7 @@ class CaptureManager:
         """Return the preview-candidate signature ids the records resolve to."""
         decisions = self.hub.learning.review.decisions
         ids: set[str] = set()
-        for rec in self._records:
+        for rec in self._active_records():
             resolved = resolve_session_target(rec, decisions, self._device_lookup)
             if (
                 resolved is not None
@@ -1762,7 +1899,11 @@ class CaptureManager:
     # --- list / previews ------------------------------------------------
 
     def list_view(self, capture_id: str | None = None) -> list[dict[str, Any]]:
-        """Return the list_view entries, in created_at order (or the named one)."""
+        """Return the list_view entries, in created_at order (or the named one).
+
+        Reads every record (``self._records``): the Capture tab keeps a dismissed
+        capture visible and manageable, so only learning reads exclude it (DISM-06).
+        """
         records = sorted(self._records, key=lambda r: str(r.get("created_at") or ""))
         if capture_id is not None:
             records = [r for r in records if r.get("capture_id") == capture_id]
@@ -1905,7 +2046,7 @@ class CaptureManager:
         """
         decisions = self.hub.learning.review.decisions
         rows: list[dict[str, Any]] = []
-        for record in self._records:
+        for record in self._active_records():
             if record.get("state") != "done":
                 continue
             result = record.get("result")
@@ -2025,14 +2166,19 @@ class CaptureManager:
     def preview_candidates(self) -> list[dict[str, Any]]:
         """Derive the preview candidates from the capture records at read time.
 
-        Groups every record whose target resolves to a ``cap_`` candidate, fits
-        one preview per group from its clean examples, and decorates the artefact
-        dict for Review. Never stored, so delete/reassign/merge/dismiss can never
-        leave a stale preview (D-06).
+        Groups every active record whose target resolves to a ``cap_`` candidate,
+        fits one preview per group from its clean examples, and decorates the
+        artefact dict for Review. Never stored, so delete/reassign/merge/dismiss
+        can never leave a stale preview (D-06). ``_active_records`` drops a
+        dismissed capture (by id or by time), so a group whose every record is
+        dismissed yields no preview and leaves Review: **D-23** (owner 2026-12-06,
+        OD-2 option B) accepts this as a documented exception to DISM-04, with the
+        panel's 10-second Undo (restore by tombstone id) as the only restore path.
+        No fallback shell preview is built here.
         """
         decisions = self.hub.learning.review.decisions
         groups: dict[str, list[dict[str, Any]]] = {}
-        for rec in self._records:
+        for rec in self._active_records():
             resolved = resolve_session_target(rec, decisions, self._device_lookup)
             if resolved is None or resolved[0] != "candidate":
                 continue
@@ -2083,12 +2229,33 @@ class CaptureManager:
         return previews
 
     def holdout_windows(self) -> list[list[int]]:
-        """Return each record's holdout window as ``[start_ms, end_ms]``."""
-        return [
-            list(rec["holdout_window_ms"])
-            for rec in self._records
-            if rec.get("holdout_window_ms")
-        ]
+        """Return each record's valid holdout window as ``[start_ms, end_ms]``.
+
+        A record without a window (a live capture that is still recording or
+        resolving) contributes none. Every other window is validated by
+        :func:`holdout_window_problem`; an invalid one is skipped with a WARNING
+        naming the reason, so one corrupt record cannot crash validation (D-17
+        (Phase 13, CLEAN-05), T-13-01). Valid records still count, and the record
+        itself is never dropped or rewritten (that would lose a taught example).
+
+        Reads every record (``self._records``, not ``_active_records``): a
+        dismissed capture still protects its holdout window, so plug-holdout
+        validation never becomes cherry-pickable by a dismissal (DISM-06).
+        """
+        windows: list[list[int]] = []
+        for rec in self._records:
+            if not rec.get("holdout_window_ms"):
+                continue
+            start, end, reason = holdout_window_problem(rec["holdout_window_ms"])
+            if reason is not None:
+                _LOGGER.warning(
+                    "Ignoring capture %s: holdout window refused (%s)",
+                    rec.get("capture_id"),
+                    reason,
+                )
+                continue
+            windows.append([start, end])
+        return windows
 
 
 def _iso_to_ms(value: Any) -> int | None:

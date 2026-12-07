@@ -352,15 +352,26 @@ async def test_cancel_is_idempotent_and_discards_late_result(
     assert _stored_captures(hass_storage) == before
 
     # Cancel while resolving: the in-flight resolution writes nothing.
+    #
+    # The executor-thread handshakes must not use asyncio.sleep for polling:
+    # under the freezer the loop clock does not advance, so a sleep scheduled
+    # at frozen-now + 10ms never fires and the test hangs whenever the
+    # executor thread is slow enough that the first is_set() check misses
+    # (CI stalls of 2026-11/12, always under load). call_soon_threadsafe is
+    # callback-driven and immune to the frozen clock.
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
     release = threading.Event()
-    started = threading.Event()
     real_snap = __import__(
         "custom_components.powerguesser.engine.capture.snap", fromlist=["snap_run"]
     ).snap_run
 
     def _blocking_snap(*a: Any, **k: Any) -> dict[str, Any]:
-        started.set()
-        release.wait(timeout=5)
+        loop.call_soon_threadsafe(started.set)
+        # Self-release as a safety net only; the test sets release right after
+        # the cancel. Generous, because everything between started and release
+        # (service call, Store save) runs on a possibly loaded CI host.
+        release.wait(timeout=30)
         return real_snap(*a, **k)
 
     monkeypatch.setattr(
@@ -372,11 +383,7 @@ async def test_cancel_is_idempotent_and_discards_late_result(
 
     freezer.tick(timedelta(seconds=90))
     async_fire_time_changed(hass, dt_util.utcnow())
-    for _ in range(200):
-        if started.is_set():
-            break
-        await asyncio.sleep(0.01)
-    assert started.is_set()
+    await started.wait()
 
     assert await _cancel(hass, cap2) == {"capture_id": cap2, "state": "cancelled"}
     release.set()

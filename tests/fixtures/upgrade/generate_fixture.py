@@ -25,6 +25,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -161,6 +162,30 @@ def _has_captures(hass: HomeAssistant) -> bool:
         return False
 
 
+def _widened_proposal(active: Mapping[str, Any], gate_basis: str) -> dict[str, Any]:
+    """The active artefact with one state's rise box 50 W wider, plus the gate.
+
+    The D-17 gate is attached to the artefact (the shape Plan 05-06 reads), so
+    the proposal is a plausible learning-run one; widening the box makes it
+    differ from the active version so it is a genuine new proposal.
+    """
+    proposed = json.loads(json.dumps(active))
+    states = proposed.get("states") or []
+    if states:
+        box = dict(states[0].get("rise_w") or {})
+        hi = box.get("hi")
+        if isinstance(hi, (int, float)):
+            box["hi"] = hi + 50.0
+        states[0]["rise_w"] = box
+    proposed["proposal_gate"] = {
+        "passed": True,
+        "active_S": 0.5,
+        "proposed_S": 0.5,
+        "basis": gate_basis,
+    }
+    return proposed
+
+
 async def _force_saves(hass: HomeAssistant, entry: Any) -> None:
     """Flush every store this tag keeps (delayed saves included)."""
     hub = entry.runtime_data
@@ -281,6 +306,29 @@ async def test_generate_upgrade_fixture(
     entry.runtime_data.devices.raise_energy_floor(dev_uuid, 1234.5)
     await hass.async_block_till_done()
     assert float(hass.states.get(energy_eid).state) > 0.0
+
+    # 7b. A pending learning-run proposal (D-11). The proposal surface arrives
+    #     with 0.4.0; the hasattr guard keeps the older trees regenerating the
+    #     same stores byte-for-byte. The proposed artefact is the confirmed
+    #     device's active one with its rise box widened, plus the D-17 gate; no
+    #     ``source`` is given, so the proposal keeps exactly the LLM path's five
+    #     keys. GATE_BASIS is imported inside the guard so the module imports stay
+    #     what every older tag already satisfies.
+    devices = entry.runtime_data.devices
+    if hasattr(devices, "async_set_proposal"):
+        from custom_components.powerguesser.engine.learning.score import (
+            GATE_BASIS,
+        )
+
+        active = devices.record(dev_uuid)["versions"][0]["artefact"]
+        await devices.async_set_proposal(
+            dev_uuid,
+            _widened_proposal(active, GATE_BASIS),
+            run_id="fixture-run",
+            proposed_at=FROZEN.isoformat(),
+            trained_at=FROZEN.isoformat(),
+        )
+        await hass.async_block_till_done()
 
     # 8. Captures (0.2.3 and later): one finished window capture over a kettle
     #    run, then one live capture left recording.

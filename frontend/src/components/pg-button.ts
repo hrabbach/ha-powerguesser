@@ -23,6 +23,22 @@ export class PgButton extends LitElement {
     icon: { type: String },
     disabled: { type: Boolean },
     type: { type: String },
+    // `focus="inset"` is a reflected attribute exposed on the `focusMode`
+    // property (a reactive property named `focus` would shadow HTMLElement's
+    // `focus()` method). Consumers set the attribute: `focus="inset"`.
+    focusMode: { type: String, attribute: "focus", reflect: true },
+    // A disclosure button forwards its state to the inner `<button>`: the host
+    // attribute alone would leave the real control with no aria-expanded /
+    // aria-controls (UI-SPEC S21). The properties cannot be named `ariaExpanded`
+    // / `ariaControls`: those collide with ARIAMixin on HTMLElement.
+    ariaExpandedState: { type: String, attribute: "aria-expanded" },
+    ariaControlsId: { type: String, attribute: "aria-controls" },
+    // An optional accessible description (UI-SPEC item 52). When set, the button
+    // renders it as a visible Label line directly under the inner `<button>`
+    // (inside this shadow root) and points the button's `aria-describedby` at it.
+    // An `aria-describedby` IDREF on the host cannot reach a sentence in a
+    // consumer's shadow root, so the line and the reference live together here.
+    description: { type: String },
   };
 
   declare variant: ButtonVariant;
@@ -31,6 +47,10 @@ export class PgButton extends LitElement {
   declare icon: IconName;
   declare disabled: boolean;
   declare type: string;
+  declare focusMode: "inset" | null;
+  declare ariaExpandedState: string | null;
+  declare ariaControlsId: string | null;
+  declare description: string;
 
   static styles = [
     tokens,
@@ -100,6 +120,14 @@ export class PgButton extends LitElement {
         height: 24px;
       }
 
+      /* focus="inset" draws the same 2 px focus ring inside the button (UI-SPEC
+         Component Inventory): the ring belongs to the inner .btn in the shadow
+         DOM, so a full-width footer button's ring is never clipped by its tile or
+         row. The selector matches the host attribute set by the consumer. */
+      :host([focus="inset"]) .btn:focus-visible {
+        outline-offset: -4px;
+      }
+
       /* The disabled fill beats these on specificity, so exclude it here too, as
          the filled rules below already do (review !24). */
       .btn.outlined:hover:not([aria-disabled="true"]),
@@ -123,6 +151,12 @@ export class PgButton extends LitElement {
         cursor: not-allowed;
       }
 
+      .description {
+        margin: 4px 0 0;
+        color: var(--pg-text-2);
+        overflow-wrap: anywhere;
+      }
+
       @media (prefers-reduced-motion: reduce) {
         .btn {
           transition: none;
@@ -138,20 +172,33 @@ export class PgButton extends LitElement {
     }
   }
 
+  /** True only for a non-empty description: an unset or empty one renders no
+   *  element and no `aria-describedby` attribute. */
+  private _hasDescription(): boolean {
+    return this.description !== undefined && this.description !== "";
+  }
+
   protected render() {
     const variant = this.variant ?? "text";
+    const descId = "pg-button-description";
     return html`
       <button
         class="btn ${variant}"
         type=${this.type ?? "button"}
         aria-label=${this.ariaLabel || nothing}
         aria-disabled=${this.disabled ? "true" : nothing}
+        aria-expanded=${this.ariaExpandedState || nothing}
+        aria-controls=${this.ariaControlsId || nothing}
+        aria-describedby=${this._hasDescription() ? descId : nothing}
         @click=${this._onClick}
       >
         ${this.icon ? html`<pg-icon icon=${this.icon}></pg-icon>` : nothing}
         ${this.label ? html`<span class="text">${this.label}</span>` : nothing}
         <slot></slot>
       </button>
+      ${this._hasDescription()
+        ? html`<p class="description pg-label" id=${descId}>${this.description}</p>`
+        : nothing}
     `;
   }
 }

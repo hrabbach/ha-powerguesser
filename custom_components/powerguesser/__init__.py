@@ -50,6 +50,7 @@ from .const import (
     SIGNAL_PREFS_UPDATED,
 )
 from .devices import DeviceRuntime, async_remove_device_data
+from .dismissals import DismissalStore, async_remove_dismissal_data
 from .energy_prefs import async_ensure_prefs_listener
 from .engine.buffer import BufferDB, remove_buffer_files
 from .hub import PowerGuesserHub
@@ -356,6 +357,11 @@ async def async_setup_entry(
     hub.devices = DeviceRuntime(hass, entry, hub)
     await hub.devices.async_load()
     await hub.async_start()
+    # Occurrence-dismissal tombstones load before the supervisor and the capture
+    # manager: both read them (the read side filters evidence, Plan 05's worker
+    # excludes rows), so the list must exist before either runs.
+    hub.dismissals = DismissalStore(hass)
+    await hub.dismissals.async_load()
     supervisor = LearningSupervisor(hass, entry, hub)
     await supervisor.async_start()
     hub.learning = supervisor
@@ -438,6 +444,7 @@ async def async_remove_entry(
 ) -> None:
     """Remove a PowerGuesser config entry, delete buffer files, and remove profile store."""
     await async_remove_learning_data(hass)
+    await async_remove_dismissal_data(hass)
     await async_remove_capture_data(hass)
     await async_remove_validation_data(hass)
     await async_remove_device_data(hass)

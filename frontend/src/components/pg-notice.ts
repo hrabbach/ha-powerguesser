@@ -43,9 +43,12 @@ export class PgNotice extends LitElement {
   ];
 
   protected render() {
+    // `label` is the single-line default; slotted light-DOM children let a
+    // caller render a multi-line notice (the S30 outcome) with its own type
+    // roles. A caller that sets only `label` renders exactly as before.
     return html`<div class="notice" role="note">
       <pg-icon icon="information-outline"></pg-icon>
-      <span class="pg-body">${this.label}</span>
+      <span class="pg-body">${this.label}<slot></slot></span>
     </div>`;
   }
 }

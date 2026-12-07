@@ -27,6 +27,7 @@ import {
   thinTicks,
   tracePoints,
   traceSpan,
+  visibleLoadedStarts,
   yDomain,
   yTicks,
   zoomEnd,
@@ -374,4 +375,18 @@ test("dayLineMask keeps the first tick and midnights, dropping a crowded first l
   const narrow = dayLineMask(ticks, "UTC", 7 * day, 238);
   assert.equal(narrow[0], false);
   assert.equal(narrow[1], true);
+});
+
+test("visibleLoadedStarts keeps the loaded order and drops starts no longer current", () => {
+  // S18: a dismissed run leaves the current starts but stays in the cache.
+  assert.deepEqual(visibleLoadedStarts([1, 2, 3], [1, 3]), [1, 3]);
+  // The loaded order wins, not the current order.
+  assert.deepEqual(visibleLoadedStarts([1, 2, 3], [3, 1]), [1, 3]);
+  assert.deepEqual(visibleLoadedStarts([1, 2, 3], []), []);
+  assert.deepEqual(visibleLoadedStarts([], [1, 2]), []);
+});
+
+test("a start that returns to the current list returns to the result (Undo/Restore)", () => {
+  assert.deepEqual(visibleLoadedStarts([10, 20], [20]), [20]);
+  assert.deepEqual(visibleLoadedStarts([10, 20], [10, 20]), [10, 20]);
 });

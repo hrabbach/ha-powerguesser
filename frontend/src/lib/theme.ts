@@ -178,7 +178,8 @@ export interface Pair {
   bg: keyof Colors;
   /** The minimum the UI-SPEC states for this pair. */
   min: number;
-  /** True for a Phase 11 row, which the UI-SPEC also gates over the custom primaries. */
+  /** True for a Phase 11 or Phase 13 row, which the UI-SPEC also gates over the
+   *  custom primaries `#ff9800` and `#9c27b0` (not only the default HA theme). */
   custom?: boolean;
 }
 
@@ -216,4 +217,20 @@ export const PAIRS: Pair[] = [
   { label: "chart-axis on surface", fg: "chartAxis", bg: "surface", min: 3, custom: true },
   { label: "chart-label on surface", fg: "chartLabel", bg: "surface", min: 4.5, custom: true },
   { label: "chart-label on bg", fg: "chartLabel", bg: "bg", min: 4.5, custom: true },
+  // Phase 13 rows (UI-SPEC 13 "Required contrast", the 11-row Phase 13 table).
+  // Each is its own labelled row even where an older row already holds the same
+  // colours without the flag (text-2 on surface, accent on surface, on-accent on
+  // accent, on-danger on danger), so the pair is gated over the custom primaries
+  // too and no table row escapes the custom check.
+  { label: "update chip accent on surface", fg: "accent", bg: "surface", min: 3, custom: true },
+  { label: "update chip accent on hover", fg: "accent", bg: "hover", min: 3, custom: true },
+  { label: "update chip accent on selected", fg: "accent", bg: "selected", min: 3, custom: true },
+  { label: "update chip accent on chip", fg: "accent", bg: "chip", min: 3, custom: true },
+  { label: "update chip label on chip", fg: "text", bg: "chip", min: 4.5, custom: true },
+  { label: "text button accent on surface", fg: "accent", bg: "surface", min: 4.5, custom: true },
+  { label: "text button accent on hover", fg: "accent", bg: "hover", min: 4.5, custom: true },
+  { label: "provenance text-2 on surface", fg: "text2", bg: "surface", min: 4.5, custom: true },
+  { label: "notice text on chip", fg: "text", bg: "chip", min: 4.5, custom: true },
+  { label: "on-accent on accent (accept update)", fg: "onAccent", bg: "accent", min: 4.5, custom: true },
+  { label: "on-danger on danger (dialog cta)", fg: "onDanger", bg: "danger", min: 4.5, custom: true },
 ];

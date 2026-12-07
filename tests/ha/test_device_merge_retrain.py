@@ -30,7 +30,11 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
-from custom_components.powerguesser.const import DOMAIN
+from custom_components.powerguesser import review_actions
+from custom_components.powerguesser.const import (
+    CANDIDATE_DECORATION_KEYS,
+    DOMAIN,
+)
 from tests.conftest import (
     async_confirm_candidate,
     async_open_options_step,
@@ -176,7 +180,7 @@ async def _merge_devices(
         res_dev["flow_id"], {"next_step_id": "merge"}
     )
     assert res_merge["type"] is FlowResultType.FORM
-    assert res_merge["step_id"] == "merge"
+    assert res_merge["step_id"] == "device_merge"
     return await hass.config_entries.options.async_configure(
         res_merge["flow_id"], {"sources": [f"device_{source_uuid}"]}
     )
@@ -800,7 +804,7 @@ async def test_delete_retired_device_removes_record_no_candidate(
 # retrains it locally over the union of both signatures' episodes (D-13) -----
 
 
-async def test_merge_candidate_into_device_runs_union_refit(
+async def test_merge_candidate_into_device_holds_a_marker_not_a_version(
     recorder_mock: Any,
     hass: HomeAssistant,
     energy_manager: EnergyManager,
@@ -810,17 +814,16 @@ async def test_merge_candidate_into_device_runs_union_refit(
     aioclient_mock: Any,
     inprocess_worker: Any,
 ) -> None:
-    """Merging a duplicate kettle candidate into the confirmed Kettle device
-    records the merge, stores the candidate's artefact as an alias, runs the
-    union retrain in the worker, and — accepted — appends version 2 with
-    source "union": unique_ids, entity ids and energy totals never move."""
+    """Merging a duplicate kettle candidate into the confirmed Kettle device records
+    ONE pending-merge marker and nothing else (D-01): the device's versions, active
+    version, aliases, alias artefacts and energy total are byte-identical before
+    Accept. The refit turns the marker into a source "merge" proposal; only Accept
+    writes the merge version, the alias and the Review decision (MRG-05)."""
     from tests.conftest import async_fill_synth_buffer
     from tests.fixtures.learning.synth import SynthSpec
 
     cand_main = make_switched_candidate("sig-kettle-2k", "Kettle", rise_w=2000.0)
-    # Narrow, fitted-style boxes (a subset of what the union refit will fit),
-    # so the union version claims a superset of the current validation
-    # episodes and the keep-or-reject rule deterministically accepts it.
+    # Narrow, fitted-style boxes so the refit re-fits around the same runs.
     st = cand_main["states"][0]
     tight_rise = {"lo": 1950.0, "p50": 2000.0, "hi": 2050.0}
     st["rise_w"] = dict(tight_rise)
@@ -852,63 +855,60 @@ async def test_merge_candidate_into_device_runs_union_refit(
     devices = entry.runtime_data.devices
     sup = entry.runtime_data.learning
 
-    # The device runs once so the energy total is non-trivial before the merge.
     await _load_on(hass, freezer, 2500)
     await _load_off(hass, freezer)
     ent_reg = er.async_get(hass)
-    power_eid = ent_reg.async_get_entity_id(
-        "sensor", DOMAIN, f"{entry.entry_id}_{dev_uuid}_power"
-    )
     energy_eid = ent_reg.async_get_entity_id(
         "sensor", DOMAIN, f"{entry.entry_id}_{dev_uuid}_energy"
     )
     energy_before = _energy_kwh(hass, energy_eid)
     assert energy_before > 0.0
-    ids_before = _device_ids(hass, entry, dev_uuid)
-    versions_before = len(devices.record(dev_uuid)["versions"])
+    rec_before = copy.deepcopy(devices.record(dev_uuid))
 
     # Merge the unconfirmed candidate into the device through the Review flow.
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "merge" in res_dev["menu_options"]
-    res_merge = await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "merge"}
-    )
-    assert res_merge["type"] is FlowResultType.FORM
-    assert res_merge["step_id"] == "merge"
-    res_after = await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": ["sig-kettle-2150"]}
-    )
+    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
     assert res_after["type"] is FlowResultType.FORM
     assert res_after["step_id"] == "review"
 
-    # The union retrain ran in the background worker and completed.
+    # D-01: nothing but the marker moved.
+    rec = devices.record(dev_uuid)
+    assert rec["versions"] == rec_before["versions"]
+    assert rec["active_v"] == rec_before["active_v"]
+    assert rec["aliases"] == rec_before["aliases"]
+    assert rec["alias_artefacts"] == rec_before["alias_artefacts"]
+    marker = devices.pending_merge(dev_uuid)
+    assert marker is not None
+    assert marker["base_v"] == rec_before["active_v"]
+    assert [s["signature_id"] for s in marker["sources"]] == ["sig-kettle-2150"]
+
+    # The refit runs and turns the marker into a source "merge" proposal.
     assert sup.run_task is not None
     await sup.run_task
+    await hass.async_block_till_done()
+    rec = devices.record(dev_uuid)
+    assert rec["pending_refit"] is False
+    assert rec["versions"] == rec_before["versions"]  # still unchanged
+    assert rec["pending_proposal"] is not None
+    assert rec["pending_proposal"]["source"] == "merge"
+    assert devices.pending_merge(dev_uuid) is not None
+    assert _energy_kwh(hass, energy_eid) == pytest.approx(energy_before, abs=1e-6)
 
-    # The merge decision is recorded; the alias carries the candidate artefact.
+    # Accept writes the merge version, the alias and the Review decision.
+    proposed_at = rec["pending_proposal"]["proposed_at"]
+    await review_actions.async_accept_proposal(
+        entry.runtime_data, dev_uuid, expect=proposed_at
+    )
+    rec = devices.record(dev_uuid)
+    assert rec["active_v"] == rec_before["active_v"] + 1
+    version = next(v for v in rec["versions"] if v["v"] == rec["active_v"])
+    assert version["source"] == "merge"
+    assert "sig-kettle-2150" in rec["aliases"]
+    assert "sig-kettle-2150" in rec["alias_artefacts"]
+    assert devices.pending_merge(dev_uuid) is None
+    assert rec["pending_proposal"] is None
     decisions = sup.review.decisions
     assert decisions["sig-kettle-2150"]["status"] == "merged"
     assert decisions["sig-kettle-2150"]["merged_into"] == "sig-kettle-2k"
-    rec = devices.record(dev_uuid)
-    assert "sig-kettle-2150" in rec["aliases"]
-    alias_art = rec["alias_artefacts"]["sig-kettle-2150"]
-    assert alias_art["signature_id"] == "sig-kettle-2150"
-    assert alias_art["states"][0]["rise_w"]["p50"] == pytest.approx(2150.0)
-
-    # An accepted union version became active; identity and counters untouched.
-    assert rec["pending_refit"] is False
-    assert rec["last_refit"]["accepted"] is True
-    assert rec["last_refit"]["new_S"] >= rec["last_refit"]["current_S"]
-    assert len(rec["versions"]) == versions_before + 1
-    union_v = rec["versions"][-1]
-    assert union_v["source"] == "union"
-    assert union_v["v"] == rec["active_v"]
-    assert union_v["artefact"]["provenance"]["source"] == "union"
-    assert union_v["artefact"]["signature_id"] == "sig-kettle-2k"
-    assert _device_ids(hass, entry, dev_uuid) == ids_before
-    assert _energy_kwh(hass, energy_eid) == pytest.approx(energy_before, abs=1e-6)
-    assert _state(hass, power_eid).state != "unavailable"
 
 
 async def test_confirmed_target_merge_sources_include_unconfirmed_switched(
@@ -1072,7 +1072,7 @@ async def _merge_candidate_via_flow(
         res_dev["flow_id"], {"next_step_id": "merge"}
     )
     assert res_merge["type"] is FlowResultType.FORM
-    assert res_merge["step_id"] == "merge"
+    assert res_merge["step_id"] == "device_merge"
     return await hass.config_entries.options.async_configure(
         res_merge["flow_id"], {"sources": [source_sig]}
     )
@@ -1088,13 +1088,15 @@ async def test_refit_waits_for_running_learning(
     aioclient_mock: Any,
     inprocess_worker: Any,
 ) -> None:
-    """Merging while a learning run is in progress records pending_refit and
-    starts the retrain exactly once when the run ends (D-13, T-04-25)."""
+    """Merging while a learning run is in progress records pending_refit and the
+    marker, starts the retrain exactly once when the run ends, and that retrain
+    produces a source "merge" proposal rather than a new version (D-01, T-04-25)."""
     entry, dev_uuid = await _setup_device_with_candidate(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
     sup = entry.runtime_data.learning
     devices = entry.runtime_data.devices
+    versions_before = copy.deepcopy(devices.record(dev_uuid)["versions"])
 
     started = asyncio.Event()
     release = asyncio.Event()
@@ -1113,25 +1115,28 @@ async def test_refit_waits_for_running_learning(
     assert learn_task is not None
     await started.wait()
 
-    # Merge while the run is held: queued as pending, no refit starts.
+    # Merge while the run is held: queued as pending, the marker written, no refit.
     res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
     assert res_after["type"] is FlowResultType.FORM
     rec = devices.record(dev_uuid)
     assert rec["pending_refit"] is True
     assert rec["last_refit"] is None
+    assert rec["versions"] == versions_before
+    assert devices.pending_merge(dev_uuid) is not None
     assert sup.run_task is learn_task
 
     release.set()
     await learn_task
 
-    # The queued retrain now ran once and cleared the pending flag.
+    # The queued retrain now ran once, cleared the flag and proposed the merge.
     refit_task = sup.run_task
     assert refit_task is not None and refit_task is not learn_task
     await refit_task
     rec = devices.record(dev_uuid)
     assert rec["pending_refit"] is False
-    assert rec["last_refit"]["accepted"] is True
-    assert len(rec["versions"]) == 2
+    assert rec["pending_proposal"] is not None
+    assert rec["pending_proposal"]["source"] == "merge"
+    assert len(rec["versions"]) == len(versions_before)
 
 
 async def test_learn_refused_during_refit(
@@ -1163,9 +1168,8 @@ async def test_learn_refused_during_refit(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _held)
 
-    await sup.async_record_decision(
-        "merge", "sig-kettle-2k", sources=["sig-kettle-2150"]
-    )
+    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
+    assert res_after["type"] is FlowResultType.FORM
     await started.wait()
     assert sup.coordinator.data["running_job"] == "refit"
 
@@ -1176,7 +1180,8 @@ async def test_learn_refused_during_refit(
     await sup.run_task
     rec = entry.runtime_data.devices.record(dev_uuid)
     assert rec["pending_refit"] is False
-    assert rec["last_refit"]["accepted"] is True
+    assert rec["pending_proposal"] is not None
+    assert rec["pending_proposal"]["source"] == "merge"
 
 
 async def test_pending_refit_resumes_after_reload(
@@ -1189,11 +1194,35 @@ async def test_pending_refit_resumes_after_reload(
     aioclient_mock: Any,
     inprocess_worker: Any,
 ) -> None:
-    """A pending_refit stored before a restart runs after startup."""
+    """A restart resumes the queued refit from pending_refit and the marker: the
+    refit runs after startup and produces the source "merge" proposal."""
     entry, dev_uuid = await _setup_device_with_candidate(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
     devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    cand = next(
+        c for c in sup.visible_candidates() if c["signature_id"] == "sig-kettle-2150"
+    )
+    marker = {
+        "merge_id": "a" * 8,
+        "requested_at": "2026-11-24T00:00:00+00:00",
+        "base_v": devices.record(dev_uuid)["active_v"],
+        "sources": [
+            {
+                "signature_id": "sig-kettle-2150",
+                "name": "Kettle 2nd",
+                "artefact": {
+                    k: v
+                    for k, v in cand.items()
+                    if k not in CANDIDATE_DECORATION_KEYS
+                },
+                "pre_merge": None,
+                "requested_at": "2026-11-24T00:00:00+00:00",
+            }
+        ],
+    }
+    await devices.async_set_pending_merge(dev_uuid, marker)
     await devices.async_mark_refit_pending(dev_uuid)
     assert devices.record(dev_uuid)["pending_refit"] is True
 
@@ -1209,10 +1238,40 @@ async def test_pending_refit_resumes_after_reload(
         await task
     rec = devices.record(dev_uuid)
     assert rec["pending_refit"] is False
-    assert rec["last_refit"] is not None
+    assert rec["pending_proposal"] is not None
+    assert rec["pending_proposal"]["source"] == "merge"
+    assert devices.pending_merge(dev_uuid) is not None
     # Refits never touch the learning run's status metadata.
     assert sup.coordinator.data["last_run"] is None
     assert sup.coordinator.data["last_error"] is None
+
+
+async def test_refit_without_a_marker_is_dropped_a8(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    inprocess_worker: Any,
+) -> None:
+    """A refit queued with no pending-merge marker (e.g. one 0.4.0 queued before
+    the upgrade) is dropped at the refit slot and never changes the device (A8)."""
+    entry, dev_uuid = await _setup_device_with_candidate(
+        hass, energy_manager, std_prefs, hass_storage, freezer
+    )
+    devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    versions_before = copy.deepcopy(devices.record(dev_uuid)["versions"])
+
+    await devices.async_mark_refit_pending(dev_uuid)
+    await sup._async_run_refit(dev_uuid)
+
+    rec = devices.record(dev_uuid)
+    assert rec["pending_refit"] is False
+    assert rec["versions"] == versions_before
+    assert rec["last_refit"]["reason"] == "no_marker"
+    assert devices.pending_merge(dev_uuid) is None
 
 
 async def test_refit_failure_keeps_version(
@@ -1226,8 +1285,8 @@ async def test_refit_failure_keeps_version(
     inprocess_worker: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A failing refit keeps the current version, records last_refit with the
-    error, and leaves the merge decision and alias in place."""
+    """A failing refit keeps every version, clears the marker and records
+    last_refit with the error; no alias or Review decision is written (D-01)."""
     entry, dev_uuid = await _setup_device_with_candidate(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
@@ -1242,9 +1301,8 @@ async def test_refit_failure_keeps_version(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _fail)
 
-    await sup.async_record_decision(
-        "merge", "sig-kettle-2k", sources=["sig-kettle-2150"]
-    )
+    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
+    assert res_after["type"] is FlowResultType.FORM
     assert sup.run_task is not None
     await sup.run_task
 
@@ -1253,9 +1311,17 @@ async def test_refit_failure_keeps_version(
     assert rec["active_v"] == 1
     assert "error" in rec["last_refit"]
     assert "LearningStageError" in rec["last_refit"]["error"]
-    assert "sig-kettle-2150" in rec["aliases"]
-    assert "sig-kettle-2150" in rec["alias_artefacts"]
-    assert sup.review.decisions["sig-kettle-2150"]["status"] == "merged"
+    assert rec["pending_refit"] is False
+    assert devices.pending_merge(dev_uuid) is None
+    assert rec["pending_proposal"] is None
+    assert "sig-kettle-2150" not in rec["aliases"]
+    # Plan 14-03 (D-02): the candidate is back in Review with a visible outcome;
+    # its review record carries the outcome and no status (never absorbed).
+    decision = sup.review.decisions.get("sig-kettle-2150")
+    assert decision is not None
+    assert "status" not in decision
+    assert decision["merge_outcome"]["reason"] == "refit_error"
+    assert "sig-kettle-2150" in {c["signature_id"] for c in sup.visible_candidates()}
     # The learning run's status metadata is untouched by the refit failure.
     assert sup.coordinator.data["last_run"] is None
     assert sup.coordinator.data["last_error"] is None
@@ -1297,7 +1363,7 @@ def _short_kettle_responder() -> Any:
     return _responder
 
 
-async def test_rejected_refit_and_later_run_consistency(
+async def test_gate_failed_refit_proposes_nothing(
     recorder_mock: Any,
     hass: HomeAssistant,
     energy_manager: EnergyManager,
@@ -1308,86 +1374,53 @@ async def test_rejected_refit_and_later_run_consistency(
     inprocess_worker: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A rejected union retrain keeps the current version and records
-    last_refit accepted false; in a later learning run the merged candidate's
-    matching artefact is identity merged (hidden, no proposal) while the
-    device's own version is untouched.
-
-    The buffer trains on short kettle pulses only and validates on long
-    kettle runs, so the union retrain (fit on the shorts) is genuinely worse
-    (D-13 keep-or-reject). The device's-own-signature proposal half of the
-    rule rides the 04-11 test_later_run_maps_absorbed_signature_to_merged
-    machinery, which passes unchanged.
-    """
-    from tests.ha.test_device_proposals import _run_learning
-
-    monkeypatch.setattr("custom_components.powerguesser.learning.MAX_REFINE_ROUNDS", 0)
-    # Oldest 15 days: short kettle (train); recent 7 days: long kettle (val).
-    # The merged candidate carries fitted-style short-pulse boxes so a later
-    # run's short-cluster artefact deterministically matches it (Jaccard).
-    cand_short = make_switched_candidate(
-        "sig-kettle-2150", "Kettle 2nd", rise_w=2150.0
-    )
-    st_short = cand_short["states"][0]
-    short_rise = {"lo": 2020.0, "p50": 2150.0, "hi": 2280.0}
-    st_short["rise_w"] = dict(short_rise)
-    st_short["fall_w"] = dict(short_rise)
-    # Short pulses average to ~1525 W plateau at the 30 s grid — the fitted
-    # shape a real candidate of this load would carry.
-    st_short["plateau_w"] = {"lo": 1000.0, "p50": 1525.0, "hi": 2200.0}
-    st_short["dur_s"] = {"lo": 30.0, "p50": 60.0, "hi": 90.0}
-    cand_short["fingerprint"] = {"kind": "switched", "states": [st_short]}
+    """A union the D-17 gate rejects writes no proposal: the marker is cleared,
+    the candidate returns to Review, and no version, alias or Review decision
+    moves (D-03, D-21). The buffer trains on short kettle pulses (days 0-9) and
+    validates on long runs (days 10-21), so the refit (fit on the shorts) is
+    genuinely worse than the device's tight long-run boxes."""
     entry, dev_uuid = await _setup_device_with_candidate(
         hass,
         energy_manager,
         std_prefs,
         hass_storage,
         freezer,
-        extra_cands=[cand_short],
         buffer_fills=[
             (
                 SynthSpec(
-                    days=15, kettle_w=2150.0, kettle_s=60, kettle_per_day=(3, 4)
+                    days=10, kettle_w=2150.0, kettle_s=60, kettle_per_day=(3, 4)
                 ),
-                7,
+                12,
             ),
-            (SynthSpec(days=7, kettle_w=2000.0, kettle_s=180), 0),
+            (SynthSpec(days=12, kettle_w=2000.0, kettle_s=180), 0),
         ],
     )
     sup = entry.runtime_data.learning
     devices = entry.runtime_data.devices
+    versions_before = copy.deepcopy(devices.record(dev_uuid)["versions"])
 
-    await sup.async_record_decision(
-        "merge", "sig-kettle-2k", sources=["sig-kettle-2150"]
-    )
+    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
+    assert res_after["type"] is FlowResultType.FORM
     assert sup.run_task is not None
     await sup.run_task
 
-    # The union retrain ran and was rejected: version kept, error recorded.
-    rec = devices.record(dev_uuid)
-    assert rec["last_refit"]["accepted"] is False
-    assert rec["last_refit"]["new_S"] < rec["last_refit"]["current_S"]
-    assert len(rec["versions"]) == 1
-    assert rec["active_v"] == 1
-    # The merge decision and alias stay in place either way (D-13).
-    assert "sig-kettle-2150" in rec["aliases"]
-    assert "sig-kettle-2150" in rec["alias_artefacts"]
-
-    # A later learning run proposing the merged load again maps it to the
-    # device's signature as merged: hidden, never proposed.
-    mock_llm(aioclient_mock, "http://llm.test/v1", _short_kettle_responder())
-    await _run_learning(sup)
-
-    matched = [c for c in sup.candidates if c["signature_id"] == "sig-kettle-2150"]
-    assert len(matched) == 1
-    assert matched[0]["identity"]["status"] == "merged"
-    assert matched[0]["identity"]["merged_into"] == "sig-kettle-2k"
-    assert all(
-        c["signature_id"] != "sig-kettle-2150" for c in sup.visible_candidates()
-    )
     rec = devices.record(dev_uuid)
     assert rec["pending_proposal"] is None
-    assert len(rec["versions"]) == 1
+    assert rec["pending_refit"] is False
+    assert rec["versions"] == versions_before
+    assert rec["active_v"] == 1
+    assert devices.pending_merge(dev_uuid) is None
+    assert rec["last_refit"]["reason"] == "gate_failed"
+    assert "sig-kettle-2150" not in rec["aliases"]
+    # Plan 14-03 (D-02): the candidate is back in Review showing its outcome.
+    decision = sup.review.decisions.get("sig-kettle-2150")
+    assert decision is not None
+    assert "status" not in decision
+    assert decision["merge_outcome"]["reason"] == "gate_failed"
+    # The candidate is visible again: never absorbed.
+    assert any(
+        c["signature_id"] == "sig-kettle-2150" for c in sup.visible_candidates()
+    )
 
 
 async def test_refit_running_job_reported(
@@ -1422,9 +1455,8 @@ async def test_refit_running_job_reported(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _held)
 
-    await sup.async_record_decision(
-        "merge", "sig-kettle-2k", sources=["sig-kettle-2150"]
-    )
+    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
+    assert res_after["type"] is FlowResultType.FORM
     await started.wait()
 
     state = hass.states.get("sensor.powerguesser_learning_status")
@@ -1444,7 +1476,8 @@ async def test_refit_running_job_reported(
     # Exactly one stage ran, and it was the refit.
     assert stages == ["refit"]
     rec = entry.runtime_data.devices.record(dev_uuid)
-    assert rec["last_refit"]["accepted"] is True
+    assert rec["pending_proposal"] is not None
+    assert rec["pending_proposal"]["source"] == "merge"
 
 
 async def test_later_run_maps_absorbed_signature_to_merged(

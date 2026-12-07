@@ -16,6 +16,10 @@ import {
   detailOutcome,
   dialogMayClose,
   dismissInitialFocus,
+  dismissToastKey,
+  expansionReset,
+  focusAfterRemoval,
+  focusAfterRestore,
   initialSelection,
   keepSelection,
   listView,
@@ -25,6 +29,7 @@ import {
   nameHint,
   nextSelection,
   nextTab,
+  provenanceKey,
   refreshFailureSurface,
   rhythmBlock,
   showMenuToggle,
@@ -33,7 +38,7 @@ import {
   toastKey,
   type ComparePickRow,
 } from "../src/lib/ui-state.ts";
-import { type CandidateRow } from "../src/lib/api.ts";
+import { type CandidateRow, type MergeCandidate } from "../src/lib/api.ts";
 
 test("nextTab moves and wraps, mirrored in RTL, with Home and End", () => {
   // ArrowRight/ArrowLeft move to the next/previous tab and wrap at both ends.
@@ -234,6 +239,20 @@ test("mergeSources sends the ticked rows in list order and drops the target", ()
     { signature_id: "b", expect: "tb" },
   ]);
   assert.deepEqual(mergeSources(rows, [], "a"), []);
+});
+
+test("mergeSources accepts MergeCandidate rows as well as CandidateRow rows (S25)", () => {
+  // The S25 device dialog feeds the same helper its merge_candidates: both row
+  // kinds carry signature_id and expect, so the widened parameter must take a
+  // MergeCandidate[] without a cast (review L502@3fab1ca).
+  const rows: MergeCandidate[] = [
+    { signature_id: "b", expect: "tb", name: "B", share_train: 0.4 },
+    { signature_id: "c", expect: "tc", name: null, share_train: null },
+  ];
+  assert.deepEqual(mergeSources(rows, ["c", "b"], "a"), [
+    { signature_id: "b", expect: "tb" },
+    { signature_id: "c", expect: "tc" },
+  ]);
 });
 
 test("comparePickRows drops the opener and keeps candidates then devices in order", () => {
@@ -449,4 +468,73 @@ test("capdel/capre submit labels, toasts and the Delete initial focus", () => {
   assert.equal(toastKey("capre"), "toast.capture_reassigned");
   // The Delete dialog's initial focus is its "Keep capture" cancel button.
   assert.equal(capdelInitialFocus, "cancel");
+});
+
+test("focusAfterRemoval picks the next row, the previous, or the heading", () => {
+  // Removing a middle row focuses the next row's button.
+  assert.deepEqual(focusAfterRemoval(["a", "b", "c"], "b"), {
+    kind: "item",
+    key: "c",
+  });
+  // Removing the last row focuses the previous one.
+  assert.deepEqual(focusAfterRemoval(["a", "b", "c"], "c"), {
+    kind: "item",
+    key: "b",
+  });
+  // Removing the only row (or a key not in the list) focuses the heading.
+  assert.deepEqual(focusAfterRemoval(["a"], "a"), { kind: "heading" });
+  assert.deepEqual(focusAfterRemoval([], "a"), { kind: "heading" });
+  assert.deepEqual(focusAfterRemoval(["a", "b"], "z"), { kind: "heading" });
+});
+
+test("dismissToastKey switches to the low variant only while below_min is set", () => {
+  assert.equal(dismissToastKey(null), "toast.occ_dismissed");
+  assert.equal(dismissToastKey(undefined), "toast.occ_dismissed");
+  assert.equal(dismissToastKey({ n: 7, min: 8 }), "toast.occ_dismissed_low");
+});
+
+test("expansionReset is true only when the target key changes", () => {
+  assert.equal(expansionReset("candidate:a", "candidate:a"), false);
+  assert.equal(expansionReset("candidate:a", "candidate:b"), true);
+  assert.equal(expansionReset(undefined, "device:x"), true);
+  assert.equal(expansionReset("device:x", undefined), true);
+  assert.equal(expansionReset(undefined, undefined), false);
+});
+
+test("provenanceKey maps the owner state to its occ.from_* key (D-04)", () => {
+  assert.equal(provenanceKey({ kind: "candidate", name: null, state: "here" }), "occ.from_here");
+  assert.equal(
+    provenanceKey({ kind: "device", name: "Oven", state: "other" }),
+    "occ.from_other",
+  );
+  assert.equal(
+    provenanceKey({ kind: "candidate", name: null, state: "gone" }),
+    "occ.from_gone",
+  );
+});
+
+test("provenanceKey falls back to occ.from_gone for an unknown state (review round 2, #19)", () => {
+  // The wire value is not validated: a future state must not fall off the switch
+  // as `undefined` (t() would throw on it during render).
+  const owner = { kind: "candidate", name: null, state: "surprise" } as unknown as Parameters<
+    typeof provenanceKey
+  >[0];
+  assert.equal(provenanceKey(owner), "occ.from_gone");
+});
+
+test("focusAfterRestore picks the next Restore, then the disclosure, then the heading (S21)", () => {
+  // The next row at the same index.
+  assert.deepEqual(focusAfterRestore(["a", "b", "c"], "b", true), {
+    kind: "item",
+    key: "c",
+  });
+  // Removing the last row: the section remains, so the disclosure takes focus.
+  assert.deepEqual(focusAfterRestore(["a", "b", "c"], "c", true), {
+    kind: "disclosure",
+  });
+  // Removing the only row (N becomes 0): the section disappears, heading.
+  assert.deepEqual(focusAfterRestore(["a"], "a", false), { kind: "heading" });
+  // An unknown removed id falls back to the disclosure/heading, never an item.
+  assert.deepEqual(focusAfterRestore(["a"], "z", true), { kind: "disclosure" });
+  assert.deepEqual(focusAfterRestore(["a"], "z", false), { kind: "heading" });
 });

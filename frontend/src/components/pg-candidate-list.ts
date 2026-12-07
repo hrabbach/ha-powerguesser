@@ -8,7 +8,7 @@
 import { LitElement, css, html, nothing } from "lit";
 
 import { tokens } from "../styles/tokens.ts";
-import { t, type Lang } from "../lib/i18n.ts";
+import { t, tn, type Lang } from "../lib/i18n.ts";
 import { type CandidateRow } from "../lib/api.ts";
 import "./pg-candidate-row.ts";
 
@@ -19,6 +19,8 @@ export class PgCandidateList extends LitElement {
     total: { type: Number },
     truncated: { type: Boolean },
     selected: { type: String },
+    // How many candidates are hidden by a pending merge (S27); >= 1 shows the note.
+    mergeHidden: { type: Number },
   };
 
   declare lang: Lang;
@@ -26,6 +28,7 @@ export class PgCandidateList extends LitElement {
   declare total: number;
   declare truncated: boolean;
   declare selected: string | null;
+  declare mergeHidden: number;
 
   static styles = [
     tokens,
@@ -54,6 +57,11 @@ export class PgCandidateList extends LitElement {
       }
 
       .truncated {
+        margin: 8px 0 0;
+        color: var(--pg-text-2);
+      }
+
+      .hidden-note {
         margin: 8px 0 0;
         color: var(--pg-text-2);
       }
@@ -111,6 +119,11 @@ export class PgCandidateList extends LitElement {
           </li>`,
         )}
       </ul>
+      ${this.mergeHidden >= 1
+        ? html`<p class="hidden-note pg-label">
+            ${tn(lang, "mrg.review_note", this.mergeHidden)}
+          </p>`
+        : nothing}
       ${this.truncated
         ? html`<p class="truncated pg-label">
             ${t(lang, "list.truncated", { shown: rows.length, total: this.total })}

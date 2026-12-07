@@ -44,11 +44,15 @@ from .engine.trace import (
     run_window,
 )
 from .panel_views import (
+    MAX_LIST_ROWS,
     NAME_SEND_MAX,
     OCCURRENCES_SENT,
     PLACEHOLDER_NAMES,
+    _finite_or_none,
     _plain_name,
     _safe_name,
+    _share,
+    candidate_display_name,
     capture_targets,
     capture_view,
     compare_diff,
@@ -72,12 +76,10 @@ STATIC_URL = "/powerguesser_static/powerguesser-panel.js"
 BUNDLE_PATH = Path(__file__).parent / "panel" / "powerguesser-panel.js"
 HASH_LEN = 12
 
-# The list cap (RESEARCH A2): each row costs one candidate token, i.e. one
-# canonical JSON plus sha256 plus a fingerprint, computed synchronously on the
-# event loop, so the cap is not raised without measuring (review L140@bb5ab4c).
-# The visible list is cut to this before any row is built, so a request over a
-# long candidate list never pays for a row it does not send.
-MAX_LIST_ROWS = 100
+# The list cap (RESEARCH A2) lives in ``panel_views`` (imported above) because
+# panel_api imports panel_views at module level and the merge-candidate builder
+# shares it (review L453@3fab1ca). ``panel_api.MAX_LIST_ROWS`` stays valid through
+# the import, and ``ws_review_list`` cuts to it before building any row.
 # The signature_id length bound (T-10-16), used by the SIG schema below.
 ID_MAX = 128
 
@@ -87,6 +89,10 @@ SIG = vol.All(str, vol.Length(min=1, max=ID_MAX))
 # length is read from review_actions, the single source of the token length, so a
 # changed token length cannot leave this schema behind (review L182@bb5ab4c).
 EXPECT = vol.All(str, vol.Length(min=review_actions.TOKEN_LEN, max=review_actions.TOKEN_LEN))
+# The proposal stale-guard field (PROP-01, D-03): the proposal's ``proposed_at``
+# ISO string, bounded. It is a free string, not a token: the panel sends back the
+# exact value it read, and review_actions compares it to the stored proposal.
+PROPOSED_AT = vol.All(str, vol.Length(min=1, max=64))
 # The merge source list (T-10-30): each entry carries the source's signature id
 # and its expect token, both bounded by the same SIG/EXPECT pieces the target uses
 # (so a source token can never be longer or shorter than review_actions.TOKEN_LEN).
@@ -110,6 +116,11 @@ TRACE_STARTS = vol.All(
     [vol.All(int, vol.Range(min=0, max=TRACE_START_MAX_MS))],
     vol.Length(min=1, max=8),
 )
+# The dismissal request's run start (DISM-01, D-07): a non-negative millisecond
+# epoch no later than 2100-01-01, the same bound the trace starts use.
+OCCURRENCE_START = vol.All(int, vol.Range(min=0, max=TRACE_START_MAX_MS))
+# A tombstone id: the DismissalStore's uuid4().hex, bounded like every other id.
+TOMBSTONE_ID = vol.All(str, vol.Length(min=1, max=64))
 # A traces target: a candidate signature id or a confirmed device uuid (D-11).
 TARGET = vol.Schema(
     {
@@ -185,6 +196,10 @@ ISO_TIME = _iso_time
 EXPECT_MS = vol.Any(
     None, vol.All(int, vol.Range(min=0, max=TRACE_START_MAX_MS))
 )
+# The merge/undo stale-guard field (Plan 14-01/14-04): the target's active
+# version. A strict integer in the file's style (no vol.Coerce), so a float or a
+# string is refused; reused by Plan 14-04's undo command.
+EXPECT_V = vol.All(int, vol.Range(min=0, max=1_000_000))
 
 
 DATA_STATIC: HassKey[bool] = HassKey("powerguesser_static_registered")
@@ -280,14 +295,62 @@ async def _run_action(
         review_actions.CandidateGone,
         review_actions.StaleCandidate,
         review_actions.InvalidSource,
+        review_actions.OccurrenceGone,
     ):
         connection.send_error(
             msg["id"], "conflict", "Candidate changed or is no longer available"
+        )
+    except review_actions.MergeUnsupported:
+        connection.send_error(
+            msg["id"], "program_unsupported", "This device cannot be merged"
+        )
+    except review_actions.ProposalStale:
+        connection.send_error(
+            msg["id"], "conflict", "Proposal changed or is no longer available"
+        )
+    except review_actions.MergeUndoBlocked:
+        connection.send_error(
+            msg["id"], "merge_undo_blocked", review_actions.MERGE_UNDO_BLOCKED_TEXT
         )
     except ValueError:
         connection.send_error(msg["id"], "invalid_request", "Invalid request")
     else:
         connection.send_result(msg["id"], None)
+
+
+async def _run_payload_action(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[Mapping[str, Any]]],
+) -> None:
+    """Resolve the loaded hub, run one payload-returning action and map typed errors.
+
+    The payload-returning twin of :func:`_run_action` (DISM-01): the action
+    returns a Mapping that becomes the result. ``OccurrenceGone`` and
+    ``CandidateGone`` map to ``conflict`` ("Run changed or is no longer
+    available"); any other ``ValueError`` to ``invalid_request``; no loaded entry
+    to ``not_loaded``. Messages are fixed short English texts, never
+    ``str(exception)`` (T-10-24).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        payload = await action(hub)
+    except (review_actions.OccurrenceGone, review_actions.CandidateGone):
+        connection.send_error(
+            msg["id"], "conflict", "Run changed or is no longer available"
+        )
+    except review_actions.PlugConfirmRequired:
+        connection.send_error(
+            msg["id"], "plug_confirm_required", "Confirmation is required for this run"
+        )
+    except ValueError:
+        connection.send_error(msg["id"], "invalid_request", "Invalid request")
+    else:
+        connection.send_result(msg["id"], dict(payload))
 
 
 def _capture_refusal_details(err: ServiceValidationError) -> dict[str, int]:
@@ -373,15 +436,11 @@ def _target_payload(target: Any) -> dict[str, Any] | None:
     }
 
 
-def _share(mapping: Any) -> float | None:
-    """The ``share`` of a scores sub-mapping, or None (never 0) when absent."""
-    if not isinstance(mapping, Mapping) or mapping.get("share") is None:
-        return None
-    return float(mapping["share"])
-
-
 def candidate_row(
-    hub: Any, cand: Mapping[str, Any], decisions: Mapping[str, Any]
+    hub: Any,
+    cand: Mapping[str, Any],
+    decisions: Mapping[str, Any],
+    records: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build one review/list (and review/candidate) row (D-08, SC2).
 
@@ -389,7 +448,9 @@ def candidate_row(
     sentence. The name is the decision record's name when set, else the
     candidate label unless it is empty or a backend placeholder, else None. The
     options-flow selector label (``candidate_label``) is never built or
-    forwarded, and ``str(exception)`` never reaches a payload.
+    forwarded, and ``str(exception)`` never reaches a payload. ``records`` is the
+    tombstone store read once for a whole list request, so a row does not re-read
+    it (review round 4, #2); a single-row caller may omit it.
     """
     learning = hub.learning
     sig = str(cand.get("signature_id") or "")
@@ -401,12 +462,10 @@ def candidate_row(
     record = decisions.get(sig) if isinstance(decisions, Mapping) else None
     decision = record if isinstance(record, Mapping) else {}
 
-    decision_name = decision.get("name")
-    if decision_name:
-        name = _plain_name(decision_name)
-    else:
-        label = cand.get("label")
-        name = None if not label or label in PLACEHOLDER_NAMES else _plain_name(label)
+    # The review-list name is the same rule ``panel_views.candidate_display_name``
+    # gives the S25 merge-candidate rows, so one candidate never reads two names
+    # (review L453@3fab1ca).
+    name = candidate_display_name(cand, decision)
 
     first_label = cand.get("first_label")
     if first_label and first_label != name and first_label not in PLACEHOLDER_NAMES:
@@ -423,10 +482,13 @@ def candidate_row(
 
     examples = int(scores.get("n_examples") or 0) if origin == "capture" else None
 
-    # A run count only exists while the stored evidence is the current version.
+    # A run count only exists while the stored evidence is the current version;
+    # it counts the target's read-time dismissals out (DISM-06, T-13-12), so
+    # review/list never runs a full evidence_view per row. The store is read once
+    # per list request and threaded in (review round 4, #2).
     evidence = cand.get("evidence")
     runs = (
-        int(evidence.get("n_runs") or 0)
+        review_actions.filtered_run_count(hub, evidence, records)
         if isinstance(evidence, Mapping) and evidence.get("v") == EVIDENCE_VERSION
         else None
     )
@@ -444,6 +506,23 @@ def candidate_row(
         devices = getattr(hub, "devices", None)
         owner = devices.owner_name(str(overlaps_sig)) if devices is not None else None
         overlaps = {"device": _plain_name(owner)}
+
+    # S30 (D-02): a candidate that came back from a merge carries its outcome on
+    # its review record; a missing or non-mapping value reads null (a hand-edited
+    # Store must not raise). The scores are finite-guarded, the target name runs
+    # through the placeholder filter (T-14-15) and a missing reason names the
+    # frontend's own "unknown" code rather than a guessed one.
+    raw_outcome = decision.get("merge_outcome")
+    merge_outcome = None
+    if isinstance(raw_outcome, Mapping):
+        reason = raw_outcome.get("reason")
+        merge_outcome = {
+            "reason": str(reason) if reason else "unknown",
+            "at_ms": _iso_to_ms(raw_outcome.get("at")),
+            "current_S": _finite_or_none(raw_outcome.get("current_S")),
+            "new_S": _finite_or_none(raw_outcome.get("new_S")),
+            "target_name": _safe_name(raw_outcome.get("target_name")),
+        }
 
     return {
         "signature_id": sig,
@@ -465,6 +544,7 @@ def candidate_row(
         ),
         "plug_session_active": bool(learning.session_target_active("candidate", sig)),
         "expect": review_actions.candidate_token(hub, cand),
+        "merge_outcome": merge_outcome,
     }
 
 
@@ -510,9 +590,35 @@ async def ws_review_list(
         return
     visible = hub.learning.visible_candidates()
     decisions = hub.learning.review.decisions
+    # Read the tombstone store once for the whole request and thread it into
+    # every row: each row's run count needs it, and a per-row read would re-copy
+    # the store up to MAX_LIST_ROWS times (review round 4, #2).
+    records = review_actions.dismissal_records(hub)
     rows = [
-        candidate_row(hub, cand, decisions) for cand in visible[:MAX_LIST_ROWS]
+        candidate_row(hub, cand, decisions, records) for cand in visible[:MAX_LIST_ROWS]
     ]
+    devices = hub.devices
+    # S26 (D-09, D-10): every CONFIRMED SWITCHED device is a merge target, in the
+    # server's name order (``confirmed_entries``); a program device is absent
+    # (never a target, D-40). ``expect_v`` is the active-version guard token and
+    # ``merge_pending`` marks a device already carrying a merge.
+    merge_targets = []
+    for entry in devices.confirmed_entries():
+        dev_uuid = str(entry.get("device_uuid") or "")
+        rec = devices.record(dev_uuid)
+        if str((rec or {}).get("kind") or "switched") != "switched":
+            continue
+        row = device_row(hub, dev_uuid)
+        merge_targets.append(
+            {
+                "uuid": dev_uuid,
+                "name": row["name"],
+                "unvalidated": row["unvalidated"],
+                "via": row["via"],
+                "merge_pending": row["merge_pending"],
+                "expect_v": int((rec or {}).get("active_v") or 0),
+            }
+        )
     captures = getattr(hub, "captures", None)
     orphan_count = len(captures.orphans()) if captures is not None else 0
     connection.send_result(
@@ -522,6 +628,8 @@ async def ws_review_list(
             "total": len(visible),
             "truncated": len(visible) > MAX_LIST_ROWS,
             "orphan_count": orphan_count,
+            "merge_targets": merge_targets,
+            "merge_hidden_n": len(devices.pending_merge_signatures()),
         },
     )
 
@@ -699,6 +807,67 @@ async def ws_review_merge(
             expect=msg["expect"],
             source_expects=source_expects,
         )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/occurrence/dismiss",
+        vol.Required("target_kind"): vol.In(("candidate", "device")),
+        vol.Required("target_id"): SIG,
+        vol.Required("start_ms"): OCCURRENCE_START,
+        vol.Optional("confirm_plug_run", default=False): bool,
+    }
+)
+async def ws_occurrence_dismiss(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Dismiss one run of a candidate or a confirmed device (DISM-01, D-04).
+
+    Calls ``review_actions.async_dismiss_occurrence``; the run is addressed by
+    ``(target_kind, target_id, start_ms)``. A run that is not in the target's
+    current occurrences answers ``conflict`` and stores nothing (T-13-09). The
+    optional ``confirm_plug_run`` acknowledges a plug-labelled run (DISM-05,
+    D-22); without it such a run answers ``plug_confirm_required``.
+    """
+
+    async def action(hub: Any) -> Mapping[str, Any]:
+        return await review_actions.async_dismiss_occurrence(
+            hub,
+            str(msg["target_kind"]),
+            str(msg["target_id"]),
+            int(msg["start_ms"]),
+            confirm_plug_run=bool(msg["confirm_plug_run"]),
+        )
+
+    await _run_payload_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/occurrence/restore",
+        vol.Required("tombstone_id"): TOMBSTONE_ID,
+    }
+)
+async def ws_occurrence_restore(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Restore a dismissed run by tombstone id (DISM-04).
+
+    Calls ``review_actions.async_restore_occurrence``; the run returns to the
+    target's evidence on the next read. An unknown or already-restored id answers
+    ``conflict`` and changes nothing. The buffer, the capture records and the plug
+    sessions are never written. The field is ``tombstone_id`` because ``id`` is
+    the websocket protocol's own message id.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_restore_occurrence(hub, str(msg["tombstone_id"]))
 
     await _run_action(hass, connection, msg, action)
 
@@ -1040,6 +1209,144 @@ async def ws_devices_detail(
     evidence, state = review_actions.evidence_view(hub, dev_uuid=uuid)
     detail["evidence"] = evidence_payload(evidence, state)
     connection.send_result(msg["id"], detail)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/proposal/accept",
+        vol.Required("uuid"): SIG,
+        vol.Required("expect"): PROPOSED_AT,
+    }
+)
+async def ws_devices_proposal_accept(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Accept the pending device proposal over the panel (PROP-01, D-03).
+
+    Calls the shared ``review_actions.async_accept_proposal`` the options flow
+    (Plan 06) also uses. ``expect`` is the proposal's ``proposed_at`` read from
+    ``powerguesser/devices/detail``; a proposal replaced, handled or gone since
+    that read answers ``conflict`` and applies nothing (T-13-04). On success the
+    new version n+1 is active and the row's ``update_available`` drops.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_accept_proposal(
+            hub, str(msg["uuid"]), expect=str(msg["expect"])
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/proposal/discard",
+        vol.Required("uuid"): SIG,
+        vol.Required("expect"): PROPOSED_AT,
+    }
+)
+async def ws_devices_proposal_discard(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Discard the pending device proposal over the panel (PROP-01, D-03).
+
+    Calls the shared ``review_actions.async_discard_proposal``. Same guard as
+    accept: a stale ``expect`` answers ``conflict`` and nothing is applied. A
+    discard clears the pending proposal and changes no version, active version,
+    entity id or energy total; a later run can propose again.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_discard_proposal(
+            hub, str(msg["uuid"]), expect=str(msg["expect"])
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/merge/start",
+        vol.Required("uuid"): SIG,
+        vol.Required("expect_v"): EXPECT_V,
+        vol.Required("sources"): SOURCES,
+    }
+)
+async def ws_devices_merge_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a merge of visible switched candidates into a confirmed device (MRG-01, D-10).
+
+    The panel's device-detail "Add a candidate…" entry point. Before any write:
+    a source equal to the target device's signature id, a repeated source, or any
+    value starting with ``device_`` refuses the whole action as
+    ``invalid_request`` (the panel offers candidates only; device merges stay
+    options-flow, D-04). ``review_actions.async_merge_device`` then re-reads the
+    target under the lock (a stale ``expect_v`` answers ``conflict``), re-resolves
+    every source, token-checks the candidates (a stale token answers ``conflict``)
+    and writes the pending-merge marker plus the refit. A program target or a
+    program candidate answers ``program_unsupported`` (D-40).
+    """
+
+    async def action(hub: Any) -> None:
+        uuid = str(msg["uuid"])
+        rec = hub.devices.record(uuid)
+        target_sig = str((rec or {}).get("signature_id") or "")
+        source_ids = [entry["signature_id"] for entry in msg["sources"]]
+        for source_id in source_ids:
+            if source_id == target_sig:
+                raise ValueError("A merge source must not be the target")
+            if source_id.startswith("device_"):
+                raise ValueError("Device merges are not available from the panel")
+        if len(set(source_ids)) != len(source_ids):
+            raise ValueError("Merge sources must be unique")
+        source_expects = {
+            entry["signature_id"]: entry["expect"] for entry in msg["sources"]
+        }
+        await review_actions.async_merge_device(
+            hub,
+            uuid,
+            source_ids,
+            expect_v=int(msg["expect_v"]),
+            source_expects=source_expects,
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/merge/undo",
+        vol.Required("uuid"): SIG,
+        vol.Required("expect_v"): EXPECT_V,
+    }
+)
+async def ws_devices_merge_undo(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Undo the last accepted merge over the panel (MRG-07, D-15, D-16).
+
+    Calls the shared ``review_actions.async_undo_merge`` the options flow also
+    uses, with ``expect_v`` the active version read from
+    ``powerguesser/devices/detail``: a device whose active version moved, a
+    device with no merge to undo, or a device where a newer version sits on top
+    answer ``conflict`` / ``merge_undo_blocked`` and change nothing (T-14-11).
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_undo_merge(
+            hub, str(msg["uuid"]), expect_v=int(msg["expect_v"])
+        )
+
+    await _run_action(hass, connection, msg, action)
 
 
 @admin_command({vol.Required("type"): "powerguesser/devices/report"})
@@ -1557,11 +1864,17 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_review_rename)
     websocket_api.async_register_command(hass, ws_review_dismiss)
     websocket_api.async_register_command(hass, ws_review_merge)
+    websocket_api.async_register_command(hass, ws_occurrence_dismiss)
+    websocket_api.async_register_command(hass, ws_occurrence_restore)
     websocket_api.async_register_command(hass, ws_traces)
     websocket_api.async_register_command(hass, ws_compare)
     websocket_api.async_register_command(hass, ws_devices_list)
     websocket_api.async_register_command(hass, ws_devices_detail)
     websocket_api.async_register_command(hass, ws_devices_report)
+    websocket_api.async_register_command(hass, ws_devices_proposal_accept)
+    websocket_api.async_register_command(hass, ws_devices_proposal_discard)
+    websocket_api.async_register_command(hass, ws_devices_merge_start)
+    websocket_api.async_register_command(hass, ws_devices_merge_undo)
     websocket_api.async_register_command(hass, ws_capture_state)
     websocket_api.async_register_command(hass, ws_capture_start)
     websocket_api.async_register_command(hass, ws_capture_stop)

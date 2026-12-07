@@ -256,3 +256,89 @@ async def test_panel_and_options_flow_parity(
     await hass.async_block_till_done()
 
     assert _snapshot(entry, hass_storage) == EXPECTED[action]
+
+
+# --- Plan 13-06: proposal accept parity through the shared review_actions backend ---
+
+PROPOSAL_AT = "2026-11-19T00:00:00Z"
+
+
+async def _setup_device_with_proposal(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> tuple[Any, str]:
+    """Set up the store, confirm the kettle and seed a pending proposal (D-03)."""
+    entry = await _setup_store(hass, hass_storage, energy_manager, std_prefs)
+    hub = entry.runtime_data
+    await async_confirm_candidate(hass, entry, "sig-kettle", MUTATION_NAME)
+    uuid = hub.devices.device_for_signature("sig-kettle")
+    await hub.devices.async_set_proposal(
+        uuid,
+        copy.deepcopy(hub.devices.record(uuid)["versions"][0]["artefact"]),
+        run_id="run-parity",
+        proposed_at=PROPOSAL_AT,
+        trained_at=PROPOSAL_AT,
+    )
+    return entry, uuid
+
+
+async def _run_proposal_accept_panel(hass: HomeAssistant, ws: Any, uuid: str) -> None:
+    await ws.send_json(
+        {
+            "id": 1,
+            "type": "powerguesser/devices/proposal/accept",
+            "uuid": uuid,
+            "expect": PROPOSAL_AT,
+        }
+    )
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+
+
+async def _run_proposal_accept_options(hass: HomeAssistant, entry: Any, uuid: str) -> None:
+    res_review = await async_open_options_step(hass, entry, "review")
+    res_dev = await hass.config_entries.options.async_configure(
+        res_review["flow_id"], {"candidate": f"device_{uuid}"}
+    )
+    await hass.config_entries.options.async_configure(
+        res_dev["flow_id"], {"next_step_id": "accept_update"}
+    )
+
+
+def _device_record_snapshot(entry: Any, uuid: str) -> dict[str, Any]:
+    rec = entry.runtime_data.devices.record(uuid)
+    return {
+        "versions": [v["v"] for v in rec["versions"]],
+        "active_v": rec["active_v"],
+        "pending": rec["pending_proposal"],
+    }
+
+
+@pytest.mark.parametrize("surface", SURFACES)
+async def test_panel_and_options_flow_proposal_accept_parity(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    surface: str,
+) -> None:
+    """Accepting the same proposal through either surface leaves an identical device record (D-03)."""
+    entry, uuid = await _setup_device_with_proposal(
+        hass, hass_storage, energy_manager, std_prefs
+    )
+
+    if surface == "panel":
+        await _run_proposal_accept_panel(hass, await hass_ws_client(hass), uuid)
+    else:
+        await _run_proposal_accept_options(hass, entry, uuid)
+    await hass.async_block_till_done()
+
+    assert _device_record_snapshot(entry, uuid) == {
+        "versions": [1, 2],
+        "active_v": 2,
+        "pending": None,
+    }

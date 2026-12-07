@@ -232,6 +232,20 @@ export function nextStarts(starts: readonly number[], loaded: number): number[] 
   return starts.slice(loaded, loaded + 8);
 }
 
+/** The loaded starts that are still in the current occurrence starts (S18).
+ *
+ *  A dismissed run leaves the evidence's current starts but stays in the traces
+ *  session cache, so its loaded run must not be drawn; a start that returns
+ *  (Undo or Restore) returns to the result without a reload. The loaded order is
+ *  preserved, so the tiles keep their positions. */
+export function visibleLoadedStarts(
+  loaded: readonly number[],
+  current: readonly number[],
+): number[] {
+  const present = new Set(current);
+  return loaded.filter((start) => present.has(start));
+}
+
 /** The ms-since-the-rise x of a compare median value at flat index `j` (D-13).
  *
  *  ``k`` 1 is one value per grid step (``j * step_ms``); ``k`` > 1 places a

@@ -3,7 +3,9 @@
 // with the UI-SPEC rule in its doc comment, so a node:test can pin it with fixed
 // inputs (like `ui-state.ts` and `heatmap.ts`).
 import type { StringKey } from "../i18n/en.ts";
-import type { DeviceDrift, DeviceRow, ReportView } from "./api.ts";
+import { t, type Lang } from "./i18n.ts";
+import { formatDay } from "./format.ts";
+import type { DeviceDrift, DeviceProposal, DeviceRow, ReportView } from "./api.ts";
 
 /** The one validation chip of a device row (UI-SPEC S12).
  *
@@ -87,4 +89,114 @@ export function reportBodyKey(state: ReportView["state"]): StringKey {
 /** Whether the report offers its expandable details (UI-SPEC S14: never for none). */
 export function reportDetailsOffered(state: ReportView["state"]): boolean {
   return state !== "none";
+}
+
+// --- Proposal card rules (S15; PROP-01, D-02, D-25) -------------------------
+
+/** The decimals the card shows for a score (UI-SPEC S15: 4). */
+const SCORE_DECIMALS = 4;
+
+/** A proposal's score pair as the card reads it (S15). */
+export interface DeviceProposalScores {
+  active: number | null;
+  proposed: number | null;
+  change: number | null;
+}
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+/** The active/proposed/change triple of a proposal (S15, D-25).
+ *
+ *  ``change`` is ``proposed - active`` rounded to the 4 decimals the card shows,
+ *  so an equal pair reads exactly 0 (rendered unsigned ``0.0000``) and a tiny
+ *  float residue never reads as a non-zero change. A missing score makes the
+ *  change null (the card prints ``common.na``, never 0); it never treats a
+ *  missing value as 0. */
+export function proposalScores(
+  proposal: Pick<DeviceProposal, "active_S" | "proposed_S">,
+): DeviceProposalScores {
+  const active = typeof proposal.active_S === "number" ? proposal.active_S : null;
+  const proposed =
+    typeof proposal.proposed_S === "number" ? proposal.proposed_S : null;
+  const change =
+    active === null || proposed === null
+      ? null
+      : roundTo(proposed - active, SCORE_DECIMALS);
+  return { active, proposed, change };
+}
+
+/** The source chip key of a proposal (S15, D-02).
+ *
+ *  ``learning`` | ``capture`` | ``merge`` name themselves; any other backend
+ *  code (including null) reads ``prop.source.unknown``, which takes the raw code
+ *  as its ``{code}`` placeholder. The card, not this helper, passes the code. */
+export function proposalSourceKey(code: string | null): StringKey {
+  if (code === "learning") return "prop.source.learning";
+  if (code === "capture") return "prop.source.capture";
+  if (code === "merge") return "prop.source.merge";
+  return "prop.source.unknown";
+}
+
+/** The score-basis note key of a proposal (S15).
+ *
+ *  ``learning_split_val`` reads ``prop.score_note`` (the no-regression note);
+ *  ``merge_holdout`` reads ``prop.score_note.merge_holdout`` (D-11: the refit was
+ *  checked on the same held-out days, ``{days}``); any other basis code reads
+ *  ``prop.score_basis_unknown`` (which takes the code). No threshold and no prose
+ *  live here. */
+export function proposalBasisKey(code: string | null): StringKey {
+  if (code === "learning_split_val") return "prop.score_note";
+  if (code === "merge_holdout") return "prop.score_note.merge_holdout";
+  return "prop.score_basis_unknown";
+}
+
+// --- Merge rules (S28, S30; D-11, D-02) ------------------------------------
+
+/** The "Runs added" date range of a merge proposal (UI-SPEC S28 row 1).
+ *
+ *  Both endpoints are formatted as HA-zone calendar days first, then compared:
+ *  two runs hours apart on one local day print that single day, never
+ *  "2026-12-01 to 2026-12-01" (review L480@3fab1ca — comparing raw milliseconds
+ *  would print a same-day range). A missing last day prints the first alone; a
+ *  missing first returns null (the card prints only the run count). */
+export function mergeRange(
+  lang: Lang,
+  firstMs: number | null,
+  lastMs: number | null,
+  timeZone: string,
+): string | null {
+  const first = formatDay(firstMs, timeZone);
+  if (first === null) {
+    return null;
+  }
+  const last = formatDay(lastMs, timeZone);
+  if (last === null || last === first) {
+    return first;
+  }
+  return t(lang, "prop.mrg.range", { first, last });
+}
+
+/** The reason-sentence key of a merge outcome (S30, D-02).
+ *
+ *  The nine known codes name themselves; any other code reads
+ *  ``mrg.out.reason.unknown``, which takes the raw code as its ``{code}``. */
+const KNOWN_OUTCOME_REASONS = [
+  "gate_failed",
+  "ab_failed",
+  "retention_failed",
+  "refit_error",
+  "discarded",
+  "target_gone",
+  "run_dismissed",
+  "undone",
+  "insufficient_data",
+] as const;
+
+export function outcomeReasonKey(reason: string | null): StringKey {
+  return (KNOWN_OUTCOME_REASONS as readonly string[]).includes(reason ?? "")
+    ? (`mrg.out.reason.${reason}` as StringKey)
+    : "mrg.out.reason.unknown";
 }

@@ -1360,3 +1360,53 @@ def test_compile_unions_capture_anchors_per_signature(tmp_path: Path) -> None:
     u_lib, u_out = _run("cu_u", [_anchor(kettle_row), _anchor(oven_row)])
     assert any(d["signature_id"] == cap_id for d in u_lib)
     assert u_out["anchors_unmapped"] == []
+
+
+# --- CLEAN-04 (Phase 13 Plan 01): stage_outputs carries anchors_unmapped ------
+
+
+def _compile_score_stage_result(**extra: object) -> dict:
+    """A minimal well-formed compile_score stage result (worker.compile_score output)."""
+    base: dict = {
+        "stage_dir": "/tmp/stage",
+        "library": "/tmp/stage/library_1.json",
+        "scorecard": "/tmp/stage/scorecard_1.json",
+        "val": "/tmp/stage/val_1.json",
+        "S": 0.5,
+        "conflict_share": 0.1,
+        "accepted": True,
+        "n_artefacts": 1,
+        "unresolved": [],
+    }
+    base.update(extra)
+    return base
+
+
+def test_stage_outputs_compile_score_carries_anchors_unmapped() -> None:
+    """CLEAN-04: stage_outputs forwards anchors_unmapped exactly when the result carries it."""
+    from custom_components.powerguesser.engine.learning.worker import stage_outputs
+
+    out = stage_outputs(
+        "compile_score",
+        _compile_score_stage_result(anchors_unmapped=["cap_missing", "cap_gone"]),
+    )
+    assert out["anchors_unmapped"] == ["cap_missing", "cap_gone"]
+
+    # Every value is coerced to str (the supervisor joins them into a debug line).
+    coerced = stage_outputs(
+        "compile_score", _compile_score_stage_result(anchors_unmapped=[1, "sig"])
+    )
+    assert coerced["anchors_unmapped"] == ["1", "sig"]
+
+
+def test_stage_outputs_compile_score_omits_anchors_unmapped_without_key() -> None:
+    """CLEAN-04: a capture-free compile output keeps its exact shape (no key), every other key equal."""
+    from custom_components.powerguesser.engine.learning.worker import stage_outputs
+
+    without = stage_outputs("compile_score", _compile_score_stage_result())
+    assert "anchors_unmapped" not in without
+
+    with_key = stage_outputs(
+        "compile_score", _compile_score_stage_result(anchors_unmapped=["sig_x"])
+    )
+    assert {k: v for k, v in with_key.items() if k != "anchors_unmapped"} == without

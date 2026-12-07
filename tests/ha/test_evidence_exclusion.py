@@ -6,6 +6,9 @@ proposal (set + accept) and the merge alias. The rule lives in the single
 """
 
 import asyncio
+import copy
+import json
+from pathlib import Path
 from typing import Any
 
 from homeassistant.components.energy.data import EnergyManager
@@ -124,7 +127,9 @@ async def test_merge_alias_strips_evidence_and_origin(
     hass_storage: dict[str, Any],
     monkeypatch: Any,
 ) -> None:
-    """Merging a decorated candidate into a device stores a clean alias artefact."""
+    """Merging a decorated candidate stores a clean marker artefact, and no alias
+    is written before Accept (D-01): the pending-merge snapshot the refit job was
+    built from carries neither evidence nor origin."""
     target = make_switched_candidate("sig-kettle", "Kettle")
     source = make_switched_candidate("sig-oven", "Oven")
     source["evidence"] = {"v": 1, "n_runs": 2}
@@ -138,17 +143,57 @@ async def test_merge_alias_strips_evidence_and_origin(
     supervisor = entry.runtime_data.learning
     uuid = _uuid_of(entry, "Kettle")
 
+    captured: dict[str, Any] = {}
+
     async def _fake_refit(self: Any, stage: str, job_path: Any) -> dict[str, Any]:
         await asyncio.sleep(0)
-        return {"result": "", "accepted": False, "current_S": 0.0, "new_S": 0.0}
+        captured["job"] = json.loads(Path(job_path).read_text(encoding="utf-8"))
+        captured["marker"] = copy.deepcopy(devices.record(uuid).get("pending_merge"))
+        refit_path = Path(job_path).parent / "refit.json"
+        refit_path.write_text(
+            json.dumps(
+                {
+                    "reason": "gate_failed",
+                    "passed": False,
+                    "gate": None,
+                    "current_S": None,
+                    "new_S": None,
+                    "holdout_days": 7,
+                    "step_ms": 30_000,
+                    "fit_cutoff_ms": None,
+                    "n_added": 0,
+                    "n_already_counted": 0,
+                    "added_first_ms": None,
+                    "added_last_ms": None,
+                    "fit_runs": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return {
+            "stage_dir": str(Path(job_path).parent),
+            "result": str(refit_path),
+            "reason": "gate_failed",
+            "passed": False,
+        }
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _fake_refit)
 
-    await supervisor._async_merge_confirmed_devices(uuid, "sig-kettle", ["sig-oven"])
+    # The four-argument form: no device sources, one candidate source (D-01/14-01).
+    await supervisor._async_merge_confirmed_devices(uuid, "sig-kettle", [], ["sig-oven"])
     if supervisor.run_task is not None:
         await supervisor.run_task
 
-    alias = devices.record(uuid)["alias_artefacts"]["sig-oven"]
-    assert "evidence" not in alias
-    assert "origin" not in alias
-    assert alias["signature_id"] == "sig-oven"
+    # The refit job's extra artefact and the marker snapshot both carry neither key.
+    extra = captured["job"]["extra"]
+    assert extra and "evidence" not in extra[0] and "origin" not in extra[0]
+    assert extra[0]["signature_id"] == "sig-oven"
+    marker_source = captured["marker"]["sources"][0]["artefact"]
+    assert "evidence" not in marker_source
+    assert "origin" not in marker_source
+
+    # Aliases are written only on Accept: a non-gated verdict writes none.
+    rec = devices.record(uuid)
+    assert "sig-oven" not in rec["alias_artefacts"]
+    assert "sig-oven" not in rec["aliases"]
+    assert devices.pending_merge(uuid) is None

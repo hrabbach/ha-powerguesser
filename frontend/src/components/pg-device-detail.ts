@@ -1,7 +1,10 @@
 // `pg-device-detail`: the device detail pane (UI-SPEC S13).
 //
-// Cards 32 px apart, in order: header, Validation, Drift, Power traces, Evidence.
-// Read-only: no accept/retrain/retire/run_validation control. The figures come
+// Cards 32 px apart, in order: header, the proposal card (when an update is
+// available), Validation, Drift, Power traces, Evidence. The only writing
+// controls are `Accept update` and `Discard update` on the proposal card (UI-SPEC
+// S15, item 41); the rest is read-only (no accept/retrain/retire/run_validation
+// control). The figures come
 // from the live device view (the server's `devices/detail`), never the report's
 // confirmed_devices snapshot (D-15). A missing number prints `common.na`; the
 // name wraps with `overflow-wrap: anywhere`. Names and text are bindings (D-06)
@@ -9,19 +12,28 @@
 import { LitElement, css, html, nothing } from "lit";
 
 import { tokens } from "../styles/tokens.ts";
-import { t, type Lang } from "../lib/i18n.ts";
+import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatDecimal, formatRange, formatWhen } from "../lib/format.ts";
 import { validationChip } from "../lib/devices-view.ts";
 import {
   type DeviceDrift,
+  type DeviceProposal,
   type DeviceRow,
   type DeviceValidation,
   type Evidence,
+  type MergeUndo,
+  type PendingMerge,
 } from "../lib/api.ts";
 import "./pg-chip.ts";
 import "./pg-drift.ts";
 import "./pg-evidence.ts";
+import "./pg-merge-applied-card.ts";
+import "./pg-merge-pending-card.ts";
+import "./pg-proposal-card.ts";
+import type { ProposalPending } from "./pg-proposal-card.ts";
 import "./pg-traces.ts";
+import type { PgEvidence } from "./pg-evidence.ts";
+import type { PgTraces } from "./pg-traces.ts";
 
 export class PgDeviceDetail extends LitElement {
   static properties = {
@@ -33,6 +45,18 @@ export class PgDeviceDetail extends LitElement {
     evidence: { attribute: false },
     checking: { type: Boolean },
     disabled: { type: Boolean },
+    proposal: { attribute: false },
+    proposalPending: { type: String },
+    proposalError: { type: String },
+    offline: { type: Boolean },
+    // The pending-merge marker, or null (D-07, S27).
+    pendingMerge: { attribute: false },
+    // The undoable or blocked merge, or null (D-15, S29).
+    mergeUndo: { attribute: false },
+    // The start_ms whose dismissal is in flight (UI-SPEC S17 loading).
+    pendingStart: { type: Number },
+    // The tombstone id whose restore is in flight (UI-SPEC S21 loading).
+    pendingRestoreId: { type: String },
   };
 
   declare lang: Lang;
@@ -43,6 +67,14 @@ export class PgDeviceDetail extends LitElement {
   declare evidence: Evidence | null;
   declare checking: boolean;
   declare disabled: boolean;
+  declare proposal: DeviceProposal | null;
+  declare proposalPending: ProposalPending;
+  declare proposalError: string | null;
+  declare offline: boolean;
+  declare pendingMerge: PendingMerge | null;
+  declare mergeUndo: MergeUndo | null;
+  declare pendingStart: number | null;
+  declare pendingRestoreId: string | null;
 
   static styles = [
     tokens,
@@ -174,6 +206,13 @@ export class PgDeviceDetail extends LitElement {
     );
   }
 
+  /** Tell the panel to open the S25 "Add a candidate…" dialog for this device. */
+  private _emitMergeOpen(): void {
+    this.dispatchEvent(
+      new CustomEvent("pg-merge-open", { bubbles: true, composed: true }),
+    );
+  }
+
   private _chips(lang: Lang) {
     const out = [html`<pg-chip .label=${t(lang, validationChip(this.device))}></pg-chip>`];
     if (this.device.drift) {
@@ -199,7 +238,7 @@ export class PgDeviceDetail extends LitElement {
         </p>`;
     return html`
       <section class="card">
-        <h2 class="name pg-display">
+        <h2 class="name pg-display" tabindex="-1">
           ${this.device.name ?? t(lang, "candidate.unnamed")}
         </h2>
         <div class="chips">${chips}</div>
@@ -212,6 +251,15 @@ export class PgDeviceDetail extends LitElement {
             .disabled=${this.disabled}
             @click=${() => this._emitAction("compare")}
           ></pg-button>
+          ${this.device.kind === "program"
+            ? nothing
+            : html`<pg-button
+                data-action="merge-device"
+                variant="outlined"
+                .label=${t(lang, "mrg.dev.open")}
+                .disabled=${this.disabled}
+                @click=${() => this._emitMergeOpen()}
+              ></pg-button>`}
         </div>
       </section>
     `;
@@ -222,6 +270,14 @@ export class PgDeviceDetail extends LitElement {
       <dt class="pg-term">${label}</dt>
       <dd class="pg-body">${value}</dd>
     </div>`;
+  }
+
+  /** The excluded-runs line, shared by both Validation card branches (S22;
+   *  de-duplicated from the two branches in review round 2, #12). */
+  private _excludedLine(lang: Lang, n: number) {
+    return n >= 1
+      ? html`<p class="excluded pg-label">${tn(lang, "val.excluded", n)}</p>`
+      : nothing;
   }
 
   private _validationCard(lang: Lang) {
@@ -241,6 +297,7 @@ export class PgDeviceDetail extends LitElement {
                 })}
               </p>`
             : nothing}
+          ${this._excludedLine(lang, this.validation.excluded_n)}
         </section>
       `;
     }
@@ -276,8 +333,64 @@ export class PgDeviceDetail extends LitElement {
           ${holdout}
         </dl>
         <p class="basis pg-label">${basis}</p>
+        ${this._excludedLine(lang, v.excluded_n)}
       </section>
     `;
+  }
+
+  /** Move focus to the device-name heading (UI-SPEC Selection and focus: an
+   *  Accept or Discard succeeds and the focus lands on the device name). */
+  focusName(): void {
+    const name = this.renderRoot.querySelector("h2.name") as HTMLElement | null;
+    name?.focus();
+  }
+
+  /** Move focus to the S25 "Add a candidate…" button (UI-SPEC Selection and
+   *  focus: a started merge returns focus to the button that opened it). */
+  focusMergeOpen(): void {
+    const host = this.renderRoot.querySelector(
+      'pg-button[data-action="merge-device"]',
+    ) as HTMLElement | null;
+    const button = host?.shadowRoot?.querySelector("button") ?? host;
+    (button as HTMLElement | null)?.focus();
+  }
+
+  private _evidenceEl(): PgEvidence | null {
+    return this.renderRoot.querySelector("pg-evidence");
+  }
+
+  private _tracesEl(): PgTraces | null {
+    return this.renderRoot.querySelector("pg-traces");
+  }
+
+  /** Forward tile focus to the Power traces card (UI-SPEC S18 focus). */
+  focusTile(startMs: number): void {
+    this._tracesEl()?.focusTile(startMs);
+  }
+
+  /** Forward the traces heading focus (UI-SPEC S18 focus). */
+  focusTracesHeading(): void {
+    this._tracesEl()?.focusHeading();
+  }
+
+  /** Forward focus to the runs table through the Evidence card (UI-SPEC S17). */
+  focusRun(startMs: number): void {
+    this._evidenceEl()?.focusRun(startMs);
+  }
+
+  /** Forward focus to the runs heading through the Evidence card (S17). */
+  focusHeading(): void {
+    this._evidenceEl()?.focusHeading();
+  }
+
+  /** Forward focus to a dismissed row's Restore button (UI-SPEC S21). */
+  focusRestore(id: string): void {
+    this._evidenceEl()?.focusRestore(id);
+  }
+
+  /** Forward focus to the dismissed list's disclosure button (UI-SPEC S21). */
+  focusDisclosure(): void {
+    this._evidenceEl()?.focusDisclosure();
   }
 
   protected render() {
@@ -288,6 +401,30 @@ export class PgDeviceDetail extends LitElement {
     return html`
       <div class="cards">
         ${this._header(lang)}
+        ${this.proposal
+          ? html`<pg-proposal-card
+              .lang=${lang}
+              .tz=${this.tz}
+              .proposal=${this.proposal}
+              .pending=${this.proposalPending}
+              .error=${this.proposalError}
+              .offline=${this.offline}
+            ></pg-proposal-card>`
+          : this.pendingMerge
+            ? html`<pg-merge-pending-card
+                .lang=${lang}
+                .names=${this.pendingMerge.names}
+                .disabled=${this.offline}
+              ></pg-merge-pending-card>`
+            : nothing}
+        ${this.mergeUndo
+          ? html`<pg-merge-applied-card
+              .lang=${lang}
+              .tz=${this.tz}
+              .undo=${this.mergeUndo}
+              .offline=${this.offline}
+            ></pg-merge-applied-card>`
+          : nothing}
         ${this._validationCard(lang)}
         <section class="card">
           <pg-drift .lang=${lang} .tz=${this.tz} .drift=${this.drift}></pg-drift>
@@ -300,6 +437,7 @@ export class PgDeviceDetail extends LitElement {
             .id=${this.device.uuid}
             .evidence=${this.evidence}
             .disabled=${this.disabled}
+            .pendingStart=${this.pendingStart}
           ></pg-traces>
         </section>
         <section class="card">
@@ -308,6 +446,10 @@ export class PgDeviceDetail extends LitElement {
             .tz=${this.tz}
             .evidence=${this.evidence}
             .checking=${this.checking}
+            .targetKey=${"device:" + this.device.uuid}
+            .pendingStart=${this.pendingStart}
+            .pendingRestoreId=${this.pendingRestoreId}
+            .offline=${this.offline}
           ></pg-evidence>
         </section>
       </div>

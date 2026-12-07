@@ -112,6 +112,13 @@ export abstract class PgDialog extends LitElement {
     return "filled";
   }
 
+  /** The cancel button's variant. Defaults to `text` (every Phase 10-13 footer);
+   *  a dialog that owns a noun-bearing cancel overrides it with `outlined`
+   *  (UI-SPEC S25 step 6 / S26 step 7). */
+  protected cancelVariant(): ButtonVariant {
+    return "text";
+  }
+
   /** A dialog's own rule for keeping the submit disabled (UI-SPEC E4 zero-one-many:
    *  the Merge picker's submit stays disabled until one candidate is ticked).
    *  Defaults to false; the base adds the in-flight `pending` lock on top. */
@@ -237,7 +244,7 @@ export abstract class PgDialog extends LitElement {
           : nothing}
         <div class="footer">
           <pg-button
-            variant="text"
+            variant=${this.cancelVariant()}
             .label=${this._cancelLabel()}
             .disabled=${this.pending}
             @click=${() => this._cancel()}

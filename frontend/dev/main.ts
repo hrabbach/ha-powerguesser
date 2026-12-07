@@ -7,7 +7,7 @@
 // `window.__pgSurfaces`, `window.__pgAudit(cells?)` and `window.__pgRunAll(name)`,
 // which runs every scenario of a surface in this one page load and returns one
 // `__pgAudit` line per scenario.
-import { HELD, surfaces, type ClickSpec } from "./fixtures.ts";
+import { HELD, surfaces, type CellProbe, type ClickSpec } from "./fixtures.ts";
 import { allElements, nodeText, rowCheckReasons, runAudit } from "./audit.ts";
 import { clearCapture, clearDevices, clearResidual, clearTraces, session } from "../src/lib/store.ts";
 import { t, type Lang } from "../src/lib/i18n.ts";
@@ -98,7 +98,7 @@ document.documentElement.lang = lang;
 
 const root = document.getElementById("app");
 let activeAnswers: Record<string, unknown> = {};
-let activeCells: Record<string, string> = {};
+let activeCells: Record<string, CellProbe> = {};
 let scenarioName = "";
 
 function resolveAnswer(msg: Record<string, unknown>): Promise<unknown> {
@@ -163,7 +163,8 @@ function clickable(el: Element): HTMLElement {
 }
 
 async function clickSpec(spec: ClickSpec): Promise<void> {
-  const label = spec.key !== undefined ? t(lang, spec.key) : spec.text;
+  const label =
+    spec.key !== undefined ? t(lang, spec.key, spec.params) : spec.text;
   const ariaOf = (el: Element): string => {
     const own = el.getAttribute("aria-label") ?? "";
     const inner =
@@ -192,7 +193,7 @@ async function clickSpec(spec: ClickSpec): Promise<void> {
 declare global {
   interface Window {
     __pgSurfaces: typeof surfaces;
-    __pgAudit: (cells?: Record<string, string>) => string;
+    __pgAudit: (cells?: Record<string, CellProbe>) => string;
     __pgRunAll: (surfaceName: string) => Promise<string[]>;
     __pgSession: () => { draft: unknown; rangeS: number; scrollY: number };
     __pgTouchSwipe: (dy: number) => Record<string, unknown>;
@@ -279,11 +280,13 @@ window.__pgTouchSwipe = (dy: number): Record<string, unknown> => {
   };
 };
 
-window.__pgAudit = (cells?: Record<string, string>): string => {
-  // The registry holds i18n keys; resolve them to the text that must be visible.
+window.__pgAudit = (cells?: Record<string, CellProbe>): string => {
+  // The registry holds i18n keys, or a key with the values that resolve its
+  // placeholders; resolve them to the text that must be visible.
   const resolved: Record<string, string> = {};
-  for (const [cell, key] of Object.entries(cells ?? activeCells)) {
-    resolved[cell] = t(lang, key as Parameters<typeof t>[1]);
+  for (const [cell, spec] of Object.entries(cells ?? activeCells)) {
+    resolved[cell] =
+      typeof spec === "string" ? t(lang, spec) : t(lang, spec.key, spec.params);
   }
   const outcome = runAudit(resolved);
   // The plan 11-08 row checks (UI-SPEC Verification Matrix rows 15, 19, 20, 21, 25).
@@ -305,6 +308,9 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
     activeAnswers = scenario.answers();
     activeCells = scenario.cells;
     scenarioName = scenario.name;
+    // An offline scenario mounts with hass.connected false, so the panel's write
+    // controls render aria-disabled (UI-SPEC Banners Offline).
+    hass.connected = scenario.offline !== true;
     clearTraces();
     clearDevices();
     clearCapture();

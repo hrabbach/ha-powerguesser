@@ -73,6 +73,7 @@ async def _compile(
     round_no: int,
     proposal: dict[str, Any],
     incumbent: dict[str, Any] | None,
+    capture_anchors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     def _write() -> Path:
         (stage_dir / f"proposal_{round_no}.json").write_text(
@@ -90,6 +91,10 @@ async def _compile(
             "prior": [],
             "decisions": {},
         }
+        # CLEAN-04: only a job that carried capture_anchors gains the key, so the
+        # other contract calls keep the exact pre-change job shape.
+        if capture_anchors:
+            job["capture_anchors"] = capture_anchors
         path = stage_dir / f"job_compile_{round_no}.json"
         path.write_text(json.dumps(job), encoding="utf-8")
         return path
@@ -238,3 +243,51 @@ async def test_real_worker_reports_its_own_peak_memory(
     match = re.search(r"peak memory (\d+) MB", lines[0])
     assert match is not None, lines[0]
     assert 0 < int(match.group(1)) < 300, lines[0]
+
+
+@pytest.mark.slow
+async def test_real_worker_forwards_unmapped_anchor(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict,
+) -> None:
+    """CLEAN-04: the real worker returns anchors_unmapped through _async_run_stage.
+
+    A compile_score job carrying a capture anchor whose rise/fall sit far outside
+    every episode row returns ``anchors_unmapped`` naming that signature through
+    the real subprocess: worker.compile_score drops the anchor, worker.stage_outputs
+    (the ``done`` event's outputs) forwards it, and the supervisor hands it back
+    unchanged. The two supervisor consumers in learning.py stay untouched.
+    """
+    energy_manager.data = std_prefs
+    _set_std_powers(hass)
+    entry = await async_setup_via_flow(hass)
+    await async_fill_synth_buffer(hass, entry, spec=SynthSpec(days=22, washer=True))
+    supervisor = entry.runtime_data.learning
+
+    stage_dir = Path(hass.config.path(BUFFER_DIR, LEARNING_DIR, "unmapped_anchor"))
+    digest, _extract_job = await _extract(hass, supervisor, stage_dir)
+    switched = [c["id"] for c in digest["clusters"] if c.get("kind") == "switched"]
+    assert switched, digest
+    proposal = {
+        "analysis": "Contract test.",
+        "schema_version": 1,
+        "devices": [_device("d1", switched[0])],
+        "rejected_clusters": [],
+        "merge_suggestions": [],
+    }
+
+    # A made-up signature whose rise/fall lie far after every real episode row.
+    far_ms = 10**13
+    out = await _compile(
+        hass,
+        supervisor,
+        stage_dir,
+        1,
+        proposal,
+        None,
+        capture_anchors=[
+            {"signature_id": "cap_missing", "rise_ms": far_ms, "fall_ms": far_ms + 1000}
+        ],
+    )
+    assert out["anchors_unmapped"] == ["cap_missing"]

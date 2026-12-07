@@ -1,0 +1,34 @@
+{
+ "data": {
+  "llm_api_key": "sk-test-secret",
+  "llm_base_url": "http://llm.test/v1",
+  "llm_model": "m1",
+  "llm_probe": {
+   "model_returned": "m1",
+   "probed_at": "2026-11-21T23:00:00+00:00",
+   "send_temperature": true,
+   "strategy": "json_schema",
+   "token_param": "max_completion_tokens"
+  }
+ },
+ "domain": "powerguesser",
+ "entry_id": "01M96YFXRJ7741Z55TN4DFY4AN",
+ "minor_version": 1,
+ "options": {},
+ "subentries": [
+  {
+   "data": {
+    "device_uuid": "504ed1644fe148a487a9a90e9b790a45",
+    "name": "Kettle",
+    "signature_id": "sig-kettle"
+   },
+   "subentry_id": "01M96YFYKRE0F62SP7SYNXZYZB",
+   "subentry_type": "device",
+   "title": "Kettle",
+   "unique_id": "504ed1644fe148a487a9a90e9b790a45"
+  }
+ ],
+ "title": "PowerGuesser",
+ "unique_id": null,
+ "version": 1
+}

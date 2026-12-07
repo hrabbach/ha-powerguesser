@@ -15,6 +15,7 @@ import {
   reloadRequired,
 } from "./lib/version.ts";
 import {
+  acceptProposal,
   cancelCapture,
   captureResidual,
   captureState,
@@ -23,7 +24,9 @@ import {
   compareTargets,
   createCapture,
   deleteCapture,
+  discardProposal,
   dismissCandidate,
+  dismissOccurrence,
   errorCode,
   fetchInfo,
   getCandidate,
@@ -36,8 +39,11 @@ import {
   rawCode,
   reassignCapture,
   renameCandidate,
+  restoreOccurrence,
   startCapture,
+  startMerge,
   stopCapture,
+  undoMerge,
   type CandidateDetail,
   type CandidateRow,
   type CaptureOpen,
@@ -49,8 +55,11 @@ import {
   type CompareSide,
   type CompareView,
   type DeviceDetail,
+  type DismissAnswer,
   type HomeAssistant,
+  type MergeCandidate,
   type MergeSource,
+  type MergeTarget,
   type PanelInfo,
   type PowerguesserInfo,
   type PreviewAnswer,
@@ -59,6 +68,7 @@ import {
   type Target,
   type TargetKind,
 } from "./lib/api.ts";
+import { formatWhen } from "./lib/format.ts";
 import {
   createEnabled,
   createOutcome,
@@ -77,6 +87,9 @@ import {
   afterReloadList,
   bannerStack,
   detailOutcome,
+  dismissToastKey,
+  focusAfterRemoval,
+  focusAfterRestore,
   initialSelection,
   listView,
   refreshFailureSurface,
@@ -84,7 +97,9 @@ import {
   type BannerKind,
   type ComparePickRow,
   type DialogKind,
+  type FocusTarget,
   type ListView,
+  type RestoreFocusTarget,
   type TabId,
 } from "./lib/ui-state.ts";
 import { session } from "./lib/store.ts";
@@ -104,15 +119,23 @@ import "./components/pg-capture-reassign-dialog.ts";
 import "./components/pg-rename-dialog.ts";
 import "./components/pg-confirm-dialog.ts";
 import "./components/pg-merge-dialog.ts";
+import "./components/pg-merge-device-dialog.ts";
+import "./components/pg-merge-undo-dialog.ts";
 import "./components/pg-dismiss-dialog.ts";
 import "./components/pg-compare-dialog.ts";
 import "./components/pg-compare.ts";
 import "./components/pg-toast.ts";
+import "./components/pg-occurrence-dismiss-dialog.ts";
 import type { PgDialog } from "./components/pg-dialog.ts";
+import type { PgOccurrenceDismissDialog } from "./components/pg-occurrence-dismiss-dialog.ts";
+import { TOAST_ACTION_MS, type ToastAction } from "./components/pg-toast.ts";
 import type { PgToast } from "./components/pg-toast.ts";
+import type { Occurrence } from "./components/pg-runs-table.ts";
 import type { PgCandidateDetail } from "./components/pg-candidate-detail.ts";
 import type { PgCandidateList } from "./components/pg-candidate-list.ts";
 import type { PgDeviceList } from "./components/pg-device-list.ts";
+import type { PgDeviceDetail } from "./components/pg-device-detail.ts";
+import type { ProposalPending } from "./components/pg-proposal-card.ts";
 import type { PgCompareDialog } from "./components/pg-compare-dialog.ts";
 
 // A bundle cannot contain its own hash (RESEARCH Pitfall 2): read the hash of
@@ -122,6 +145,14 @@ const LOADED_HASH = hashFromModuleUrl(import.meta.url);
 // The two-pane breakpoint (UI-SPEC Responsive Contract), matched in JS only to
 // decide the initial selection.
 const WIDE_MIN_PX = 840;
+
+/** The detail of a `pg-occurrence-dismiss` event from the runs table (UI-SPEC S17). */
+interface OccurrenceDismissDetail {
+  start_ms: number;
+  plug_labelled: boolean;
+  when_ms: number;
+  origin: string;
+}
 
 // The marker put on the pushed history entry for the narrow detail view
 // (UI-SPEC Layout, single pane): a popstate with this state returns to the list.
@@ -296,6 +327,16 @@ export class PowerguesserPanel extends LitElement {
   // post-action selection follows the UI-SPEC Selection and focus rule.
   private _actionPreviousIds: string[] = [];
   private _actionRemovedId = "";
+  // The S26 Review merge-into-device picker (D-09b): the eligible targets from the
+  // list read, the hidden-by-merge count, the open/in-flight/error flags and the
+  // candidate captured when it opens (a reload can clear `_detail` meanwhile).
+  private _mergeTargets: MergeTarget[] = [];
+  private _mergeHiddenN = 0;
+  private _reviewMergeOpen = false;
+  private _reviewMergePending = false;
+  private _reviewMergeError: string | null = null;
+  private _reviewMergeConflict = false;
+  private _reviewMergeTarget: CandidateRow | null = null;
   // True while the narrow detail view has pushed a history entry; the back
   // arrow and the post-action return pop it only then, so history.back() can
   // never leave the panel (10-06 shipped the pushState path).
@@ -332,6 +373,44 @@ export class PowerguesserPanel extends LitElement {
   // True while a device conflict (a vanished device on refresh) rides the
   // Phase 10 conflict banner (S13 stale).
   private _devConflict = false;
+  // The proposal accept/discard in flight, the typed error shown on the S15
+  // card and the stale banner shown when a proposal answers `conflict`
+  // (PROP-01, UI-SPEC S15, S23).
+  private _devProposalPending: ProposalPending = null;
+  private _devProposalError: string | null = null;
+  private _devProposalConflict = false;
+  // The S25 device merge dialog (D-09a): open flag, in-flight lock, typed error,
+  // the stale-start banner flag, and the device/candidates captured when it opens
+  // (a reload can clear `_devDetail` while the dialog is open).
+  private _devMergeOpen = false;
+  private _devMergePending = false;
+  private _devMergeError: string | null = null;
+  private _devMergeConflict = false;
+  private _devMergeUuid: string | null = null;
+  private _devMergeExpectV: number | null = null;
+  private _devMergeCandidates: MergeCandidate[] = [];
+
+  // The S29 undo dialog (D-15, MRG-07): the in-flight lock, the typed error, the
+  // stale/refused banner flags and the device uuid + guard token captured at open.
+  private _undoPending = false;
+  private _undoError: string | null = null;
+  private _undoStale = false;
+  private _undoBlocked = false;
+  private _undoUuid: string | null = null;
+  private _undoExpectV: number | null = null;
+  // The occurrence dismissal (DISM-01, DISM-04): the start_ms whose request is
+  // in flight (its row button shows the pending label), and the stale-run banner
+  // flag raised when Dismiss or Undo answers `conflict` (UI-SPEC S23).
+  private _occPendingStart: number | null = null;
+  private _occConflict = false;
+  // The tombstone id whose restore is in flight (the S21 row's pending label).
+  private _occPendingRestore: string | null = null;
+  // The S20 plug-labelled confirm dialog state (DISM-05): the run it acts on,
+  // its target, its in-flight lock and its typed error line.
+  private _occDialogDetail: OccurrenceDismissDetail | null = null;
+  private _occDialogTarget: Target | null = null;
+  private _occDialogPending = false;
+  private _occDialogError: string | null = null;
   // The Devices tab's validation report (D-17) and its read state.
   private _report: ReportView | null = null;
   private _reportLoading = false;
@@ -492,6 +571,9 @@ export class PowerguesserPanel extends LitElement {
     this._detailLoading = false;
     this._detailError = null;
     this._detailRequestedFor = null;
+    this._occPendingStart = null;
+    this._occPendingRestore = null;
+    this._occConflict = false;
     this._pushedHistory = false;
   }
 
@@ -596,6 +678,7 @@ export class PowerguesserPanel extends LitElement {
         return "superseded";
       }
       const ids = list.candidates.map((row) => row.signature_id);
+      const previousSelected = this._selected;
       if (this._rows === null) {
         // The first load: the two-pane layout selects the first row.
         this._selected = initialSelection(ids, this._wide);
@@ -603,10 +686,24 @@ export class PowerguesserPanel extends LitElement {
         // A reload keeps the selection only while it is still listed (D-10).
         this._selected = afterReloadList(this._selected, ids, this._wide).select;
       }
+      if (
+        previousSelected !== null &&
+        previousSelected !== this._selected &&
+        this._tab !== "devices"
+      ) {
+        // A refresh that replaced the selection (the old row vanished and
+        // `afterReloadList` picked the first row) never runs `_clearDetail` on
+        // the kept-selection path, so the old selection's occurrence guards
+        // would otherwise strand on the new one: settle them so a stale
+        // dismiss/restore completion drops cleanly (review round 4, #13).
+        this._settleOccurrenceTransients();
+      }
       this._rows = list.candidates;
       this._total = list.total;
       this._truncated = list.truncated;
       this._orphanCount = list.orphan_count;
+      this._mergeTargets = list.merge_targets ?? [];
+      this._mergeHiddenN = list.merge_hidden_n ?? 0;
       if (this._selected === null) {
         this._clearDetail();
       } else {
@@ -740,8 +837,26 @@ export class PowerguesserPanel extends LitElement {
       session.devices = { rows: list.devices, loading: false, error: null };
       if (this._devSelected === null) {
         this._clearDeviceDetail();
-      } else if (this._tab === "devices") {
-        this._ensureDeviceDetail();
+      } else {
+        if (
+          hadRows &&
+          previousSelected !== null &&
+          previousSelected !== this._devSelected
+        ) {
+          // A reload that replaced the selection (the old uuid vanished and
+          // `afterReloadList` picked the first row) leaves the old selection's
+          // transients in place — `_clearDeviceDetail` runs only when the
+          // selection becomes null. Settle them so a stale Accept/Discard or
+          // Dismiss/Undo completion cannot strand its pending guard or stale
+          // banner on the new selection (review round 4, #12/#13).
+          this._settleProposalTransients();
+          if (this._tab === "devices") {
+            this._settleOccurrenceTransients();
+          }
+        }
+        if (this._tab === "devices") {
+          this._ensureDeviceDetail();
+        }
       }
       // A reload that dropped or replaced the selection took the open detail —
       // and the keyboard focus inside it — away: move focus to the new row or
@@ -1768,6 +1883,25 @@ export class PowerguesserPanel extends LitElement {
     this._devDetailLoading = false;
     this._devDetailError = null;
     this._devDetailRequestedFor = null;
+    this._devProposalPending = null;
+    this._devProposalError = null;
+    this._devProposalConflict = false;
+    this._devMergeOpen = false;
+    this._devMergePending = false;
+    this._devMergeError = null;
+    this._devMergeConflict = false;
+    this._devMergeUuid = null;
+    this._devMergeExpectV = null;
+    this._devMergeCandidates = [];
+    this._undoPending = false;
+    this._undoError = null;
+    this._undoStale = false;
+    this._undoBlocked = false;
+    this._undoUuid = null;
+    this._undoExpectV = null;
+    this._occPendingStart = null;
+    this._occPendingRestore = null;
+    this._occConflict = false;
     this._pushedHistory = false;
   }
 
@@ -1796,6 +1930,8 @@ export class PowerguesserPanel extends LitElement {
       if (this._devSelected === id) {
         this._devDetail = detail;
         this._devConflict = false;
+        // A fresh read replaces the card's proposal, so its error line clears.
+        this._devProposalError = null;
       }
     } catch (err) {
       if (seq !== this._devDetailRequestSeq) {
@@ -1814,6 +1950,12 @@ export class PowerguesserPanel extends LitElement {
           // the conflict banner's action or the list heading, mirroring the
           // Review tab's conflict path (review !26).
           void this.updateComplete.then(() => this._focusDeviceList());
+        } else if (this._devDetail !== null) {
+          // A failed RE-read of an already-loaded detail rides the Phase 13
+          // action-error banner, so the S27 card stays visible with the error
+          // above it (UI-SPEC S27 error); a first read with no detail shows the
+          // detail-error block instead.
+          this._actionError = code;
         } else {
           this._devDetailError = code;
         }
@@ -1906,6 +2048,12 @@ export class PowerguesserPanel extends LitElement {
       this._closeCompare();
     }
     this._tab = id;
+    // A stale banner belongs to the surface that raised it: a Devices proposal
+    // conflict or a Review stale-run banner must not keep rendering (with an
+    // action that reloads a hidden detail) on an unrelated tab (review round 4,
+    // #10).
+    this._devProposalConflict = false;
+    this._occConflict = false;
     if (id === "devices") {
       this._ensureDeviceDetail();
     } else if (id === "capture") {
@@ -1933,6 +2081,9 @@ export class PowerguesserPanel extends LitElement {
     }
     // Selecting another device clears a stale conflict and the previous detail.
     this._devConflict = false;
+    this._devProposalConflict = false;
+    this._devProposalPending = null;
+    this._devProposalError = null;
     this._clearDeviceDetail();
     this._devSelected = id;
     if (!this._wide) {
@@ -1942,6 +2093,1053 @@ export class PowerguesserPanel extends LitElement {
     this._ensureDeviceDetail();
     this.requestUpdate();
   };
+
+  /** Accept update on the S15 card (PROP-01, D-03): the panel owns the request,
+   *  the card only dispatches the event. */
+  private _onProposalAccept = (): void => {
+    void this._submitProposal("accept");
+  };
+
+  /** Discard update on the S15 card (PROP-01, D-03). */
+  private _onProposalDiscard = (): void => {
+    void this._submitProposal("discard");
+  };
+
+  /** Send Accept/Discard with `expect` = the proposal's `proposed_at`. Both
+   *  buttons lock while it is in flight; success re-reads the list and detail so
+   *  the card and the row chip disappear on that read, then focus moves to the
+   *  device name. A `conflict` keeps the card, applies nothing and raises
+   *  `banner.prop_stale`; any other code shows the card's error line (S15, S23). */
+  private async _submitProposal(kind: "accept" | "discard"): Promise<void> {
+    const detail = this._devDetail;
+    const proposal = detail?.proposal ?? null;
+    if (detail === null || proposal === null || this._devProposalPending !== null) {
+      return;
+    }
+    const uuid = detail.device.uuid;
+    // Read the proposal's source into a local before the request, so a re-read
+    // after the await can never switch the toast choice (review L481@3fab1ca).
+    const source = proposal.source;
+    this._devProposalPending = kind;
+    this._devProposalError = null;
+    // A fresh attempt clears any earlier stale-conflict banner, so a banner from a
+    // previous conflict does not survive a later successful Accept/Discard
+    // (review round 2, #16).
+    this._devProposalConflict = false;
+    this.requestUpdate();
+    try {
+      if (kind === "accept") {
+        await acceptProposal(this.hass, uuid, proposal.proposed_at);
+      } else {
+        await discardProposal(this.hass, uuid, proposal.proposed_at);
+      }
+      // A device switch mid-flight clears `_devProposalPending`; the stale
+      // completion must not unlock or overwrite the new selection with a toast,
+      // a conflict reset, a list reload or a focus move (review round 3, #12).
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      this._devProposalPending = null;
+      this._devProposalConflict = false;
+      this._showProposalToast(kind, detail.device.name, source);
+      // Re-read the list and the open detail: the card and the row chip go away
+      // on that read (server truth).
+      this._devDetailRequestedFor = null;
+      await this._loadDevices();
+      void this.updateComplete.then(() => this._focusDeviceName());
+    } catch (err) {
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      this._devProposalPending = null;
+      const code = rawCode(err);
+      if (code === "conflict") {
+        // Nothing is applied; the card stays visible and undimmed. Further
+        // presses answer the same way until Reload device (S15 stale, S23).
+        this._devProposalConflict = true;
+        this._devProposalError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => this._focusProposalBanner());
+      } else {
+        this._devProposalError = code;
+        this.requestUpdate();
+      }
+    }
+  }
+
+  /** The stale-proposal banner action (S23): re-read the list, detail and
+   *  proposal; keep the selection while the uuid is still listed, else return to
+   *  the list. */
+  private _onProposalReload = (): void => {
+    this._devProposalConflict = false;
+    this._devProposalError = null;
+    this._devDetailRequestedFor = null;
+    void this._loadDevices().then(() => {
+      void this.updateComplete.then(() => {
+        if (this._devSelected !== null) {
+          this._focusDeviceName();
+        } else {
+          this._focusDeviceList();
+        }
+      });
+    });
+  };
+
+  /** Show the accept/discard success toast with the device name (S15 success).
+   *  A merge proposal uses the merge toasts (S28); every other source keeps the
+   *  Phase 13 keys. `source` is captured before the request, never re-read. */
+  private _showProposalToast(
+    kind: "accept" | "discard",
+    name: string | null,
+    source: string,
+  ): void {
+    const merge = source === "merge";
+    const key =
+      kind === "accept"
+        ? merge
+          ? "toast.mrg_accepted"
+          : "toast.prop_accepted"
+        : merge
+          ? "toast.mrg_discarded"
+          : "toast.prop_discarded";
+    const shown = name || t(this._lang, "candidate.unnamed");
+    const text = t(this._lang, key, { name: shown });
+    (this.renderRoot.querySelector("pg-toast") as PgToast | null)?.show(text);
+  }
+
+  // --- Device merge start (S25; MRG-01, D-09a, D-10) ------------------------
+
+  /** The S25 "Add a candidate…" button on a device detail fires this. The device,
+   *  its active-version guard and its eligible candidates are captured now, so a
+   *  reload while the dialog is open cannot silently change the target. */
+  private _onMergeDeviceOpen = (): void => {
+    const detail = this._devDetail;
+    if (detail === null) {
+      return;
+    }
+    this._devMergeUuid = detail.device.uuid;
+    this._devMergeExpectV = detail.active_v;
+    this._devMergeCandidates = detail.merge_candidates ?? [];
+    this._devMergeOpen = true;
+    this._devMergePending = false;
+    this._devMergeError = null;
+    this._devMergeConflict = false;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._devMergeDialogEl()?.open());
+  };
+
+  private _onDevMergeCancel = (): void => {
+    this._devMergeOpen = false;
+    this._devMergeError = null;
+    this.requestUpdate();
+  };
+
+  /** The S25 dialog element (its class distinguishes it from the candidate one). */
+  private _devMergeDialogEl(): PgDialog | null {
+    return this.renderRoot.querySelector(
+      "pg-merge-dialog.merge-device",
+    ) as PgDialog | null;
+  }
+
+  /** The S25 dialog's rows: the eligible merge candidates captured at open. */
+  private _devMergeRows(): MergeCandidate[] {
+    return this._devMergeCandidates;
+  }
+
+  /** Start a merge into a device (S25). The request carries the device's
+   *  `active_v` and every ticked source's `expect` token; success closes the
+   *  dialog, shows `toast.mrg_started` with the first ticked candidate's name,
+   *  re-reads the device and returns focus to the Add a candidate… button
+   *  (UI-SPEC S25 success). A `conflict` closes the dialog and shows
+   *  `banner.mrg_start_stale` with `Reload device`; any other code shows
+   *  `error.generic` with `{code}` in the dialog's alert slot. */
+  private _onDevMergeSubmit = async (event: Event): Promise<void> => {
+    const detail = (event as CustomEvent<{ sources?: MergeSource[] }>).detail;
+    if (this._devMergePending) {
+      return;
+    }
+    const uuid = this._devMergeUuid;
+    const expectV = this._devMergeExpectV;
+    const dialog = this._devMergeDialogEl();
+    if (uuid === null || expectV === null) {
+      // No captured target to guard the write with: close with the stale banner.
+      this._devMergeOpen = false;
+      this._devMergeConflict = true;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    const sources = detail.sources ?? [];
+    this._devMergePending = true;
+    this._devMergeError = null;
+    this._devMergeConflict = false;
+    this.requestUpdate();
+    try {
+      await startMerge(this.hass, uuid, expectV, sources);
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      this._devMergePending = false;
+      this._devMergeOpen = false;
+      // The toast names the first ticked candidate, before the re-read drops the
+      // captured candidate snapshot (S25 success; L509@3fab1ca).
+      this._showMergeStartedToast(sources);
+      this.requestUpdate();
+      void this.updateComplete.then(() => {
+        dialog?.close();
+        this._focusMergeDeviceButton();
+      });
+      // Re-read the list and the open detail: the S27 card appears on that read.
+      this._devDetailRequestedFor = null;
+      await this._loadDevices();
+    } catch (err) {
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      this._devMergePending = false;
+      const code = rawCode(err);
+      if (code === "conflict") {
+        this._devMergeOpen = false;
+        this._devMergeConflict = true;
+        this._devMergeError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          dialog?.close();
+          this._focusDevMergeBanner();
+        });
+      } else {
+        this._devMergeError = t(this._lang, "error.generic", { code });
+        this.requestUpdate();
+      }
+    }
+  };
+
+  /** The S25 success toast: `toast.mrg_started` names the first ticked candidate
+   *  only (its stream table defines a single `{name}` placeholder; L509@3fab1ca). */
+  private _showMergeStartedToast(sources: readonly MergeSource[]): void {
+    const first = sources[0]?.signature_id;
+    const row = this._devMergeCandidates.find(
+      (candidate) => candidate.signature_id === first,
+    );
+    const name = row?.name || t(this._lang, "candidate.unnamed");
+    const text = t(this._lang, "toast.mrg_started", { name });
+    (this.renderRoot.querySelector("pg-toast") as PgToast | null)?.show(text);
+  }
+
+  /** The S25 stale-start banner action: re-read the list and the device detail. */
+  private _onDeviceMergeReload = (): void => {
+    this._devMergeConflict = false;
+    this._devMergeError = null;
+    this._devDetailRequestedFor = null;
+    void this._loadDevices().then(() => {
+      void this.updateComplete.then(() => {
+        if (this._devSelected !== null) {
+          this._focusDeviceName();
+        } else {
+          this._focusDeviceList();
+        }
+      });
+    });
+  };
+
+  private _focusMergeDeviceButton(): void {
+    this._deviceDetailEl()?.focusMergeOpen();
+  }
+
+  private _focusDevMergeBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.dev-merge-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as
+      | HTMLElement
+      | null;
+    button?.focus();
+  }
+
+  // --- Undo an accepted merge (S29; MRG-07, D-15, D-16) ----------------------
+
+  /** The S29 "Undo merge…" button on the Last merge card fires this. The device
+   *  and its guard token are captured now, so a reload while the dialog is open
+   *  cannot silently change the write. The check is re-done here (state, token,
+   *  connection), even though the card only emits in the undoable state (review
+   *  L532@3fab1ca). */
+  private _onMergeUndoOpen = (): void => {
+    const detail = this._devDetail;
+    const undo = detail?.merge_undo ?? null;
+    if (
+      detail === null ||
+      undo === null ||
+      undo.state !== "available" ||
+      typeof undo.expect_v !== "number" ||
+      this.hass.connected !== true
+    ) {
+      return;
+    }
+    this._undoUuid = detail.device.uuid;
+    this._undoExpectV = undo.expect_v;
+    this._undoPending = false;
+    this._undoError = null;
+    this._undoStale = false;
+    this._undoBlocked = false;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._mergeUndoDialogEl()?.open());
+  };
+
+  private _onMergeUndoCancel = (): void => {
+    this._undoPending = false;
+    this._undoError = null;
+    this.requestUpdate();
+  };
+
+  /** The S29 undo dialog element. */
+  private _mergeUndoDialogEl(): PgDialog | null {
+    return this.renderRoot.querySelector(
+      "pg-merge-undo-dialog",
+    ) as PgDialog | null;
+  }
+
+  /** Confirm Undo merge (S29): send the captured `expect_v`, close the dialog and
+   *  show `toast.mrg_undone`, then re-read the list and the open detail so the
+   *  card and chip disappear on that read; focus lands on the device name. A
+   *  `conflict` closes with `banner.mrg_undo_stale`; `merge_undo_blocked` closes
+   *  with `banner.mrg_undo_blocked`; any other code keeps the dialog open with
+   *  `error.generic` and its `{code}` (S29 states). */
+  private _onMergeUndoSubmit = async (): Promise<void> => {
+    if (this._undoPending) {
+      return;
+    }
+    const uuid = this._undoUuid;
+    const expectV = this._undoExpectV;
+    const dialog = this._mergeUndoDialogEl();
+    if (uuid === null || expectV === null) {
+      // No captured target to guard the write with: close with the stale banner.
+      this._undoStale = true;
+      this._undoError = null;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    this._undoPending = true;
+    this._undoError = null;
+    this._undoStale = false;
+    this._undoBlocked = false;
+    this.requestUpdate();
+    try {
+      await undoMerge(this.hass, uuid, expectV);
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      this._undoPending = false;
+      const name =
+        this._devDetail?.device.name ?? t(this._lang, "candidate.unnamed");
+      this._showToastText(t(this._lang, "toast.mrg_undone", { name }));
+      this._devDetailRequestedFor = null;
+      void this.updateComplete.then(() => dialog?.close());
+      await this._loadDevices();
+      void this.updateComplete.then(() => this._focusDeviceName());
+    } catch (err) {
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      this._undoPending = false;
+      const code = rawCode(err);
+      if (code === "conflict") {
+        // The merge can no longer be undone (the device changed, or it was
+        // already undone): close and show the stale banner, change nothing.
+        this._undoStale = true;
+        this._undoError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          dialog?.close();
+          this._focusMergeUndoBanner();
+        });
+      } else if (code === "merge_undo_blocked") {
+        // A race with a newer version: refused (D-15), nothing changes.
+        this._undoBlocked = true;
+        this._undoError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          dialog?.close();
+          this._focusMergeUndoBanner();
+        });
+      } else {
+        this._undoError = t(this._lang, "error.generic", { code });
+        this.requestUpdate();
+      }
+    }
+  };
+
+  /** The S29 banner action (both banners): re-read the list and the open detail;
+   *  keep focus on the device name while it is still selected. */
+  private _onMergeUndoReload = (): void => {
+    this._undoStale = false;
+    this._undoBlocked = false;
+    this._undoError = null;
+    this._devDetailRequestedFor = null;
+    void this._loadDevices().then(() => {
+      void this.updateComplete.then(() => {
+        if (this._devSelected !== null) {
+          this._focusDeviceName();
+        } else {
+          this._focusDeviceList();
+        }
+      });
+    });
+  };
+
+  /** Focus the visible undo banner's action (S29 stale or refused). */
+  private _focusMergeUndoBanner(): void {
+    const banner =
+      this.renderRoot.querySelector("pg-banner.mrg-undo-stale") ??
+      this.renderRoot.querySelector("pg-banner.mrg-undo-blocked");
+    const button = banner?.shadowRoot?.querySelector(".action") as
+      | HTMLElement
+      | null;
+    button?.focus();
+  }
+
+  // --- Review merge into a device (S26; MRG-01, D-09b, D-10) ----------------
+
+  /** The candidate detail's "Merge into device…" button fires this. The candidate
+   *  is captured now, so a reload while the picker is open cannot change the source. */
+  private _onReviewMergeDeviceOpen = (): void => {
+    const row = this._detail?.candidate ?? null;
+    if (row === null) {
+      return;
+    }
+    this._reviewMergeTarget = row;
+    this._reviewMergeOpen = true;
+    this._reviewMergePending = false;
+    this._reviewMergeError = null;
+    this._reviewMergeConflict = false;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._reviewMergeDialogEl()?.open());
+  };
+
+  private _onReviewMergeCancel = (): void => {
+    this._reviewMergeOpen = false;
+    this._reviewMergeError = null;
+    this.requestUpdate();
+  };
+
+  private _reviewMergeDialogEl(): PgDialog | null {
+    return this.renderRoot.querySelector(
+      "pg-merge-device-dialog",
+    ) as PgDialog | null;
+  }
+
+  /** Start a merge from Review (S26): one source (the captured candidate) into
+   *  the picked device, guarded by the device's `expect_v` and the candidate's
+   *  `expect`. Success removes the candidate in place, shows
+   *  `toast.mrg_started_device` with `Open device` and re-reads the list; a
+   *  `conflict` closes the dialog and shows `banner.mrg_start_stale` with
+   *  `Reload list`; any other code shows `error.generic` with `{code}`. */
+  private _onReviewMergeSubmit = async (event: Event): Promise<void> => {
+    const picked =
+      (event as CustomEvent<{ target?: MergeTarget | null }>).detail?.target ??
+      null;
+    const row = this._reviewMergeTarget;
+    if (this._reviewMergePending) {
+      return;
+    }
+    const dialog = this._reviewMergeDialogEl();
+    if (row === null || picked === null) {
+      // No captured source or no pick: close with the stale banner, start nothing.
+      this._reviewMergeOpen = false;
+      this._reviewMergeConflict = true;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    this._reviewMergePending = true;
+    this._reviewMergeError = null;
+    this._reviewMergeConflict = false;
+    this._actionError = null;
+    // The post-action selection rule reads the ids and the acted-on candidate.
+    this._actionPreviousIds = (this._rows ?? []).map((r) => r.signature_id);
+    this._actionRemovedId = row.signature_id;
+    this.requestUpdate();
+    try {
+      await startMerge(this.hass, picked.uuid, picked.expect_v, [
+        { signature_id: row.signature_id, expect: row.expect },
+      ]);
+      this._reviewMergePending = false;
+      this._reviewMergeOpen = false;
+      const name = row.name || t(this._lang, "candidate.unnamed");
+      const device = picked.name || t(this._lang, "candidate.unnamed");
+      this.requestUpdate();
+      void this.updateComplete.then(async () => {
+        dialog?.close();
+        this._showMergeStartedDeviceToast(name, device, picked.uuid);
+        const status = await this._loadList(true);
+        if (status !== "ok") {
+          return;
+        }
+        await this._afterActionApply("merge");
+      });
+    } catch (err) {
+      this._reviewMergePending = false;
+      const code = rawCode(err);
+      if (code === "conflict") {
+        this._reviewMergeOpen = false;
+        this._reviewMergeConflict = true;
+        this._reviewMergeError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          dialog?.close();
+          this._focusReviewMergeBanner();
+        });
+      } else {
+        this._reviewMergeError = t(this._lang, "error.generic", { code });
+        this.requestUpdate();
+      }
+    }
+  };
+
+  /** The S26 success action toast (10 s): `Open device` switches to the Devices
+   *  tab with that device selected. */
+  private _showMergeStartedDeviceToast(
+    name: string,
+    device: string,
+    uuid: string,
+  ): void {
+    const text = t(this._lang, "toast.mrg_started_device", { name, device });
+    const action: ToastAction = {
+      label: t(this._lang, "mrg.open_device"),
+      onAction: () => this._openDeviceFromToast(uuid),
+    };
+    this._showActionToast(text, action);
+  }
+
+  /** Open device (the S26 toast action): the Devices tab, that device selected,
+   *  focus on its name (UI-SPEC S26 success, Selection and focus). */
+  private _openDeviceFromToast = (uuid: string): void => {
+    this._tab = "devices";
+    this._devConflict = false;
+    this._devProposalConflict = false;
+    this._devMergeConflict = false;
+    this._devSelected = uuid;
+    this.requestUpdate();
+    void this._loadDevices().then(() => {
+      this._ensureDeviceDetail();
+      void this.updateComplete.then(() => this._focusDeviceName());
+    });
+  };
+
+  private _onReviewMergeReload = (): void => {
+    this._reviewMergeConflict = false;
+    this._reviewMergeError = null;
+    void this._onReloadList();
+  };
+
+  private _focusReviewMergeBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.review-merge-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as
+      | HTMLElement
+      | null;
+    button?.focus();
+  }
+
+  // --- Occurrence dismissal (DISM-01, DISM-04; UI-SPEC S17, S19, S23) --------
+
+  /** The open detail's occurrence target (candidate or device), or null. */
+  private _occurrenceTarget(): Target | null {
+    if (this._tab === "devices") {
+      const uuid = this._devDetail?.device.uuid;
+      return uuid ? { kind: "device", id: uuid } : null;
+    }
+    const sig = this._detail?.candidate.signature_id;
+    return sig ? { kind: "candidate", id: sig } : null;
+  }
+
+  /** True while the open detail's occurrence target is still the one an in-flight
+   *  occurrence request started against (DISM-01, review round 3, #13).
+   *
+   *  A device/candidate switch clears the pending guard (`_clearDeviceDetail` /
+   *  `_clearDetail`), so a stale completion must not then unlock or overwrite the
+   *  new selection: it re-checks this before mutating pending, the toast or a
+   *  banner. A request that started with no open detail (`null`) matches only
+   *  while no detail is open. */
+  private _sameOccurrenceTarget(target: Target | null): boolean {
+    const now = this._occurrenceTarget();
+    if (target === null) {
+      return now === null;
+    }
+    if (now === null || now.kind !== target.kind || now.id !== target.id) {
+      return false;
+    }
+    // A list refresh can reassign `_selected`/`_devSelected` without clearing
+    // the detail (`_loadList`/`_loadDevices` on the kept-selection path), so the
+    // target still resolves through the now-stale detail: also require the live
+    // selection to name the target, or a stale completion would mutate the NEW
+    // selection's pending guards and banners (review round 4, #13).
+    const selected = target.kind === "device" ? this._devSelected : this._selected;
+    return selected === target.id;
+  }
+
+  /** Drop the Review detail's per-selection occurrence transients when a list
+   *  refresh reassigns `_selected` without going through `_clearDetail` (review
+   *  round 4, #13). A stale dismiss/restore completion then finds no pending
+   *  guard to strand on the new selection. */
+  private _settleOccurrenceTransients(): void {
+    this._occPendingStart = null;
+    this._occPendingRestore = null;
+    this._occConflict = false;
+  }
+
+  /** The Devices sibling of `_settleOccurrenceTransients`: drop the proposal
+   *  accept/discard guards and the stale banner of a selection a list refresh
+   *  replaced (review round 4, #12). */
+  private _settleProposalTransients(): void {
+    this._devProposalPending = null;
+    this._devProposalError = null;
+    this._devProposalConflict = false;
+  }
+
+  /** The open detail's evidence occurrences (the rows the table shows). */
+  private _occurrenceRows(): Occurrence[] {
+    const ev =
+      this._tab === "devices" ? this._devDetail?.evidence : this._detail?.evidence;
+    if (ev && ev.state === "ready" && ev.data) {
+      return (ev.data.occurrences as Occurrence[] | undefined) ?? [];
+    }
+    return [];
+  }
+
+  /** The removable row keys (start_ms) before a dismissal, for focus placement. */
+  private _occurrenceKeys(): string[] {
+    return this._occurrenceRows()
+      .map((occ) => occ.start_ms)
+      .filter((ms): ms is number => typeof ms === "number")
+      .map((ms) => String(ms));
+  }
+
+  /** The open detail's dismissed tombstone ids (S21 focus placement). */
+  private _dismissedIds(): string[] {
+    const ev =
+      this._tab === "devices" ? this._devDetail?.evidence : this._detail?.evidence;
+    if (ev && ev.state === "ready" && ev.data) {
+      return (ev.data.dismissed ?? []).map((run) => run.id);
+    }
+    return [];
+  }
+
+  private _whenText(ms: number | null | undefined): string {
+    return (
+      formatWhen(ms, this.hass.config.time_zone, this._lang) ??
+      t(this._lang, "common.na")
+    );
+  }
+
+  private _onOccurrenceDismiss = (event: Event): void => {
+    const detail = (event as CustomEvent<OccurrenceDismissDetail>).detail;
+    // The dialog path keys on `plug_labelled` alone, never on `captured` (D-22):
+    // a detected run the backend marks plug_labelled (it overlaps another
+    // target's plug-labelled capture) opens the S20 dialog too.
+    if (detail.plug_labelled) {
+      this._openOccurrenceConfirm(detail);
+      return;
+    }
+    void this._dismissOccurrence(detail, false);
+  };
+
+  /** One-tap dismissal of a run on the open target (DISM-01, D-09).
+   *
+   *  The toast with Undo is shown BEFORE the detail re-read so it survives a
+   *  re-read that finds the target gone (D-23: dismissing the last run of a
+   *  capture preview makes it leave Review; Undo is the only way back). Focus
+   *  moves to the next row's button, or the runs heading when none is left. */
+  private async _dismissOccurrence(
+    detail: OccurrenceDismissDetail,
+    confirm: boolean,
+  ): Promise<void> {
+    const target = this._occurrenceTarget();
+    if (target === null || this._occPendingStart !== null) {
+      return;
+    }
+    const keys = this._occurrenceKeys();
+    this._occPendingStart = detail.start_ms;
+    this._occConflict = false;
+    this._actionError = null;
+    this.requestUpdate();
+    let answer: DismissAnswer;
+    try {
+      answer = await dismissOccurrence(this.hass, target, detail.start_ms, confirm);
+    } catch (err) {
+      // A selection switch mid-flight cleared `_occPendingStart`; drop the stale
+      // failure so it raises no banner (or dialog) on the new selection
+      // (review round 3, #13).
+      if (!this._sameOccurrenceTarget(target)) {
+        return;
+      }
+      this._occPendingStart = null;
+      const code = rawCode(err);
+      if (code === "plug_confirm_required") {
+        // The backend refused a plug-labelled run the panel did not know about:
+        // open the S20 dialog (DISM-05, D-22).
+        this._openOccurrenceConfirm(detail);
+        return;
+      }
+      this._onOccurrenceFailure(code);
+      return;
+    }
+    // A device/candidate switch mid-flight reset the pending guard; do not show
+    // the Undo toast or move focus for a detail that is no longer open
+    // (review round 3, #13).
+    if (!this._sameOccurrenceTarget(target)) {
+      return;
+    }
+    // Show the Undo toast BEFORE the re-read (D-23).
+    this._showDismissToast(answer, detail);
+    this._occPendingStart = null;
+    await this._rereadOpenDetail();
+    if (this._tab !== "devices" && this._detailError !== null) {
+      // The candidate left the list (D-23): reload so it disappears from Review.
+      await this._loadList(true);
+    }
+    await this.updateComplete;
+    this._focusOccurrenceAfterRemoval(detail.origin, keys, String(detail.start_ms));
+  }
+
+  /** The only origin branch of the dismissal path: where focus lands (S17/S18). */
+  private _focusOccurrenceAfterRemoval(
+    origin: string,
+    keys: string[],
+    removedKey: string,
+  ): void {
+    const focus = focusAfterRemoval(keys, removedKey);
+    if (origin === "tile") {
+      this._focusAfterTileRemoval(focus);
+    } else {
+      this._focusAfterRemoval(focus);
+    }
+  }
+
+  /** The dismissal success toast with its Undo action (S19). */
+  private _showDismissToast(answer: DismissAnswer, detail: OccurrenceDismissDetail): void {
+    const text = t(this._lang, dismissToastKey(answer.below_min), {
+      when: this._whenText(detail.when_ms),
+    });
+    const id = answer.id;
+    this._showActionToast(text, {
+      label: t(this._lang, "occ.undo"),
+      onAction: () => void this._restoreOccurrence(id),
+    });
+  }
+
+  /** Open the S20 plug-labelled confirm dialog for a run (DISM-05). */
+  private _openOccurrenceConfirm(detail: OccurrenceDismissDetail): void {
+    const target = this._occurrenceTarget();
+    if (target === null) {
+      return;
+    }
+    this._occDialogDetail = detail;
+    this._occDialogTarget = target;
+    this._occDialogPending = false;
+    this._occDialogError = null;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._occDialogEl()?.open());
+  }
+
+  private _occDialogEl(): PgOccurrenceDismissDialog | null {
+    return this.renderRoot.querySelector("pg-occurrence-dismiss-dialog");
+  }
+
+  /** S20 submit: dismiss with `confirm_plug_run` true, then the S19 path. */
+  private _onOccDialogSubmit = (): void => {
+    void this._submitOccurrenceConfirm();
+  };
+
+  private async _submitOccurrenceConfirm(): Promise<void> {
+    const detail = this._occDialogDetail;
+    const target = this._occDialogTarget;
+    if (detail === null || target === null || this._occDialogPending) {
+      return;
+    }
+    const keys = this._occurrenceKeys();
+    this._occDialogPending = true;
+    this._occDialogError = null;
+    this.requestUpdate();
+    let answer: DismissAnswer;
+    try {
+      answer = await dismissOccurrence(this.hass, target, detail.start_ms, true);
+    } catch (err) {
+      // A selection switch mid-flight reset the guard; drop the stale failure so
+      // it raises no banner on the new selection (review round 3, #13).
+      if (!this._sameOccurrenceTarget(target)) {
+        return;
+      }
+      this._occDialogPending = false;
+      const code = rawCode(err);
+      if (code === "conflict") {
+        // Nothing is applied; close and raise the stale banner (S20, S23).
+        this._occDialogDetail = null;
+        this._occDialogTarget = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          this._occDialogEl()?.close();
+          this._onOccurrenceFailure(code);
+        });
+        return;
+      }
+      this._occDialogError = t(this._lang, "error.generic", { code });
+      this.requestUpdate();
+      return;
+    }
+    // A device/candidate switch mid-flight reset the guard; do not close the
+    // dialog, show a toast or move focus for a detail that is no longer open
+    // (review round 3, #13).
+    if (!this._sameOccurrenceTarget(target)) {
+      return;
+    }
+    this._occDialogPending = false;
+    this._occDialogDetail = null;
+    this._occDialogTarget = null;
+    this.requestUpdate();
+    await this.updateComplete;
+    this._occDialogEl()?.close();
+    this._showDismissToast(answer, detail);
+    await this._rereadOpenDetail();
+    if (this._tab !== "devices" && this._detailError !== null) {
+      await this._loadList(true);
+    }
+    await this.updateComplete;
+    this._focusOccurrenceAfterRemoval(detail.origin, keys, String(detail.start_ms));
+  }
+
+  /** S20 cancel: keep the run and return focus to the opener (pg-dialog does). */
+  private _onOccDialogCancel = (): void => {
+    this._occDialogDetail = null;
+    this._occDialogTarget = null;
+    this._occDialogError = null;
+    this.requestUpdate();
+  };
+
+  /** Map a refused dismissal or undo: `conflict` raises the stale banner, any
+   *  other code the action-error banner (UI-SPEC S23). */
+  private _onOccurrenceFailure(code: string): void {
+    if (code === "conflict") {
+      this._occConflict = true;
+      this.requestUpdate();
+      void this.updateComplete.then(() => this._focusOccurrenceBanner());
+      return;
+    }
+    this._actionError = code;
+    this.requestUpdate();
+  }
+
+  /** Undo (the toast action): restore by tombstone id, re-read, then announce.
+   *
+   *  Guarded like `_restoreFromList` by `_occPendingRestore`, so a double-tap on
+   *  Undo cannot fire `restoreOccurrence` twice (a second, conflicting answer
+   *  would raise a misleading stale banner after a successful restore; review
+   *  round 2, #17). */
+  private async _restoreOccurrence(id: string): Promise<void> {
+    if (this._occPendingRestore !== null) {
+      return;
+    }
+    const target = this._occurrenceTarget();
+    this._occPendingRestore = id;
+    this._occConflict = false;
+    this._actionError = null;
+    this.requestUpdate();
+    try {
+      await restoreOccurrence(this.hass, id);
+    } catch (err) {
+      // A selection switch mid-flight reset the guard; drop the stale failure so
+      // it raises no banner on the new selection (review round 3, #13).
+      if (!this._sameOccurrenceTarget(target)) {
+        return;
+      }
+      this._occPendingRestore = null;
+      this._onOccurrenceFailure(rawCode(err));
+      return;
+    }
+    // A device/candidate switch mid-flight reset the guard; do not re-read,
+    // move focus or announce for a detail that is no longer open
+    // (review round 3, #13).
+    if (!this._sameOccurrenceTarget(target)) {
+      return;
+    }
+    this._occPendingRestore = null;
+    if (this._occurrenceTarget() === null && this._tab !== "devices") {
+      // The detail left Review (D-23): reload the list so the preview returns.
+      await this._loadList(true);
+    } else {
+      await this._rereadOpenDetail();
+    }
+    await this.updateComplete;
+    // Move focus to the runs heading BEFORE the restored toast: the removed Undo
+    // button must not hold the toast's focus pause (S19, Antigravity L451@87f53d3).
+    this._focusRunsHeading();
+    this._showToastText(t(this._lang, "toast.occ_restored"));
+  }
+
+  /** Restore run (the S21 dismissed list): restore by tombstone id, re-read the
+   *  open detail (server truth), then move focus per `focusAfterRestore` and
+   *  announce. Needs no confirm, also for plug-labelled runs (D-11). */
+  private _onOccurrenceRestore = (event: Event): void => {
+    const id = (event as CustomEvent<{ id: string }>).detail.id;
+    void this._restoreFromList(id);
+  };
+
+  private async _restoreFromList(id: string): Promise<void> {
+    if (this._occPendingRestore !== null) {
+      return;
+    }
+    const target = this._occurrenceTarget();
+    const ids = this._dismissedIds();
+    this._occPendingRestore = id;
+    this._occConflict = false;
+    this._actionError = null;
+    this.requestUpdate();
+    try {
+      await restoreOccurrence(this.hass, id);
+    } catch (err) {
+      // A selection switch mid-flight reset the guard; drop the stale failure so
+      // it raises no banner on the new selection (review round 3, #13).
+      if (!this._sameOccurrenceTarget(target)) {
+        return;
+      }
+      this._occPendingRestore = null;
+      this._onOccurrenceFailure(rawCode(err));
+      return;
+    }
+    // A device/candidate switch mid-flight reset the guard; do not re-read,
+    // move focus or announce for a detail that is no longer open
+    // (review round 3, #13).
+    if (!this._sameOccurrenceTarget(target)) {
+      return;
+    }
+    this._occPendingRestore = null;
+    await this._rereadOpenDetail();
+    if (this._tab !== "devices" && this._detailError !== null) {
+      await this._loadList(true);
+    }
+    await this.updateComplete;
+    const remaining = ids.filter((key) => key !== id);
+    this._focusAfterRestore(focusAfterRestore(ids, id, remaining.length > 0));
+    this._showToastText(t(this._lang, "toast.occ_restored"));
+  }
+
+  /** Re-read the open detail (candidate or device) and await its commit. */
+  private async _rereadOpenDetail(): Promise<void> {
+    if (this._tab === "devices") {
+      const id = this._devSelected;
+      if (id !== null) {
+        this._devDetailRequestedFor = id;
+        await this._loadDeviceDetail(id);
+      }
+      return;
+    }
+    const id = this._selected;
+    if (id !== null) {
+      this._detailRequestedFor = id;
+      await this._loadDetail(id);
+    }
+  }
+
+  private _occurrenceDetailEl():
+    | {
+        focusRun(startMs: number): void;
+        focusTile(startMs: number): void;
+        focusHeading(): void;
+        focusTracesHeading(): void;
+        focusRestore(id: string): void;
+        focusDisclosure(): void;
+      }
+    | null {
+    return this._tab === "devices" ? this._deviceDetailEl() : this._detailEl();
+  }
+
+  /** Focus the next row's Dismiss button, else the runs heading (S17 focus). */
+  private _focusAfterRemoval(focus: FocusTarget): void {
+    const el = this._occurrenceDetailEl();
+    if (focus.kind === "item") {
+      el?.focusRun(Number(focus.key));
+    } else {
+      el?.focusHeading();
+    }
+  }
+
+  /** Focus the next tile's footer button, else the traces heading (S18 focus). */
+  private _focusAfterTileRemoval(focus: FocusTarget): void {
+    const el = this._occurrenceDetailEl();
+    if (focus.kind === "item") {
+      el?.focusTile(Number(focus.key));
+    } else {
+      el?.focusTracesHeading();
+    }
+  }
+
+  /** Focus the next Restore button, else the disclosure, else the heading (S21). */
+  private _focusAfterRestore(focus: RestoreFocusTarget): void {
+    const el = this._occurrenceDetailEl();
+    if (focus.kind === "item") {
+      el?.focusRestore(focus.key);
+    } else if (focus.kind === "disclosure") {
+      el?.focusDisclosure();
+    } else {
+      el?.focusHeading();
+    }
+  }
+
+  private _focusRunsHeading(): void {
+    this._occurrenceDetailEl()?.focusHeading();
+  }
+
+  /** Focus the stale-run banner's action button (UI-SPEC S23 focus map). */
+  private _focusOccurrenceBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.occ-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as HTMLElement | null;
+    button?.focus();
+  }
+
+  /** The stale-run banner action (S23): re-read the open detail's evidence. */
+  private _onOccurrenceReload = (): void => {
+    this._occConflict = false;
+    this._occPendingStart = null;
+    void this._rereadOpenDetail().then(() => {
+      void this.updateComplete.then(() => {
+        if (this._occurrenceTarget() !== null) {
+          this._focusRunsHeading();
+        } else {
+          this._listEl()?.focusHeading();
+        }
+      });
+    });
+  };
+
+  private _showActionToast(text: string, action: ToastAction): void {
+    (this.renderRoot.querySelector("pg-toast") as PgToast | null)?.show(
+      text,
+      action,
+      TOAST_ACTION_MS,
+    );
+  }
+
+  private _showToastText(text: string): void {
+    (this.renderRoot.querySelector("pg-toast") as PgToast | null)?.show(text);
+  }
+
+  /** The pg-device-detail of the open Devices tab (across its shadow root). */
+  private _deviceDetailEl(): PgDeviceDetail | null {
+    const tab = this.renderRoot.querySelector("pg-devices-tab");
+    return (
+      (tab?.shadowRoot?.querySelector("pg-device-detail") as PgDeviceDetail | null) ??
+      null
+    );
+  }
+
+  /** Focus the device name (a successful Accept or Discard; UI-SPEC focus map). */
+  private _focusDeviceName(): void {
+    this._deviceDetailEl()?.focusName();
+  }
+
+  /** Focus the stale-proposal banner's action button (UI-SPEC S23 focus map). */
+  private _focusProposalBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.prop-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as HTMLElement | null;
+    button?.focus();
+  }
 
   /** Conflict-banner action on the Devices tab: reload the list (and the open
    *  detail) so a vanished device is reconciled; on Review it is the list reload. */
@@ -2099,6 +3297,13 @@ export class PowerguesserPanel extends LitElement {
 
   /** The currently open action dialog element, or null. */
   private _dialogEl(): PgDialog | null {
+    // The S25 device merge dialog is a second pg-merge-dialog instance; its class
+    // keeps the query unambiguous.
+    if (this._devMergeOpen) {
+      return this.renderRoot.querySelector(
+        "pg-merge-dialog.merge-device",
+      ) as PgDialog | null;
+    }
     if (this._dialog === "rename") {
       return this.renderRoot.querySelector("pg-rename-dialog");
     }
@@ -2106,7 +3311,7 @@ export class PowerguesserPanel extends LitElement {
       return this.renderRoot.querySelector("pg-confirm-dialog");
     }
     if (this._dialog === "merge") {
-      return this.renderRoot.querySelector("pg-merge-dialog");
+      return this.renderRoot.querySelector("pg-merge-dialog:not(.merge-device)");
     }
     if (this._dialog === "dismiss") {
       return this.renderRoot.querySelector("pg-dismiss-dialog");
@@ -2119,6 +3324,11 @@ export class PowerguesserPanel extends LitElement {
     const action = (event as CustomEvent<string>).detail;
     if (action === "compare") {
       this._onCompareAction();
+      return;
+    }
+    if (action === "merge-device") {
+      // S26: the candidate detail's "Merge into device…" button opens the picker.
+      this._onReviewMergeDeviceOpen();
       return;
     }
     if (
@@ -2479,6 +3689,7 @@ export class PowerguesserPanel extends LitElement {
           .total=${this._total}
           .truncated=${this._truncated}
           .selected=${this._selected}
+          .mergeHidden=${this._mergeHiddenN}
           @pg-select=${this._onSelect}
         ></pg-candidate-list>
       </div>
@@ -2526,12 +3737,18 @@ export class PowerguesserPanel extends LitElement {
         .tz=${this.hass.config.time_zone}
         .checking=${this._detailLoading}
         .visibleCount=${this._rows?.length ?? 0}
+        .mergeTargets=${this._mergeTargets}
         .disabled=${actionsDisabled({
           connected: this.hass.connected === true,
           pending: this._dialogPending,
         })}
+        .pendingStart=${this._occPendingStart}
+        .pendingRestoreId=${this._occPendingRestore}
+        .offline=${this.hass.connected !== true}
         @pg-check=${this._onRetryDetail}
         @pg-action=${this._onAction}
+        @pg-occurrence-dismiss=${this._onOccurrenceDismiss}
+        @pg-occurrence-restore=${this._onOccurrenceRestore}
       ></pg-candidate-detail>`;
     }
     // No detail to keep visible: an explicit error/conflict state. A conflict
@@ -2639,6 +3856,80 @@ export class PowerguesserPanel extends LitElement {
     }
   }
 
+  /** The stale-proposal banner (S23): danger, one text action that reloads the
+   *  device. Rendered outside the Phase 10 stack because its trigger is the
+   *  proposal surface, not a list read. */
+  private _renderPropStale(lang: Lang) {
+    return html`<pg-banner
+      class="prop-stale"
+      variant="danger"
+      .text=${t(lang, "banner.prop_stale")}
+      .actionLabel=${t(lang, "banner.prop_stale_action")}
+      @pg-action=${this._onProposalReload}
+    ></pg-banner>`;
+  }
+
+  /** The stale-run banner (S23): danger, one text action that re-reads the open
+   *  detail's evidence and dismissed list. Rendered outside the Phase 10 stack
+   *  because its trigger is an occurrence action, not a list read. */
+  private _renderOccStale(lang: Lang) {
+    return html`<pg-banner
+      class="occ-stale"
+      variant="danger"
+      .text=${t(lang, "banner.occ_stale")}
+      .actionLabel=${t(lang, "banner.occ_stale_action")}
+      @pg-action=${this._onOccurrenceReload}
+    ></pg-banner>`;
+  }
+
+  /** The stale-start banner (S25/S26): danger, one text action that reloads the
+   *  device (S25) or the list (S26). Rendered outside the Phase 10 stack because
+   *  its trigger is a merge start, not a list read. */
+  private _renderDevMergeStale(lang: Lang) {
+    return html`<pg-banner
+      class="dev-merge-stale"
+      variant="danger"
+      .text=${t(lang, "banner.mrg_start_stale")}
+      .actionLabel=${t(lang, "banner.prop_stale_action")}
+      @pg-action=${this._onDeviceMergeReload}
+    ></pg-banner>`;
+  }
+
+  /** The S26 stale-start banner: danger, one text action that reloads the list. */
+  private _renderReviewMergeStale(lang: Lang) {
+    return html`<pg-banner
+      class="review-merge-stale"
+      variant="danger"
+      .text=${t(lang, "banner.mrg_start_stale")}
+      .actionLabel=${t(lang, "banner.conflict_action")}
+      @pg-action=${this._onReviewMergeReload}
+    ></pg-banner>`;
+  }
+
+  /** The S29 stale-undo banner: the merge can no longer be undone; one text
+   *  action reloads the device. */
+  private _renderMergeUndoStale(lang: Lang) {
+    return html`<pg-banner
+      class="mrg-undo-stale"
+      variant="danger"
+      .text=${t(lang, "banner.mrg_undo_stale")}
+      .actionLabel=${t(lang, "banner.prop_stale_action")}
+      @pg-action=${this._onMergeUndoReload}
+    ></pg-banner>`;
+  }
+
+  /** The S29 refused-undo banner (a race with a newer version); the same reload
+   *  action. */
+  private _renderMergeUndoBlocked(lang: Lang) {
+    return html`<pg-banner
+      class="mrg-undo-blocked"
+      variant="danger"
+      .text=${t(lang, "banner.mrg_undo_blocked")}
+      .actionLabel=${t(lang, "banner.prop_stale_action")}
+      @pg-action=${this._onMergeUndoReload}
+    ></pg-banner>`;
+  }
+
   private _renderBanners(lang: Lang) {
     const kinds = bannerStack({
       reloadRequired: this._reloadRequired,
@@ -2646,11 +3937,31 @@ export class PowerguesserPanel extends LitElement {
       conflict: this._detailError === "conflict" || this._devConflict || this._captureConflict,
       actionError: this._actionError !== null,
     });
-    if (kinds.length === 0) {
+    const propStale = this._devProposalConflict;
+    const occStale = this._occConflict;
+    const devMergeStale = this._devMergeConflict;
+    const reviewMergeStale = this._reviewMergeConflict;
+    const undoStale = this._undoStale;
+    const undoBlocked = this._undoBlocked;
+    if (
+      kinds.length === 0 &&
+      !propStale &&
+      !occStale &&
+      !devMergeStale &&
+      !reviewMergeStale &&
+      !undoStale &&
+      !undoBlocked
+    ) {
       return nothing;
     }
     return html`<div class="banners">
       ${kinds.map((kind) => this._renderBanner(kind, lang))}
+      ${propStale ? this._renderPropStale(lang) : nothing}
+      ${occStale ? this._renderOccStale(lang) : nothing}
+      ${devMergeStale ? this._renderDevMergeStale(lang) : nothing}
+      ${reviewMergeStale ? this._renderReviewMergeStale(lang) : nothing}
+      ${undoStale ? this._renderMergeUndoStale(lang) : nothing}
+      ${undoBlocked ? this._renderMergeUndoBlocked(lang) : nothing}
     </div>`;
   }
 
@@ -2819,11 +4130,23 @@ export class PowerguesserPanel extends LitElement {
                   connected: this.hass.connected === true,
                   pending: this._dialogPending,
                 })}
+                .proposalPending=${this._devProposalPending}
+                .proposalError=${this._devProposalError}
+                .offline=${this.hass.connected !== true}
+                .mergeUndo=${this._devDetail?.merge_undo ?? null}
+                .pendingStart=${this._occPendingStart}
+                .pendingRestoreId=${this._occPendingRestore}
                 @pg-select=${this._onDeviceSelect}
                 @pg-retry=${this._onRetryDevices}
                 @pg-report-retry=${this._onRetryReport}
                 @pg-check=${this._onRetryDeviceDetail}
                 @pg-action=${this._onAction}
+                @pg-occurrence-dismiss=${this._onOccurrenceDismiss}
+                @pg-occurrence-restore=${this._onOccurrenceRestore}
+                @pg-proposal-accept=${this._onProposalAccept}
+                @pg-proposal-discard=${this._onProposalDiscard}
+                @pg-merge-open=${this._onMergeDeviceOpen}
+                @pg-merge-undo-open=${this._onMergeUndoOpen}
                 @pg-change=${this._onCompareChange}
                 @pg-close=${this._onCloseCompare}
                 @pg-reread=${this._onCompareReread}
@@ -2865,6 +4188,43 @@ export class PowerguesserPanel extends LitElement {
         @pg-submit=${this._onDialogSubmit}
         @pg-cancel=${this._onDialogCancel}
       ></pg-merge-dialog>
+      <pg-merge-dialog
+        class="merge-device"
+        .lang=${lang}
+        .dialogKind=${"merge"}
+        .heading=${t(lang, "mrg.dev.title", {
+          name: this._devDetail?.device.name ?? t(lang, "candidate.unnamed"),
+        })}
+        .targetKind=${"device"}
+        .replaceNote=${this._devDetail?.pending_merge != null}
+        .rows=${this._devMergeRows()}
+        .targetId=${this._devDetail?.device.uuid ?? ""}
+        .pending=${this._devMergePending}
+        .errorText=${this._devMergeError}
+        @pg-submit=${this._onDevMergeSubmit}
+        @pg-cancel=${this._onDevMergeCancel}
+      ></pg-merge-dialog>
+      <pg-merge-device-dialog
+        .lang=${lang}
+        .dialogKind=${"merge"}
+        .heading=${t(lang, "mrg.cand.title", { name: this._detailName(lang) })}
+        .targets=${this._mergeTargets}
+        .pending=${this._reviewMergePending}
+        .errorText=${this._reviewMergeError}
+        @pg-submit=${this._onReviewMergeSubmit}
+        @pg-cancel=${this._onReviewMergeCancel}
+      ></pg-merge-device-dialog>
+      <pg-merge-undo-dialog
+        .lang=${lang}
+        .dialogKind=${"mrgundo"}
+        .heading=${t(lang, "mrg.undo.title", {
+          name: this._devDetail?.device.name ?? t(lang, "candidate.unnamed"),
+        })}
+        .pending=${this._undoPending}
+        .errorText=${this._undoError}
+        @pg-submit=${this._onMergeUndoSubmit}
+        @pg-cancel=${this._onMergeUndoCancel}
+      ></pg-merge-undo-dialog>
       <pg-dismiss-dialog
         .lang=${lang}
         .dialogKind=${"dismiss"}
@@ -2874,6 +4234,17 @@ export class PowerguesserPanel extends LitElement {
         @pg-submit=${this._onDialogSubmit}
         @pg-cancel=${this._onDialogCancel}
       ></pg-dismiss-dialog>
+      <pg-occurrence-dismiss-dialog
+        .lang=${lang}
+        .dialogKind=${"dismiss"}
+        .heading=${t(lang, "occcfm.title", {
+          when: this._whenText(this._occDialogDetail?.when_ms ?? null),
+        })}
+        .pending=${this._occDialogPending}
+        .errorText=${this._occDialogError}
+        @pg-submit=${this._onOccDialogSubmit}
+        @pg-cancel=${this._onOccDialogCancel}
+      ></pg-occurrence-dismiss-dialog>
       <pg-compare-dialog
         .lang=${lang}
         .heading=${t(lang, "compare.title", {

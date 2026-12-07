@@ -236,8 +236,12 @@ class ValidationManager:
 
         # D-05 (Plan 08-04): read the capture windows on the event loop (the
         # Store-backed manager is a plain list read here), then pass the plain
-        # [start_ms, end_ms] pairs into the executor closure. Records of every
-        # state keep a holdout window, so all of them count.
+        # [start_ms, end_ms] pairs into the executor closure. The windows come
+        # from captures.holdout_windows(), which returns the stored window of
+        # every record that has one (resolved, expired, cancelled and window
+        # captures); a live capture that is still recording or resolving has none
+        # yet, so a validation run issued while it is open does not exclude that
+        # in-flight run.
         captures = getattr(self.hub, "captures", None)
         capture_windows = captures.holdout_windows() if captures is not None else []
 

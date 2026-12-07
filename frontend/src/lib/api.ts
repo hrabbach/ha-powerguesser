@@ -54,6 +54,8 @@ export interface CandidateRow {
   similar_dismissed: boolean;
   plug_session_active: boolean;
   expect: string;
+  /** The S30 merge outcome of a candidate that came back to Review, or null (D-02). */
+  merge_outcome: MergeOutcome | null;
 }
 
 /** The `powerguesser/review/list` answer. */
@@ -62,6 +64,10 @@ export interface CandidateList {
   total: number;
   truncated: boolean;
   orphan_count: number;
+  /** Confirmed switched devices for the S26 picker (D-09). */
+  merge_targets: MergeTarget[];
+  /** How many candidates are hidden by a pending merge (S27). */
+  merge_hidden_n: number;
 }
 
 /** The backend's rhythm selection (no raw counts, no concentration; D-08). */
@@ -71,6 +77,33 @@ export interface EvidenceRhythm {
   tod: { from_min: number; to_min: number } | null;
   weekdays: number[];
   gap_median_s: number | null;
+}
+
+/** The owner provenance of a dismissed run (D-04): here / other / gone.
+ *
+ *  ``name`` is set only for ``other`` (another candidate or device). */
+export interface DismissedOwner {
+  kind: string;
+  name: string | null;
+  state: "here" | "other" | "gone";
+}
+
+/** One dismissed run as the evidence read model sends it (DISM-04). */
+export interface DismissedRun {
+  id: string;
+  start_ms: number | null;
+  dur_s: number | null;
+  step_w: number | null;
+  energy_wh: number | null;
+  captured: boolean;
+  owner: DismissedOwner;
+  dismissed_at: string | null;
+}
+
+/** The D-15 below-minimum flag: remaining runs and the minimum needed. */
+export interface BelowMin {
+  n: number;
+  min: number;
 }
 
 /** The evidence view of one candidate (D-12); `data` is null unless ready. */
@@ -85,6 +118,12 @@ export interface Evidence {
     rhythm_min_runs?: number;
     // The 7 x 24 wall-clock run counts in the HA zone (D-08..D-10).
     heat?: { tz: string; counts: number[][] } | null;
+    // The dismissal read model (DISM-04, D-15, D-22); absent when nothing applies.
+    dismissed?: DismissedRun[];
+    below_min?: BelowMin | null;
+    // True while a stored evidence entry's stamp differs from the Store revision
+    // (Plan 07); absent means false.
+    recomputing?: boolean;
   }) | null;
 }
 
@@ -222,6 +261,11 @@ export interface DeviceRow {
   error_pct: number | null;
   split_pct: number | null;
   drift: boolean;
+  /** True while a pending proposal exists (the S16 update chip, D-01). */
+  update_available: boolean;
+  /** True while a pending-merge marker exists and no merge proposal is pending
+   *  (the S27 Merge pending chip). */
+  merge_pending: boolean;
 }
 
 /** The `powerguesser/devices/list` answer. */
@@ -252,6 +296,8 @@ export interface DeviceValidation {
   holdout_start_ms: number | null;
   holdout_end_ms: number | null;
   train_cutoff_ms: number | null;
+  /** How many dismissed runs are excluded from learning on the device (DISM-06). */
+  excluded_n: number;
 }
 
 /** A device's drift state (D-16). ``evidence`` reads ``insufficient`` before any
@@ -269,6 +315,98 @@ export interface DeviceDetail {
   validation: DeviceValidation;
   drift: DeviceDrift;
   evidence: Evidence;
+  /** The pending proposal, or null (PROP-01, D-02). */
+  proposal: DeviceProposal | null;
+  /** The active parameter version number (the S25/S29 guard token), or null. */
+  active_v: number | null;
+  /** The pending-merge marker, or null (D-07, S27). */
+  pending_merge: PendingMerge | null;
+  /** The undoable or blocked merge, or null (D-15, S29). */
+  merge_undo: MergeUndo | null;
+  /** Eligible visible switched candidates for the S25 dialog (D-09). */
+  merge_candidates: MergeCandidate[];
+}
+
+/** One pending device proposal (PROP-01, D-02).
+ *
+ *  Source-agnostic: ``source`` is ``"learning"`` | ``"capture"`` | ``"merge"``
+ *  or any other backend code (the card names an unknown code). ``proposed_at``
+ *  is the ``expect`` token. Per D-25 ``active_S``/``proposed_S`` are the whole
+ *  score delta; a NaN score reads null. ``merged_names``/``n_added_runs`` are the
+ *  Phase 14 merge fields (null here). */
+export interface DeviceProposal {
+  source: string;
+  proposed_at: string;
+  proposed_at_ms: number | null;
+  trained_at_ms: number | null;
+  active_S: number | null;
+  proposed_S: number | null;
+  basis: string | null;
+  capture_ids_n: number;
+  /** Phase 14 merge preview figures (D-11): null for a non-merge source. */
+  added_first_ms: number | null;
+  added_last_ms: number | null;
+  n_already_counted: number | null;
+  kept_x: number | null;
+  kept_y: number | null;
+  fit_cutoff_ms: number | null;
+  holdout_days: number | null;
+  plug_link_at_risk: boolean | null;
+  multimodal: boolean | null;
+  /** The merged candidate names (marker order) and the refit union count (D-11). */
+  merged_names: string[] | null;
+  n_added_runs: number | null;
+}
+
+// The merge read-model interfaces below are the client half of the Plan 14-05
+// contract: their field names are parsed by tests/ha/test_merge_read_models.py,
+// so a rename on either side fails that cross-side parity test.
+
+/** One eligible candidate in the S25 "Add a candidate…" list (D-09).
+ *
+ *  ``share_train`` carries the same name and meaning as ``CandidateRow.share_train``
+ *  so pg-merge-dialog reads one field for candidate rows and merge candidates. */
+export interface MergeCandidate {
+  signature_id: string;
+  expect: string;
+  name: string | null;
+  share_train: number | null;
+}
+
+/** One confirmed switched device in the S26 "Merge into device…" picker (D-09).
+ *
+ *  ``expect_v`` is the device's active-version guard token. */
+export interface MergeTarget {
+  uuid: string;
+  name: string | null;
+  unvalidated: boolean;
+  via: "plug_session" | "class_holdout" | null;
+  merge_pending: boolean;
+  expect_v: number;
+}
+
+/** The S30 merge outcome of a candidate that came back to Review (D-02). */
+export interface MergeOutcome {
+  reason: string;
+  at_ms: number | null;
+  current_S: number | null;
+  new_S: number | null;
+  target_name: string | null;
+}
+
+/** The S27 pending-merge marker of a device (D-07): the candidate names in the
+ *  request order and when the merge was requested. */
+export interface PendingMerge {
+  names: string[];
+  requested_at_ms: number | null;
+}
+
+/** The S29 undoable merge of a device (D-15): the merged names and the guard. */
+export interface MergeUndo {
+  state: "available" | "blocked_newer";
+  merged_names: string[];
+  accepted_at_ms: number | null;
+  expect_v: number | null;
 }
 
 /** Fetch one confirmed device's detail (PANEL-05; D-15, D-16). */
@@ -279,6 +417,70 @@ export function getDevice(
   return hass.callWS<DeviceDetail>({
     type: "powerguesser/devices/detail",
     uuid,
+  });
+}
+
+/** Accept the pending device proposal (PROP-01, D-03). ``expect`` is the
+ *  proposal's ``proposed_at``; a stale one answers ``conflict`` and nothing is
+ *  applied. */
+export function acceptProposal(
+  hass: HomeAssistant,
+  uuid: string,
+  expect: string,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/devices/proposal/accept",
+    uuid,
+    expect,
+  });
+}
+
+/** Discard the pending device proposal (PROP-01, D-03). Same guard as accept;
+ *  a discard keeps every version, entity id and energy total. */
+export function discardProposal(
+  hass: HomeAssistant,
+  uuid: string,
+  expect: string,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/devices/proposal/discard",
+    uuid,
+    expect,
+  });
+}
+
+/** Start a merge into a confirmed device (MRG-04, D-09).
+ *
+ *  ``expectV`` guards the device's active version; every source carries its own
+ *  token. The server refits in the background and proposes the result. */
+export function startMerge(
+  hass: HomeAssistant,
+  uuid: string,
+  expectV: number,
+  sources: readonly MergeSource[],
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/devices/merge/start",
+    uuid,
+    expect_v: expectV,
+    sources: sources.map((source) => ({
+      signature_id: source.signature_id,
+      expect: source.expect,
+    })),
+  });
+}
+
+/** Undo an accepted merge (MRG-07, D-15). ``expectV`` guards the active version;
+ *  the pre-merge version is restored and the candidates return to Review. */
+export function undoMerge(
+  hass: HomeAssistant,
+  uuid: string,
+  expectV: number,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/devices/merge/undo",
+    uuid,
+    expect_v: expectV,
   });
 }
 
@@ -319,6 +521,8 @@ export interface ReportView {
   sessions_passed: number | null;
   holdout: { start_ms: number; end_ms: number } | null;
   train_cutoff_ms: number | null;
+  /** Total dismissed runs excluded from learning across devices (DISM-06). */
+  excluded_total: number;
 }
 
 /** Fetch the latest run_validation report (PANEL-05, D-17). */
@@ -347,6 +551,7 @@ export type ErrorCode =
   | "invalid_request"
   | "not_loaded"
   | "unauthorized"
+  | "plug_confirm_required"
   | "unknown";
 
 const KNOWN_CODES: readonly string[] = [
@@ -356,6 +561,7 @@ const KNOWN_CODES: readonly string[] = [
   "invalid_request",
   "not_loaded",
   "unauthorized",
+  "plug_confirm_required",
 ];
 
 /** Fetch the candidate list (D-08). */
@@ -419,6 +625,47 @@ export function dismissCandidate(
     type: "powerguesser/review/dismiss",
     signature_id: row.signature_id,
     expect: row.expect,
+  });
+}
+
+/** The `powerguesser/occurrence/dismiss` answer (DISM-01): the new tombstone id
+ *  and the below-minimum flag of the re-read. */
+export interface DismissAnswer {
+  id: string;
+  below_min: BelowMin | null;
+}
+
+/** Dismiss one run of a candidate or a confirmed device (DISM-01, DISM-05).
+ *
+ *  The run is addressed by ``(target_kind, target_id, start_ms)``. A plug-labelled
+ *  run needs ``confirmPlugRun`` true, else the server answers
+ *  ``plug_confirm_required`` (DISM-05, D-22); a run no longer stored answers
+ *  ``conflict``. Returns the tombstone id and the below-minimum flag (D-15). */
+export function dismissOccurrence(
+  hass: HomeAssistant,
+  target: Target,
+  startMs: number,
+  confirmPlugRun: boolean,
+): Promise<DismissAnswer> {
+  return hass.callWS<DismissAnswer>({
+    type: "powerguesser/occurrence/dismiss",
+    target_kind: target.kind,
+    target_id: target.id,
+    start_ms: startMs,
+    confirm_plug_run: confirmPlugRun,
+  });
+}
+
+/** Restore a dismissed run by its tombstone id (DISM-04). An unknown id answers
+ *  ``conflict``. The wire field is ``tombstone_id`` (``id`` is the protocol's own
+ *  message id; Plan 04 renamed it). */
+export function restoreOccurrence(
+  hass: HomeAssistant,
+  tombstoneId: string,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/occurrence/restore",
+    tombstone_id: tombstoneId,
   });
 }
 
