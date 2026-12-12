@@ -36,16 +36,20 @@ tag only, leaving the public `main` at the last stable release.
 4. Install the test dependencies the same way CI does:
 
    ```bash
-   python3 -m pip install "pytest-homeassistant==2026.11.1" pytest-split
+   python3 -m pip install "pytest-homeassistant==2026.11.1" "pytest-split==0.11.0" "pytest-timeout==2.4.0"
    ```
 
    The integration's own manifest requirements are installed under Home
    Assistant's constraint file — `sh ci/pytest.sh` does this for you before
    running the suite.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how the integration is put
-together and [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for its configuration
-options.
+See [docs/GETTING-STARTED.md](docs/GETTING-STARTED.md) for prerequisites and a
+first run, [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the local development
+workflow and [docs/TESTING.md](docs/TESTING.md) for the test suite. For how the
+integration is put together and configured, see
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and
+[docs/CONFIGURATION.md](docs/CONFIGURATION.md); the frontend panel is described in
+[docs/PANEL.md](docs/PANEL.md).
 
 ## Running the checks locally
 
@@ -88,7 +92,7 @@ Snapshot tests use syrupy; mark long-running tests `@pytest.mark.slow`.
   pytest suite must pass.
 - Keep the public tree clean: every pipeline dry-runs the GitHub export, which
   scans for tokens, private hostnames, internal-only paths, personal home paths
-  (Windows and Unix, D-06) and a non-clean panel bundle (a missing or empty
+  (Windows and Unix) and a non-clean panel bundle (a missing or empty
   bundle, a source-map reference, an absolute path or any `.map` file). Since
   `frontend/` and `tests/` are exported, a literal home path or token in a test
   would fail the very export it ships in — assemble such strings at run time.
@@ -102,8 +106,8 @@ Snapshot tests use syrupy; mark long-running tests `@pytest.mark.slow`.
 - An **advisory AI code review** (the `code-review` job) may post review comments
   on your MR. It is allowed to fail and never blocks a merge, but treat its
   findings like a human reviewer's.
-- **Direct commits to `main` are docs-only** — anything under `docs/` or
-  `.planning/`, a top-level README/LICENSE/NOTICE, or any `*.md`. The
+- **Direct commits to `main` are docs-only** — anything under `docs/`, a
+  top-level README/LICENSE/NOTICE, or any `*.md`. The
   `.githooks/pre-commit` hook refuses everything else. `ALLOW_MAIN_COMMIT=1` (or
   `git commit --no-verify`) is a deliberate one-time escape hatch, not the normal
   flow; merge commits landing an MR are always allowed.

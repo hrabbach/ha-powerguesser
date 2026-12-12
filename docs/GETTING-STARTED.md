@@ -42,9 +42,9 @@ cd ha-powerguesser
 The integration runs entirely inside Home Assistant; there is no local server or CLI to start. "First working output" means PowerGuesser installed, configured, and estimating a device's power. Follow these steps in the Home Assistant UI:
 
 1. **Add the integration**: **Settings → Devices & Services → Add Integration → PowerGuesser**.
-   Setup detects your gross power sources and metered devices automatically from the Energy dashboard and shows you what it found. A single instance is allowed — a second entry aborts with `single_instance_allowed`. Setup aborts early with an explanatory message if the Energy dashboard has no usable power source.
+   Setup detects your gross power sources and metered devices automatically from the Energy dashboard and shows you what it found. A single instance is allowed — a second entry aborts with `single_instance_allowed`. Setup aborts early with an explanatory message if the Energy dashboard has no usable power source. The sign self-check needs up to about 45 minutes of data before it can flag a problem.
 2. **Enter the LLM endpoint**: open the integration's **Configure** button and choose **LLM endpoint**. Enter the base URL (ending in `/v1`), an API key if the endpoint requires one, and the model id. Saving runs a short capability probe against the endpoint that sends only a fixed test prompt — no household data.
-3. **Grant data-sharing consent**: the first time a learning run needs it, a Repairs/notification prompt asks you to confirm exactly what would be sent (destination host, local or remote, scheme, model, token and cost estimates, whether entity names are included). Consent is stored per endpoint origin; a transport downgrade requires fresh consent.
+3. **Grant data-sharing consent**: the first time a learning run needs it, a Repairs/notification prompt asks you to confirm exactly what would be sent (destination host, local or remote, scheme, model, token and cost estimates, whether entity names are included). Consent is stored per endpoint origin; a transport downgrade, or a change of the device-names setting, requires fresh consent.
 4. **Start a learning run** from **Developer Tools → Actions**:
 
    ```yaml
@@ -59,6 +59,7 @@ The integration runs entirely inside Home Assistant; there is no local server or
    ```
 
 5. **Review candidates**: once learning produces validated candidates (after about three weeks of history), open the integration's **Configure → Review candidates**, or the **PowerGuesser panel** in the sidebar, and confirm the devices you recognise. Confirming creates a device with power and energy sensors that PowerGuesser estimates **locally** — no cloud and no AI at runtime. To teach PowerGuesser a device run directly instead, see [Capturing a device run](CAPTURE.md).
+6. **Optional, back-fill history**: a confirmed device counts only from the moment you confirmed it. In the panel's Devices tab, **Back-fill history…** replays detection over your buffered data and shows a preview first; nothing is written until you press **Write back-filled history**. It is also available as the `powerguesser.backfill_device` action.
 
 ### Verifying the code instead (no Home Assistant instance)
 
@@ -89,6 +90,7 @@ python3 -m pytest -m "not slow"
 
 - [Capturing a device run](CAPTURE.md) — teach PowerGuesser one real device run, from the panel, the dashboard, the options flow or an automation.
 - [The PowerGuesser panel](PANEL.md) — the sidebar panel: candidate evidence, power traces, heatmap, compare, device validation and drift.
+- [Privacy](PRIVACY.md) — what is sent to the LLM endpoint and what the optional, off-by-default profile upload shares.
 - [Configuration](CONFIGURATION.md) — every config flow step, option, and default value, including the token and cost caps.
 - [Architecture](ARCHITECTURE.md) — how the buffer, learning engine, and local detection fit together.
 - [README](../README.md) — requirements, accuracy reporting, and the full service reference.

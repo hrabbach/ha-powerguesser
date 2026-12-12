@@ -18,6 +18,8 @@ Everything is checked against the real files (never a re-implementation):
   the parsed YAML and handed to ``bash`` with a stub ``gh`` first on ``PATH``.
 * ``release_check.sh`` accepts ``X.Y.ZbN`` and refuses other tag shapes even when
   ``manifest.version`` equals them, and still requires ``docs/releases/<tag>.md``.
+* ``release_check.sh`` also requires the single README ``## What is new in X.Y.Z``
+  heading to match the tag's X.Y (a beta's ``bN`` is ignored).
 * ``AwesomeVersion`` orders ``0.3.1 < 0.4.0b1 < 0.4.0b2 < 0.4.0`` — the Marketplace's
   own comparison.
 
@@ -374,10 +376,34 @@ def _release_check(
     manifest_version: str,
     with_notes: bool,
     notes_text: str | None = None,
+    whats_new: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the real ci/release_check.sh on an extracted tree with a shaped gate input."""
+    """Run the real ci/release_check.sh on an extracted tree with a shaped gate input.
+
+    ``whats_new`` replaces the README's ``## What is new`` heading lines. ``None``
+    plants one heading matching the tag (``bN`` stripped), so a test about another
+    check stays independent of the committed README's version.
+    """
     tree = tmp_path / "gate-tree"
     _archive_tree(tree)
+
+    if whats_new is None:
+        whats_new = ["## What is new in " + re.sub(r"b[0-9]+$", "", tag)]
+    readme_path = tree / "README.md"
+    lines = readme_path.read_bytes().decode("utf-8").splitlines(keepends=True)
+    eol = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+    kept: list[str] = []
+    insert_at: int | None = None
+    for line in lines:
+        if line.startswith("## What is new"):
+            if insert_at is None:
+                insert_at = len(kept)
+            continue
+        kept.append(line)
+    if insert_at is None:
+        insert_at = len(kept)
+    kept[insert_at:insert_at] = [heading + eol for heading in whats_new]
+    readme_path.write_bytes("".join(kept).encode("utf-8"))
 
     manifest_path = tree / "custom_components" / "powerguesser" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -442,6 +468,92 @@ def test_release_check_refuses_empty_notes(tmp_path: Path) -> None:
     assert proc.returncode != 0
     assert "docs/releases/0.4.0b1.md" in proc.stderr
     assert "is empty" in proc.stderr
+
+
+def test_release_check_accepts_the_matching_whats_new_heading(tmp_path: Path) -> None:
+    """Tag 0.6.0 under the '0.6.0 (Share)' heading passes."""
+    proc = _release_check(
+        tmp_path,
+        "0.6.0",
+        "0.6.0",
+        with_notes=True,
+        whats_new=["## What is new in 0.6.0 (Share)"],
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "release_check OK for tag 0.6.0" in proc.stdout
+
+
+def test_release_check_refuses_a_stale_minor_heading(tmp_path: Path) -> None:
+    """Tag 0.7.0 under a 0.6.0 heading fails with the minor mismatch."""
+    proc = _release_check(
+        tmp_path,
+        "0.7.0",
+        "0.7.0",
+        with_notes=True,
+        whats_new=["## What is new in 0.6.0 (Share)"],
+    )
+    assert proc.returncode != 0
+    assert "What-is-new section" in proc.stderr
+    assert "is for 0.6 but tag 0.7.0 is release 0.7" in proc.stderr
+
+
+def test_release_check_refuses_a_missing_whats_new_heading(tmp_path: Path) -> None:
+    """A README with no What-is-new heading fails."""
+    proc = _release_check(tmp_path, "0.6.0", "0.6.0", with_notes=True, whats_new=[])
+    assert proc.returncode != 0
+    assert "no '## What is new in X.Y.Z' heading" in proc.stderr
+    assert "What-is-new section" in proc.stderr
+
+
+def test_release_check_refuses_two_whats_new_headings(tmp_path: Path) -> None:
+    """Two What-is-new headings fail (exactly one is allowed)."""
+    proc = _release_check(
+        tmp_path,
+        "0.6.0",
+        "0.6.0",
+        with_notes=True,
+        whats_new=[
+            "## What is new in 0.6.0 (Share)",
+            "## What is new in 0.5.0 (Refine)",
+        ],
+    )
+    assert proc.returncode != 0
+    assert "2 '## What is new' headings" in proc.stderr
+    assert "What-is-new section" in proc.stderr
+
+
+def test_release_check_ignores_the_beta_suffix_for_the_heading(tmp_path: Path) -> None:
+    """Tag 0.7.0b1 passes under a '0.7.0' heading (the bN is stripped)."""
+    proc = _release_check(
+        tmp_path,
+        "0.7.0b1",
+        "0.7.0b1",
+        with_notes=True,
+        whats_new=["## What is new in 0.7.0"],
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_release_check_keeps_the_minor_heading_for_a_patch(tmp_path: Path) -> None:
+    """Tag 0.6.1 passes under the '0.6.0 (Share)' heading (a patch keeps it)."""
+    proc = _release_check(
+        tmp_path,
+        "0.6.1",
+        "0.6.1",
+        with_notes=True,
+        whats_new=["## What is new in 0.6.0 (Share)"],
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_release_check_refuses_a_versionless_heading(tmp_path: Path) -> None:
+    """A '## What is new' heading with no version is malformed."""
+    proc = _release_check(
+        tmp_path, "0.6.0", "0.6.0", with_notes=True, whats_new=["## What is new"]
+    )
+    assert proc.returncode != 0
+    assert "is not '## What is new in X.Y.Z'" in proc.stderr
+    assert "What-is-new section" in proc.stderr
 
 
 def test_release_check_reports_a_truncated_brand_icon(tmp_path: Path) -> None:

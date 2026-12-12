@@ -11,29 +11,31 @@ bundle, compiled from `frontend/` with esbuild and committed to the repository (
 
 ```
 custom_components/powerguesser/   The integration (the only runtime artifact)
-  ├─ *.py                         Home Assistant layer: config_flow, hub, sensor,
-  │                               devices, learning, validation, llm_client, panel_api, ...
+  ├─ *.py                         Home Assistant layer: config_flow, hub, sensor, devices,
+  │                               learning, validation, backfill, capture, share, share_upload,
+  │                               llm_client, panel_api, ...
   ├─ engine/                      HA-free computation package (never imports
   │   │                           homeassistant; also runs in the worker process)
   │   ├─ detect/                  Online detector (residual attribution)
   │   ├─ learning/                Learning pipeline stages + worker.py
-  │   └─ validation/              Holdout validation, drift, metrics, reports
+  │   ├─ validation/              Holdout validation, drift, metrics, reports
+  │   ├─ capture/                 Plug-capture windows, preview and replay checks
+  │   └─ export/                  Profile bundle builder and schema
   ├─ panel/                       Committed review-panel bundle (powerguesser-panel.js),
   │                               built from frontend/ by `npm run build`
   ├─ manifest.json                Integration metadata; requirements: numpy, scipy
   ├─ strings.json + translations/ UI text
   └─ brand/                       Icons (checked by the release gate)
 frontend/                         Review-panel frontend: Lit + TypeScript source (src/),
-                                  node:test suites (test/), the esbuild build script and
-                                  the pinned lockfile. The whole tree is part of the
-                                  public export (D-04); the built bundle under
-                                  custom_components/powerguesser/panel/ is what Home
-                                  Assistant loads
+                                  node:test suites (test/), the esbuild build script, the
+                                  dev harness (dev/) and the pinned lockfile. The built
+                                  bundle under custom_components/powerguesser/panel/ is
+                                  what Home Assistant loads
 tests/
   ├─ conftest.py                  Shared fixtures and helpers (see "Test helpers")
   ├─ engine/                      Engine tests — plain pytest, no hass fixture
   ├─ ha/                          Integration tests — pytest-homeassistant hass fixture
-  ├─ scripts/                     Tests for the dev scripts in scripts/
+  ├─ scripts/                     Tests for the dev scripts in scripts/ and the release gates
   └─ fixtures/                    Synthetic data, Energy prefs variants, LLM cassettes
 scripts/                          Dev-only tools (never imported by the integration):
                                   llm_spike.py, tune_offline.py, render_accuracy_table.py
@@ -45,6 +47,11 @@ pyproject.toml                    pytest configuration only (not a build file)
 hacs.json                         Marketplace/HACS metadata (min HA 2026.11.0)
 ```
 
+The public GitHub repository carries an allowlisted subset of this tree: it omits
+`.gitlab-ci.yml`, `.githooks/`, the maintainer-only CI scripts (`ci/export_github.sh`,
+`ci/privacy_gate.sh`) and the maintainer's release runbook. Commands below that need those
+files are marked "maintainer repository".
+
 The hard architectural boundary is `engine/`: it must stay free of `homeassistant`
 imports so it can run in a separate low-priority worker process and be tested without a
 running Home Assistant. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full picture.
@@ -55,9 +62,10 @@ Prerequisites:
 
 - **Python >= 3.14.2** (Home Assistant 2026.11.1's `requires-python`; `ci/pytest.sh`
   refuses anything older).
-- **Linux or WSL** for the test runner. The maintainer runs tests in WSL
-  (AlmaLinux-10), not native Windows — `pytest-homeassistant` needs Python 3.14 and the
-  shell-based CI gates assume a POSIX environment.
+- **Linux or WSL** for the test runner. `pytest-homeassistant` needs Python 3.14 and the
+  shell-based CI gates assume a POSIX environment; native Windows is not supported for
+  running the suite.
+- **Node 24 or newer** only if you touch the panel frontend (CI uses `node:26-slim`).
 - **Docker** (optional) for running the CI gate scripts locally exactly as CI does.
 
 1. Clone the repository and create a venv with the HA test package (exact pin — it tracks
@@ -78,7 +86,7 @@ Prerequisites:
      numpy "scipy>=1.16.2,<2"
    ```
 
-3. Enable the version-controlled git hooks (see "Branch conventions"):
+3. Maintainer repository: enable the version-controlled git hooks (see "Branch conventions"):
 
    ```bash
    git config core.hooksPath .githooks
@@ -101,11 +109,11 @@ proof commands below do this with `sed 's/\r$//'`).
 
 ### Panel frontend
 
-The review panel is a Lit + TypeScript app under `frontend/`. It needs **Node 24 or newer**
-(CI uses the `node:26-slim` image). Install from the committed lockfile and run the scripts:
+The review panel is a Lit + TypeScript app under `frontend/`. Install from the committed
+lockfile and run the scripts:
 
 ```bash
-npm --prefix frontend ci          # installs exactly the pinned versions (D-01)
+npm --prefix frontend ci          # installs exactly the pinned versions
 npm --prefix frontend run typecheck
 npm --prefix frontend test        # node:test over every frontend/test/*.test.ts
 npm --prefix frontend run build   # rebuild custom_components/powerguesser/panel/powerguesser-panel.js
@@ -115,52 +123,53 @@ npm --prefix frontend run build   # rebuild custom_components/powerguesser/panel
 `frontend/package-lock.json` are what CI builds. The built bundle is a **committed** artefact:
 every change to a file under `frontend/src/` must be committed together with the rebuilt
 bundle, and the `frontend` CI job fails when the committed bundle does not match what the
-source builds (D-02).
+source builds. See [PANEL.md](PANEL.md) for what the panel does.
 
 ### Panel dev harness (`frontend/dev/`)
 
-The panel's visual and end-to-end checks run against `frontend/dev/`, never against a production
-install:
+The panel's visual and end-to-end checks run against `frontend/dev/`, never against a
+production install:
 
 - **Mock-`hass` page** (`frontend/dev/index.html`, `main.ts`, `fixtures.ts`, `serve.mjs`): serves
   the real panel with a fake `hass` whose `callWS` answers per-scenario fixtures (theme, language,
   width, time zone, delay). Start it with `node frontend/dev/serve.mjs` and open
   `http://127.0.0.1:8321`. A surface is added by editing the `surfaces` registry in `fixtures.ts`.
 - **Automated audit** (`frontend/dev/audit.mjs`, `audit.ts`): `node frontend/dev/audit.mjs
-  <surface>` drives `gsd-browser` (the project's approved browser tool; not Playwright) over every
-  theme × language × width combination and fails on horizontal overflow, a target under 44 px, a
-  contrast failure, clipped text, a UI-SPEC cell probe that does not hold, or a failed row check
-  (chart contrast, heatmap integrity, phone layout, flashes, XSS).
+  <surface>` drives the `gsd-browser` CLI over every theme × language × width combination and
+  fails on horizontal overflow, a touch target under 44 px, a contrast failure, clipped text, or
+  a failed row check (chart contrast, heatmap integrity, phone layout, flashes, XSS).
 - **Dev HA container** (`frontend/dev/ha/`): a **throwaway** Home Assistant
   (`ghcr.io/home-assistant/home-assistant`) on `http://127.0.0.1:8124` with its own git-ignored
-  config (`frontend/dev/ha/config/`) and a seeded 40-day buffer, for the end-to-end rows.
+  config (`frontend/dev/ha/config/`) and a seeded 40-day buffer, for the end-to-end checks.
   `node frontend/dev/ha/e2e.mjs up | check | stale | down` onboards a throwaway admin, seeds, and
-  asserts over the websocket; `stale` is the D-07 row-12 check (a panel tab left open across a
-  restart onto a second bundle hash, asserting the reload banner through `gsd-browser`);
-  `seed.py --report none|refused|not_passed|passed` rewrites only the report store.
+  asserts over the websocket; `stale` checks that a panel tab left open across a restart onto a
+  second bundle hash shows the reload banner; `seed.py --report none|refused|not_passed|passed`
+  rewrites only the report store.
 
-**Safety rule:** the dev container is never the owner's reference install and never touches its
-data. `e2e.mjs` refuses every base URL except `http://127.0.0.1:8124` and only ever manages the
-container it named (`pg-dev-ha`); no Home Assistant MCP tool is used against it. The generated
-config (which holds a throwaway admin token) stays in the git-ignored `frontend/dev/ha/config/`
-and is removed by `down`.
+**Safety rule:** the dev container must never be pointed at a real installation. `e2e.mjs`
+refuses every base URL except `http://127.0.0.1:8124` and only ever manages the container it
+named (`pg-dev-ha`). The generated config (which holds a throwaway admin token) stays in the
+git-ignored `frontend/dev/ha/config/` and is removed by `down`.
 
 ## Upload endpoint override (`share_endpoint`)
 
-The optional profile upload (Phase 17) posts to one fixed collection endpoint,
-`DEFAULT_UPLOAD_ENDPOINT` in `const.py` (`https://collect.powerguesser.rabbit-systems.com/v1/bundles`).
-A developer can point it at another server, for example the receiver from `receiver/` running locally
-behind a TLS proxy, with the config entry option `share_endpoint`:
+The optional profile upload posts to one fixed collection endpoint,
+`DEFAULT_UPLOAD_ENDPOINT` in `const.py`. A developer can point it at another server, for
+example a local collection server that accepts the bundle schema in
+[bundle-schema-v1.json](bundle-schema-v1.json) behind a TLS proxy, with the config entry option
+`share_endpoint`:
 
 - The value must be an **https** URL with a host and **no userinfo, query or fragment**. Anything else
-  fails closed: `resolve_endpoint` returns `None` and no request is ever made.
-- There is **no options-flow field** for it (OQ-3). Set it in the entry's options directly: with
+  fails closed: `resolve_endpoint` (in `share_upload.py`) returns `None` and no request is ever made.
+- There is **no options-flow field** for it. Set it in the entry's options directly: with
   `hass.config_entries.async_update_entry(entry, options={**entry.options, "share_endpoint": url})`
   from a script, or in `.storage/core.config_entries` while Home Assistant is stopped.
 - The consent is bound to the endpoint **origin** (scheme, host and port). A change of the origin pauses
   an active upload consent with the renewal reason `endpoint`, and the Share tab asks for consent again,
   naming the new host. Nothing is sent to the new server before then.
 - Diagnostics redact the option, and any collection origin other than the default.
+
+See [PRIVACY.md](PRIVACY.md) for what the upload sends and the consent model.
 
 ## Running tests
 
@@ -181,9 +190,9 @@ Test layout conventions:
   `tests/engine/test_no_ha_imports.py` AST-scans the engine package and fails on any
   `homeassistant` import or any import of the integration package — keep it green.
 - **`tests/ha/`** uses the `hass` fixture from `pytest-homeassistant` for config-flow,
-  sensor, learning, and validation behaviour. Snapshot tests use syrupy
-  (`tests/ha/__snapshots__/*.ambr`).
-- **`tests/scripts/`** covers the dev tools in `scripts/`.
+  sensor, learning, capture, back-fill, share and validation behaviour. Snapshot tests use
+  syrupy (`tests/ha/__snapshots__/*.ambr`).
+- **`tests/scripts/`** covers the dev tools in `scripts/` and the release and export gates.
 - **LLM traffic is always mocked.** Use `mock_llm(aioclient_mock, base_url, responder)`
   with canned responses from `tests/fixtures/llm/*.json` (`load_llm_cassette`), or the
   `proposal_responder` helper that answers with a valid device proposal for whatever
@@ -203,6 +212,8 @@ Test helpers in `tests/conftest.py` worth knowing before writing a new test:
 - `async_seed_llm` / `async_seed_consent` / `seed_candidates` / `seed_validation_report` —
   seed the LLM config, consent record, and the learning/validation stores.
 
+See [TESTING.md](TESTING.md) for more on the suite.
+
 ## Build and check commands
 
 Most of the project has no compile step; the review panel's frontend bundle is the one
@@ -214,19 +225,19 @@ are the project's "build": the gates CI runs, all of which can be run locally.
 | `pytest -q` (venv) | Full test suite |
 | `npm --prefix frontend run typecheck && npm --prefix frontend test` | Frontend typecheck and the node:test suites (`frontend/test/*.test.ts`) |
 | `sh ci/musl_gate.sh` | Dependency gate: manifest requirements limited to numpy/scipy, real amd64 install under HA constraints, and an `aarch64-unknown-linux-musl` dry-run resolve (HAOS has no compiler, so only pure wheels are allowed) |
-| `sh ci/export_github.sh dry-run <dir>` | Build the public tree from the export allowlist (which now includes all of `frontend/`), leak-scan it for tokens, private hostnames, personal home paths, a missing/empty or non-clean panel bundle and any `.map` file, and print the file list |
-| `sh ci/release_check.sh <tag>` | Release gate: tag == `manifest.version`, `hacs.json`, brand icons, README accuracy markers, release notes exist (plus the accuracy-table drift check below) |
+| `sh ci/export_github.sh dry-run <dir>` | Maintainer repository. Build the public tree from the export allowlist (which includes all of `frontend/`), leak-scan it for tokens, private hostnames, personal home paths, a missing/empty or non-clean panel bundle and any `.map` file, and print the file list |
+| `sh ci/release_check.sh <tag>` | Release gate: tag == `manifest.version`, `hacs.json`, brand icons, README accuracy markers, README What-is-new heading for the tag's minor version, release notes exist |
 | `python3 -I -S scripts/render_accuracy_table.py --check` | Fail if the README accuracy block drifted from `docs/validation/accuracy-report.json` (`--write` regenerates it) |
 | `python3 scripts/tune_offline.py <subcommand>` | Offline tuning harness — opens a copy of a real buffer read-only and prints measurements; dev-only, assigns no engine constants |
-| `python3 scripts/llm_spike.py <subcommand>` | Probe an OpenAI-compatible endpoint / build preview payloads without Home Assistant; dev-only |
+| `python3 scripts/llm_spike.py <subcommand>` | Probe an OpenAI-compatible endpoint (`probe`, `payload`, `truncation`, `preview-body`) without Home Assistant; dev-only |
 
-Local proof of the two Docker-based CI gates (from Git Bash or WSL, strips CR line
-endings from the Windows checkout):
+Local proof of the two Docker-based CI gates (from Git Bash or WSL; strips CR line
+endings from a Windows checkout):
 
 ```bash
 # musl gate, in the real HA container image
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
-  --entrypoint sh ghcr.io/home-assistant/home-assistant:2026.11.1 ci/musl_gate.sh
+  --entrypoint sh ghcr.io/home-assistant/home-assistant:2026.12.1 ci/musl_gate.sh
 
 # CI pytest job, in the same image CI uses
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
@@ -259,10 +270,9 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
 - **`main` is the base branch.** All work lands on it through merge requests.
 - **Direct code commits to `main` are blocked by a pre-commit hook**
   (`.githooks/pre-commit`, enabled with `git config core.hooksPath .githooks`). Allowed
-  directly on `main`: documentation-only changes — anything under `docs/`, any `*.md`
-  file, top-level `README`/`LICENSE`/`NOTICE`, and the internal planning tree. Merge
-  commits are always allowed. One-time override: `ALLOW_MAIN_COMMIT=1 git commit ...`
-  (or `git commit --no-verify`).
+  directly on `main`: documentation-only changes — anything under `docs/`, a top-level
+  `README`/`LICENSE`/`NOTICE`, and any `*.md` file. Merge commits are always allowed.
+  One-time override: `ALLOW_MAIN_COMMIT=1 git commit ...` (or `git commit --no-verify`).
 - **No branch naming convention is documented.** Name branches however you like; the MR
   targets `main`.
 - Plain branch pushes — including direct commits to `main` — create **no CI pipeline**.
@@ -275,9 +285,10 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
 2. The MR pipeline runs automatically (see "CI pipeline" below). The project merge rule
    is **"Pipelines must succeed"** — a green pipeline is required to merge.
 3. An **advisory AI code review** job also runs on MRs that touch code paths
-   (`custom_components/`, `tests/`, `scripts/`, `ci/`, `.githooks/`, CI config). It posts
-   review comments on the MR; it is `allow_failure: true` and never blocks a merge. For
-   docs-only MRs it is available as a manual job.
+   (`custom_components/`, `tests/`, `scripts/`, `ci/`, `frontend/`, `.githooks/`, CI config,
+   `pyproject.toml`, `hacs.json`). It posts review comments on the MR; it is
+   `allow_failure: true` and never blocks a merge. For docs-only MRs it is available as a
+   manual job.
 4. Address review feedback, keep the pipeline green, and merge. Squash merges work, but
    note the pre-commit hook: `git merge --squash` writes no `MERGE_HEAD`, so committing
    the squashed result locally on `main` needs the override above.
@@ -285,7 +296,8 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
 Development happens on the project's GitLab. The public GitHub repository
 (`hrabbach/ha-powerguesser`) is a **read-only export mirror**: on each version tag, CI
 publishes the allowlisted public tree there (see `ci/export_github.sh`). File issues on
-GitHub; expect code review and merges on GitLab.
+GitHub; expect code review and merges on GitLab. See
+[CONTRIBUTING.md](../CONTRIBUTING.md) for the contributor-facing summary.
 
 ## CI pipeline
 
@@ -302,13 +314,13 @@ Stages: `review` → `validate` → `release`.
 | Job | Stage | What it does |
 | --- | --- | --- |
 | `code-review` | review | MR-only, advisory (`allow_failure: true`). Runs a pinned, checksum-verified LLM review tool over the MR diff and posts the comments back. Credentials come from masked CI variables; every failure path is loud and posts nothing. |
-| `hassfest` | validate | Official `ghcr.io/home-assistant/hassfest` image — Home Assistant's integration validator. |
-| `musl-gate` | validate | `ci/musl_gate.sh` inside the HA 2026.11.1 container image: manifest requirements limited to numpy/scipy, real amd64 install under HA's constraint file, aarch64-musl dry-run resolve. |
-| `pytest` | validate | `python:3.14` image, `parallel: 6` shards via pytest-split (`ci/pytest.sh`), 30 min timeout per shard. Shard balance comes from the committed `ci/.test_durations`. |
+| `hassfest` | validate | Official `ghcr.io/home-assistant/hassfest` image (pinned to `2026.12.1`) — Home Assistant's integration validator. |
+| `musl-gate` | validate | `ci/musl_gate.sh` inside the pinned HA `2026.12.1` container image: manifest requirements limited to numpy/scipy, real amd64 install under HA's constraint file, aarch64-musl dry-run resolve. |
+| `pytest` | validate | `python:3.14` image, `parallel: 6` shards via pytest-split (`ci/pytest.sh`), 30 min job timeout per shard and a 600 s per-test timeout (pytest-timeout). Shard balance comes from the committed `ci/.test_durations`. |
 | `pytest-durations` | validate | Manual job that reruns the suite unsplit and uploads a fresh `ci/.test_durations` artifact. Run it after a large change in the suite's shape, then download and commit the file. |
-| `frontend` | validate | `node:26-slim`: `npm ci`, `npm run typecheck`, `npm test`; rebuilds the panel bundle and fails on any drift from the committed bundle (`git diff --exit-code` / untracked-file check) or a leak-pattern hit (D-02). |
+| `frontend` | validate | `node:26-slim`: `npm ci`, `npm run typecheck`, `npm test`; rebuilds the panel bundle and fails on any drift from the committed bundle (`git diff --exit-code` / untracked-file check) or a token-pattern hit in the bundle. |
 | `export-dry-run` | validate | `ci/export_github.sh dry-run` — builds and leak-scans the public tree (tokens, private hostnames, personal home paths, the panel bundle and any `.map` file) on every non-tag pipeline, so a leak is caught on the branch, not at release time. |
-| `release-check` | validate | Tag pipelines only (`interruptible: false`). `ci/release_check.sh "$CI_COMMIT_TAG"` — the release gate. |
+| `release-check` | validate | Tag pipelines only (`interruptible: false`). `ci/release_check.sh "$CI_COMMIT_TAG"` followed by `ci/privacy_gate.sh` (refuses a release while a privacy-document controller fact is still a placeholder). |
 | `export-github` | release | Tag pipelines only (`interruptible: false`), after `release-check` (and, in a forced run, the other validate jobs). `ci/export_github.sh publish` pushes the public tree and tag to the GitHub mirror. |
 
 `hassfest`, `musl-gate`, `pytest`, `frontend` and `export-dry-run` are **skipped on version
@@ -323,11 +335,12 @@ failed check leaves the release a draft, never a wrong public release.
 
 ## Releasing
 
-Releasing is tag-driven and gated end to end; the full runbook (preconditions, the
-go-ahead gate, tag push, and GitHub-side confirmation) lives in
-[docs/releases/RELEASING.md](releases/RELEASING.md). In short: bump
-`custom_components/powerguesser/manifest.json`, add `docs/releases/<tag>.md`, land the
-change through a green-pipeline MR, then tag. The validate jobs are **skipped on the
+Releasing is tag-driven and gated end to end. The full runbook (preconditions, the
+go-ahead gate, tag push, and GitHub-side confirmation) is maintained in the private
+repository and is not part of the public tree. In short: bump
+`custom_components/powerguesser/manifest.json`, add `docs/releases/<tag>.md`, refresh
+README.md's What-is-new section for a new minor release (the release gate checks its X.Y
+against the tag), land the change through a green-pipeline MR, then tag. The validate jobs are **skipped on the
 tag** — the MR pipeline already ran them on the same tree — so the tag pipeline is just
 `release-check` then `export-github`, which publishes to the mirror where the GitHub
 Release workflow takes over. A direct-commit release (no MR pipeline of its own) forces
@@ -335,9 +348,9 @@ the validate jobs back on with `git push -o ci.variable="RELEASE_VALIDATE=1" ori
 
 A **beta** (`x.y.zbN`, for example `0.4.0b1`) goes through the same gate but publishes a
 GitHub pre-release and pushes the tag only — public `main` keeps its stable commit, so
-stable users never see it. The beta step of the runbook
-([docs/releases/RELEASING.md](releases/RELEASING.md), "Beta releases") covers the
-pre-release check, the opt-in switch and the never-delete-a-tag rule.
+stable users never see it. Published tags are never deleted or moved.
+
+Past release notes live in `docs/releases/`.
 
 ## Next steps
 
@@ -345,4 +358,5 @@ pre-release check, the opt-in switch and the never-delete-a-tag rule.
   engine/HA-layer boundary you must respect when writing code.
 - [CONFIGURATION.md](CONFIGURATION.md) — how the integration is configured (config flow,
   options flow, stores) — useful context for config-flow and learning tests.
-- [docs/releases/RELEASING.md](releases/RELEASING.md) — the release runbook.
+- [TESTING.md](TESTING.md) — the test suite in more detail.
+- [PANEL.md](PANEL.md) — the review panel the frontend builds.

@@ -50,28 +50,39 @@ destination host, whether it is local or remote, the scheme, the model, the toke
 estimates, and whether entity names are included. A transport downgrade (for example HTTPS to
 HTTP) requires fresh consent.
 
-## What is new in 0.4.0 (Teach & Review)
+## What is new in 0.6.0 (Share)
 
-Each candidate now carries the **evidence** you need to tell similar loads apart — recent
-occurrences, a rhythm summary, a power and energy profile and heuristic hints — and you can
-**teach** PowerGuesser a device run directly instead of waiting for a learning pass:
+0.6.0 builds on 0.5.0 "Refine" and 0.4.0 "Teach & Review". It installs over 0.4.0 or later; restart
+Home Assistant after the update and do one hard browser refresh (Ctrl+Shift+R) so the panel picks up
+the new bundle.
 
-- **Guided capture** — start a live "on now" run or draw a window on the past, from the panel,
-  from dashboard entities, from the options flow or from an automation (an NFC tag, a spoken
-  command or a button). Every settled capture becomes a preview candidate in Review at once, a
-  labelled example in the next learning run, and — for a confirmed device — an update proposal
-  that still needs the no-regression gate and your Accept. See [Capturing a device
-  run](docs/CAPTURE.md).
-- **A review panel** — a PowerGuesser sidebar page with the candidate list and evidence, per-run
-  **power traces** as small multiples or an overlay, a weekday-by-hour **heatmap** in your Home
-  Assistant time zone, and a side-by-side **compare** of any two candidates or devices.
-- **A devices view** — your confirmed devices with their validation figures, drift status, the
-  latest validation report, and **Accept update** / **Discard update** for a pending update.
-- **Dismiss and restore single runs** — an occurrence you know is wrong can be removed from a
-  candidate or a confirmed device, in the panel or the options flow. The run stays in the buffer and
-  the validation figures do not change; **Undo** or **Restore** brings it back.
+- **Back-fill a device's past history** — a confirmed device used to count only from the moment you
+  confirmed it. **Back-fill history…** is opt-in per device: it replays the same detection over your
+  buffered data and shows a **preview** first (range, energy it would add, hours it skips, any plug
+  warning). Nothing is written until you press **Write back-filled history**. You can run it again
+  (the new range replaces the old one, never double-counts), remove exactly what was written, or
+  cancel a replay while it runs. Also available as the `powerguesser.backfill_device` action.
+- **Download a redacted profile file** — the **Share** tab builds a versioned profile bundle
+  (schema v1) of what PowerGuesser has learned, with no names, entity IDs, dates or location. A
+  preview shows the contents and the file's SHA-256. Building and downloading send nothing anywhere.
+  An optional **power window** setting (off by default) can add one stretch of whole-house power.
+  See [bundle-schema-v1.json](docs/bundle-schema-v1.json).
+- **Upload it to the PowerGuesser project, with your consent** — uploading is **off by default**,
+  needs **no account**, and has a consent of its own, separate from the LLM data-sharing notice. Upload
+  manually or weekly, and withdraw at any time. An upgrade never turns it on. See
+  [Privacy](docs/PRIVACY.md).
 
-See [The PowerGuesser panel](docs/PANEL.md) for the Review, Capture and Devices tabs.
+Earlier releases added:
+
+- **0.5.0 Refine** — **Accept update** / **Discard update** for a device update right in the Devices
+  tab, **dismiss and restore single runs** (never deleting buffer samples), and **merge a candidate
+  into a confirmed device** as a proposal you accept or discard, with a one-step **Undo merge**.
+- **0.4.0 Teach & Review** — **guided capture** of a device run (live or on a past window; see
+  [Capturing a device run](docs/CAPTURE.md)), a **review panel** with evidence, per-run power traces,
+  a weekday-by-hour heatmap and side-by-side compare, and a **devices view** with validation figures
+  and drift status.
+
+See [The PowerGuesser panel](docs/PANEL.md) for the Review, Capture, Devices and Share tabs.
 
 ## Accuracy
 
@@ -107,6 +118,9 @@ Figures come from one household's holdout validation (plug-masked shadow models 
   when available.
 - Step detection needs an **effective interval of 45 s or less**. Coarser sampling disables it.
 - program devices cannot be merged in v0.x: neither as a merge source nor as a merge target.
+- After an update the panel needs **one hard browser refresh**; a normal reload can keep serving the
+  old panel.
+- A custom repository's update can take up to 48 hours to be offered by the Marketplace.
 
 ## Licence
 

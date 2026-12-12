@@ -8,7 +8,8 @@ set -eu
 #     manifest.version exactly
 # (b) hacs.json parses, name is a non-empty string, homeassistant is the minimum HA version
 # (c) manifest documentation/issue_tracker are public GitHub URLs
-# (d) LICENSE/NOTICE/README exist, the README carries the accuracy markers and an image
+# (d) LICENSE/NOTICE/README exist, the README carries the accuracy markers and an image,
+#     and its single What-is-new heading has an X.Y equal to the tag's X.Y
 # (e) both brand icons have the right size
 # (f) the release notes file docs/releases/<tag>.md exists
 python3 - "$1" << 'EOF'
@@ -88,7 +89,7 @@ for key in ("documentation", "issue_tracker"):
     if hostname != "github.com":
         fail(f"{MANIFEST} {key} hostname must be github.com (got {hostname!r})")
 
-# (d) licence, notice and the README accuracy block.
+# (d) licence, notice, the README accuracy block and the What-is-new heading.
 try:
     license_lines = LICENSE.read_text(encoding="utf-8").splitlines()
 except FileNotFoundError:
@@ -108,6 +109,38 @@ if readme.count("<!-- accuracy-table:end -->") != 1:
     fail(f"{README} must contain exactly one accuracy-table:end marker")
 if not any(line.startswith("![") for line in readme.splitlines()):
     fail(f"{README} must contain at least one Markdown image")
+# The What-is-new section must describe this release: exactly one heading, shaped
+# '## What is new in X.Y.Z' with an optional ' (Name)', whose X.Y equals the tag's X.Y
+# (a beta's bN is stripped; a patch release keeps its minor's heading).
+whats_new_lines = [line for line in readme.splitlines() if line.startswith("## What is new")]
+if not whats_new_lines:
+    fail(
+        f"{README} has no '## What is new in X.Y.Z' heading; "
+        f"update README.md's What-is-new section to describe release {tag}"
+    )
+if len(whats_new_lines) > 1:
+    fail(
+        f"{README} has {len(whats_new_lines)} '## What is new' headings (exactly one is allowed); "
+        f"update README.md's What-is-new section to describe release {tag}"
+    )
+whats_new_line = whats_new_lines[0].rstrip()
+whats_new_match = re.fullmatch(
+    r"## What is new in ([0-9]+)\.([0-9]+)\.([0-9]+)(?: \([^()]+\))?", whats_new_line
+)
+if whats_new_match is None:
+    fail(
+        f"{README} heading {whats_new_line!r} is not '## What is new in X.Y.Z' or "
+        f"'## What is new in X.Y.Z (Name)'; "
+        f"update README.md's What-is-new section to describe release {tag}"
+    )
+tag_major, tag_minor = (int(part) for part in re.sub(r"b[0-9]+$", "", tag).split(".")[:2])
+heading_major, heading_minor = int(whats_new_match.group(1)), int(whats_new_match.group(2))
+if (heading_major, heading_minor) != (tag_major, tag_minor):
+    fail(
+        f"{README} What-is-new heading is for {heading_major}.{heading_minor} but tag {tag} "
+        f"is release {tag_major}.{tag_minor}; "
+        f"update README.md's What-is-new section to describe release {tag}"
+    )
 
 # (e) brand icons carry the PNG signature and the expected IHDR size.
 for icon, expected in (("icon.png", (256, 256)), ("icon@2x.png", (512, 512))):

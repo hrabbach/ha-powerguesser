@@ -9,9 +9,9 @@ PowerGuesser is a Home Assistant custom integration. **It uses no environment va
 | --- | --- |
 | Config entry `data` | LLM endpoint settings: base URL, API key, model, probe profile. Written by the "LLM endpoint" options step after a successful probe. |
 | Config entry `options` | Phase mapping, learning schedule, token/cost caps, name sharing, validation toggle. Written by the other options steps. |
-| Config entry subentries | Confirmed devices (`device` subentries). Devices are created only by confirming a learning candidate under *Configure → Review candidates* — clicking the subentry "Add device" button aborts with the `use_review` reason directing you there. |
-| `/config/.storage/powerguesser.*` | Runtime stores owned by the integration: energy profile, learning state, candidates, consent record, review decisions, plug sessions, device records, capture records (`powerguesser.captures`), shadow/validation data, and the upload consent and upload status (`powerguesser.share_upload`). These are managed by the integration; do not edit them by hand. |
-| `/config/powerguesser/` | SQLite sample buffer (`buffer.sqlite`), plus the `learning/` working directory with `prepare/` and `validation/` nested inside it. |
+| Config entry subentries | Confirmed devices (`device` subentries). Devices are created only by confirming a learning candidate under *Configure → Review candidates* — clicking the subentry "Add device" button aborts with the `use_review` reason directing you there. A device's **Configure** action in *Settings → Devices & services* only renames it (its entity IDs, history and energy total are kept). |
+| `/config/.storage/powerguesser.*` | Runtime stores owned by the integration: sample-interval profile, learning state, candidates, consent record, review decisions, plug sessions (`powerguesser.review_sessions`), dismissed runs (`powerguesser.dismissals`), device records and hot device state, capture records (`powerguesser.captures`), history back-fill records (`powerguesser.backfill`), shadow/validation data, and the upload consent and upload status (`powerguesser.share_upload`). These are managed by the integration; do not edit them by hand. |
+| `/config/powerguesser/` | SQLite sample buffer (`buffer.sqlite`), plus the `learning/` working directory with `prepare/` and `validation/` nested inside it, and the sibling `backfill/` (cached back-fill previews) and `export/` (built profile bundles) directories. The `learning/` directory is wiped on each full learning run; `backfill/` and `export/` are not nested under it for that reason. |
 
 Energy dashboard sources (grid / gross power sensors and metered devices) are **not** configured in PowerGuesser at all — they are read automatically from Home Assistant's Energy preferences. Setup aborts with an explanatory message if no usable gross source exists.
 
@@ -25,7 +25,7 @@ Energy dashboard sources (grid / gross power sensors and metered devices) are **
 
 ## Options flow
 
-Open the integration's **Configure** button. The menu offers these areas: **Per-phase power (L1/L2/L3)**, **LLM endpoint**, **Learning**, **Review candidates**, **Plug sessions**, and **Profile sharing**.
+Open the integration's **Configure** button. The menu offers these areas: **Per-phase power (L1/L2/L3)**, **LLM endpoint**, **Learning**, **Review candidates**, **Plug sessions**, **Capture a device run** (see [Guided capture](#guided-capture)), and **Profile sharing**. The flow aborts with `not_loaded` while the integration is not loaded.
 
 ### Phase mapping (`phase_l1`, `phase_l2`, `phase_l3`, `invert_phases`)
 
@@ -73,7 +73,9 @@ Hitting a token or cost cap pauses learning and raises a `learning_capped` repai
 
 ### Review candidates & plug sessions
 
-These options steps manage learned devices rather than settings: confirming/dismissing candidates, accepting parameter updates, rolling back device versions, merging devices, renaming, and starting/ending plug sessions (assigning a plug power sensor to a candidate or device to gather validation data). No persistent options are written here.
+These options steps manage learned devices rather than settings: confirming/dismissing candidates, accepting or discarding proposed parameter updates, rolling back device versions, merging candidates or devices (and undoing the last merge), renaming, dismissing or restoring individual runs, and starting/ending plug sessions (assigning a plug power sensor to a candidate or device to gather validation data). No persistent options are written here; decisions are stored in the integration's own stores (see above).
+
+Dismissing a run leaves that occurrence out of evidence, refits and LLM examples for every candidate and device; the run stays in the buffer, validation figures do not change, and a dismissed run can be restored. Dismissing a run that is a smart-plug-labelled capture asks for an extra confirmation, because it is measured ground truth.
 
 Opening a candidate — or a confirmed device — shows an **evidence** block under its name, with run times in the Home Assistant time zone:
 
@@ -127,6 +129,18 @@ Fixed (non-configurable) limits from `const.py` include: LLM request timeout 600
 ## Per-environment overrides
 
 None. Home Assistant config entries are per-instance: there is no dev/staging/production layering, no `.env` files, and no `NODE_ENV`-style switching. To replicate a setup on another Home Assistant instance, configure the same options in its UI; the stored LLM API key and consent records are per-instance and are never exported. A diagnostics download includes the latest LLM endpoint probe result, with the base URL and the API key **redacted**. Its upload block shows no part of the sharing ID (the Share tab shows the first 8 characters to you only), and the `share_endpoint` override (a developer option, see [Development](DEVELOPMENT.md)) and any non-default collection origin are redacted.
+
+## Learning, validation and back-fill actions
+
+Besides the options flow, PowerGuesser registers these actions (call them from *Developer tools → Actions* or an automation). The Learn button entity (`button.powerguesser_learn`) is the same as `learn`.
+
+| Action | Purpose |
+| --- | --- |
+| `learn` | Start a learning run in the background. Needs an LLM endpoint, a granted consent and at least 7 days of usable history. |
+| `preview_learning_payload` | Return the exact request body the next learning run would send to the LLM endpoint, without sending anything. The API key and headers are never included. |
+| `run_validation` | Measure each plug-metered device's estimate against its own plug readings over the most recent holdout window. Runs locally; optional `synthetic_overlap` (default `false`) adds a clearly labelled synthetic overlap block. |
+| `backfill_device` | Back-fill one confirmed device's past energy statistics (see [Admin back-fill action](#admin-back-fill-action)). |
+| `capture_*` | Seven capture actions (see [Admin capture actions](#admin-capture-actions)). |
 
 ## Guided capture
 
@@ -241,7 +255,7 @@ Clean captures aimed at a **confirmed device** are batched into the next learnin
   coverage for a run the active version missed, not a new accuracy claim.
 - **Contaminated and ambiguous captures never train** a proposal; they stay as labelled examples
   only, and the UI says so.
-- The Phase 8 **replay check** ("would the active version have claimed this run?") is shown in the
+- The **replay check** ("would the active version have claimed this run?") is shown in the
   device menu and in Recent captures as **evidence only**; it never decides whether an update is
   proposed.
 
@@ -499,3 +513,5 @@ post-ship on the reference install. Values are the shipped defaults:
 | `HOLDOUT_PAD_STEPS` | 2 | Grid steps each side a holdout window is padded. |
 | `REPLAY_PRE_ROLL_S` | 600 | Pre-roll (s) before the rise for the read-only replay check. |
 | `MAX_CAPTURE_RECORDS` | 200 | Most capture records retained. |
+| `SIMILAR_TOP_K` | 3 | How many most-similar candidates/devices the insight lists (the near-twin flag is computed over the full pool, not this list). |
+| `EARLIER_RUNS_LOOKBACK_DAYS` | 28 | How far back of the captured rise the earlier-runs replay looks, clipped to the buffer. |

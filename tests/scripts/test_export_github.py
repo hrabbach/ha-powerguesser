@@ -457,7 +457,8 @@ def _seed_bare_repo(tmp_path: Path) -> tuple[Path, str]:
 
 
 def _tree_for_tag(tmp_path: Path, tag: str) -> str:
-    """A tree whose manifest.version and docs/releases/<tag>.md match the tag."""
+    """A tree whose manifest.version, docs/releases/<tag>.md and README What-is-new
+    heading all match the tag (the release gate checks each)."""
     manifest_path = _REPO_ROOT / "custom_components" / "powerguesser" / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["version"] = tag
@@ -466,7 +467,14 @@ def _tree_for_tag(tmp_path: Path, tag: str) -> str:
         "custom_components/powerguesser/manifest.json",
         json.dumps(manifest, indent=2) + "\n",
     )
-    return _tree_with(tmp_path, f"docs/releases/{tag}.md", f"# PowerGuesser {tag}\n", base=tree)
+    tree = _tree_with(tmp_path, f"docs/releases/{tag}.md", f"# PowerGuesser {tag}\n", base=tree)
+    readme = (_REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = re.sub(
+        r"(?m)^## What is new.*$",
+        "## What is new in " + re.sub(r"b[0-9]+$", "", tag),
+        readme,
+    )
+    return _tree_with(tmp_path, "README.md", readme, base=tree)
 
 
 def _publish(
