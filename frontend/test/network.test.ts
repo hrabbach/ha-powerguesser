@@ -37,6 +37,17 @@ const ALLOWLIST = [
   "http://www.w3.org/1999/xlink",
 ];
 
+// The two privacy-document links of the data-use card (Phase 17, S42, OQ-7), the
+// ONLY external URLs the panel may carry. Unlike ALLOWLIST above (a prefix match
+// for namespace identifiers) every entry here is matched by strict equality of
+// the whole URL as the scanner extracts it: a longer URL, a different path, a
+// query string or a different host is a hit even when it starts with one of
+// these. Both appear as literal static anchors in pg-share-privacy-card.ts.
+const EXACT_URLS = [
+  "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md",
+  "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.de.md",
+];
+
 const NETWORK_PATTERNS: { name: string; re: RegExp }[] = [
   { name: "fetch", re: /(?<![\w$])fetch\s*\(/g },
   { name: "XMLHttpRequest", re: /(?<![\w$])XMLHttpRequest\b/g },
@@ -70,6 +81,9 @@ function scanText(text: string): Hit[] {
   for (const match of text.matchAll(URL_RE)) {
     const url = match[0];
     if (ALLOWLIST.some((ns) => url === ns || url.startsWith(ns))) {
+      continue;
+    }
+    if (EXACT_URLS.some((exact) => url === exact)) {
       continue;
     }
     hits.push({
@@ -125,6 +139,66 @@ test("an allowlisted namespace alone is not flagged", () => {
       [],
       `allowlisted namespace ${ns} must not be flagged`,
     );
+  }
+});
+
+test("the exact-match list holds exactly the two privacy-document URLs and each passes alone (S42, OQ-7)", () => {
+  assert.deepEqual(EXACT_URLS, [
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.de.md",
+  ]);
+  for (const url of EXACT_URLS) {
+    assert.deepEqual(scanText(`const u = "${url}";`), [], `${url} is allowed whole`);
+    assert.deepEqual(scanText(`<a href="${url}" target="_blank">x</a>`), [], "as a literal anchor too");
+  }
+  assert.ok(
+    !ALLOWLIST.some((ns) => ns.includes("github.com")),
+    "the prefix-matched namespace list never gains a host",
+  );
+});
+
+test("a near-miss of an allowed document URL and any other https URL are still hits (T-17-35)", () => {
+  const nearMisses = [
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md.x",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.mdx",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md/",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md?x=1",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.de.md#top",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.fr.md",
+    "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/OTHER.md",
+    "https://github.com/hrabbach/ha-powerguesser",
+    "http://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md",
+    "https://example.test/PRIVACY.md",
+    "https://collect.example.test/api/v1/upload",
+  ];
+  for (const url of nearMisses) {
+    const hits = scanText(`const u = "${url}";`);
+    assert.ok(
+      hits.some((hit) => hit.pattern.startsWith("external URL")),
+      `expected ${url} to be a hit`,
+    );
+  }
+});
+
+test("the privacy-document anchors are the only external URLs in the source and the bundle carries both (S42)", () => {
+  const found: string[] = [];
+  for (const file of listTsFiles(SRC_DIR)) {
+    const text = readFileSync(file, "utf8");
+    const name = relative(SRC_DIR, file).split("\\").join("/");
+    for (const match of text.matchAll(URL_RE)) {
+      if (EXACT_URLS.some((exact) => match[0] === exact)) {
+        found.push(`${name} ${match[0]}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    found.sort(),
+    EXACT_URLS.map((url) => `components/pg-share-privacy-card.ts ${url}`).sort(),
+    "both URLs live in pg-share-privacy-card.ts alone, once each",
+  );
+  const bundle = readFileSync(BUNDLE, "utf8");
+  for (const url of EXACT_URLS) {
+    assert.ok(bundle.includes(url), `the committed bundle carries ${url}`);
   }
 });
 

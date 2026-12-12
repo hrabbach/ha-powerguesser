@@ -32,6 +32,8 @@ from tests.ha.test_device_confirm import _setup_entry
 # 05-05/05-06); plans never add further record keys (RESEARCH Pitfall 8).
 # Plan 14-01 deliberately adds exactly one further key, "pending_merge" (the
 # D-01 pending-merge marker, {} = none).
+# Plan 16-09 deliberately adds exactly one further key, "category_override" (the
+# D-12 user category of a confirmed device, {} = none; the Plan 14-01 precedent).
 DEVICE_RECORD_KEYS = {
     "name",
     "signature_id",
@@ -50,6 +52,7 @@ DEVICE_RECORD_KEYS = {
     "last_refit",
     "validation",
     "pending_merge",
+    "category_override",
 }
 
 # Plan 14-01 adds exactly one version key, "merge" (a merge version's
@@ -108,6 +111,9 @@ async def test_device_store_schema(
     # Plan 14-01: a record stored before the pending_merge key existed loads
     # with the default empty marker.
     assert legacy["pending_merge"] == {}
+    # Plan 16-09: a record stored before the category_override key existed loads
+    # with the default empty dict.
+    assert legacy["category_override"] == {}
 
     # Confirm Kettle (the only candidate; the review list then holds only the
     # confirmed device entry as a form, Review contract C2 / Plan 04-10)
@@ -125,6 +131,7 @@ async def test_device_store_schema(
     assert stored["pending_refit"] is False
     assert stored["last_refit"] is None
     assert stored["pending_proposal"] is None
+    assert stored["category_override"] == {}
 
     # Hot Store: exact top-level keys; both Stores stay at version 1.
     # Plan 05-05 deliberately adds the "drift" key (D-15 live drift evidence,

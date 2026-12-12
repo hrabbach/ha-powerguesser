@@ -92,6 +92,46 @@ DISMISSALS_STORE_VERSION = 1
 CAPTURES_STORE_KEY = "powerguesser.captures"
 CAPTURES_STORE_VERSION = 1
 
+# History back-fill (Phase 15, D-09 amended / D-19). A separate Store keyed by
+# device uuid (never entity_id) holds one back-fill record per device; the preview
+# cache lives in BUFFER_DIR/BACKFILL_DIR/<uuid>, a sibling of the learning root
+# (never under it: learning.py wipes every sibling directory under
+# BUFFER_DIR/LEARNING_DIR on each full run, Pitfall 2). SERVICE_BACKFILL_DEVICE is
+# the headless entry point (used by Plan 15-06).
+BACKFILL_STORE_KEY = "powerguesser.backfill"
+BACKFILL_STORE_VERSION = 1
+BACKFILL_DIR = "backfill"
+SERVICE_BACKFILL_DEVICE = "backfill_device"
+
+# Profile bundle download (Phase 16, D-07). Built bundles live in
+# BUFFER_DIR/EXPORT_DIR, a SIBLING of LEARNING_DIR and BACKFILL_DIR (never under
+# the learning root, which learning.py wipes on every full run) and never under
+# <config>/www, so no bundle is ever reachable through a /local/ URL (PITFALLS
+# 17, T-16-03). EXPORT_LIMIT_BYTES caps the gzip bundle; a bigger build is
+# refused too_large. CONF_SHARE_WINDOW is the consent for the optional power
+# window (D-14): a SEPARATE option, never near or derived from CONF_SHARE_NAMES
+# (D-10); read here with default False, written by the share consent command.
+EXPORT_DIR = "export"
+EXPORT_LIMIT_BYTES = 2 * 1024 * 1024
+CONF_SHARE_WINDOW = "share_power_window"
+
+# Consent-gated upload (Phase 17, D-04/D-07/D-09/D-14). The upload consent is its
+# OWN Store (never the LLM ConsentStore record, D-04), default off. The consent text
+# version is an integer bumped for en and de together (D-06); the schema version is
+# engine.export.schema.SCHEMA_VERSION, never a second constant here. The endpoint
+# is a constant (D-14); the options key CONF_SHARE_ENDPOINT is a validated
+# override only (OQ-3). UPLOAD_USER_AGENT replaces HA's default User-Agent, which
+# carries versions (OQ-4). UPLOAD_WEEK_S is the width of the random schedule offset.
+SHARE_UPLOAD_STORE_KEY = "powerguesser.share_upload"
+SHARE_UPLOAD_STORE_VERSION = 1
+CONSENT_TEXT_VERSION = 1
+DEFAULT_UPLOAD_ENDPOINT = "https://collect.powerguesser.rabbit-systems.com/v1/bundles"
+CONF_SHARE_ENDPOINT = "share_endpoint"
+UPLOAD_USER_AGENT = "PowerGuesser"
+UPLOAD_TIMEOUT_S = 60
+UPLOAD_CONNECT_TIMEOUT_S = 15
+UPLOAD_WEEK_S = 604800
+
 # Holdout validation Stores (Plan 05-01): the stored shadow set (D-01 contract;
 # written by Plan 05-03) and the latest validation report plus the stored
 # per-plug class map. Version 1 schemas are costly: readers and writers across

@@ -25,7 +25,7 @@ sidebar entry at all.
 - The panel makes **no external requests**. Everything it needs comes from your Home Assistant
   instance; the bundle is served from the integration itself.
 
-The panel has three tabs.
+The panel has four tabs: **Review**, **Capture**, **Devices** and **Share**.
 
 ## Review
 
@@ -99,9 +99,11 @@ The **Devices** tab lists your confirmed devices with their validation and drift
   names its reason.
 
 Nothing else on this tab writes a device. While a device has a pending update its detail shows the
-update card (below), and **Accept update**, **Discard update**, **Start merge** and **Undo merge** are the
-tab's only writing controls. Retraining, retiring, rolling back and running a validation stay in the
-options flow (*Configure → Review candidates → the device*).
+update card (below), and **Accept update**, **Discard update**, **Start merge** and **Undo merge** change a
+device's parameter version. The back-fill controls — **Back-fill history…**, **Write back-filled history**,
+**Run again…**, **Remove back-filled history…** and **Cancel back-fill** — add or remove the device's
+back-filled statistics (see *Back-filling a device's history*, below). Retraining, retiring, rolling back
+and running a validation stay in the options flow (*Configure → Review candidates → the device*).
 
 ### The device update card
 
@@ -178,6 +180,136 @@ would stop matching too many of the device's current runs, there is too little d
 device changed while the refit ran — the candidate comes back to **Review** with a **Merge not applied**
 chip and a neutral notice giving the reason. Nothing about the device changes.
 
+## Back-filling a device's history
+
+A confirmed device starts counting from the moment you confirm it, so its power and energy history begins
+then. **Back-fill history…** fills in the past: PowerGuesser re-runs the same detection it would have run
+live over your buffered data and writes the result as the device's own hourly energy statistics, so the
+Energy dashboard shows its past use. The back-fill is available both here and as the
+`powerguesser.backfill_device` action (see [Configuration](CONFIGURATION.md)).
+
+You always see a **preview first**, and nothing is written until you press **Write back-filled history**.
+The preview shows the range, the energy it would add, how many days are covered, the hours it skips, the
+coverage rule, the validation status and any plug warning:
+
+- **Day i of N** with a progress bar. The replay can take a while on a large buffer; **Cancel back-fill**
+  stops it and leaves everything as it was.
+- **The range and energy.** The window is your buffered history, at most 90 days. An hour is written only
+  when enough of it is covered by real data; the **hours skipped (gaps)** are the rest, and they get **no
+  bar** rather than a zero — a gap in your data stays a gap.
+- **The validation status.** For a device that no plug measurement has validated, the back-fill is an
+  **estimate**, and you must tick **I understand that the back-filled energy is an estimate** before you
+  can write it. Back-filling an unvalidated device is allowed; it just never pretends to be measured.
+- **A plug warning** when a plug that already meters this load could double-count. It is a warning, not a
+  refusal.
+- A line that **dismissals do not change this**: the back-fill mirrors live detection, so a run you
+  dismissed is still counted in the past (see *Dismissing runs*, below).
+
+When a back-fill already exists, the device shows a **Back-filled history** card with its range, when it
+was written and the energy it added. From there:
+
+- **Run again…** starts a fresh preview; writing it **replaces** the earlier range rather than adding to
+  it, so the result is never double-counted.
+- **Remove back-filled history…** asks you to confirm, then clears exactly the range it wrote and reverses
+  the shift; your live history, the sensor and its energy counter are left as they are.
+- A **Stale** chip appears when the device's parameter version changed since the back-fill was written (a
+  re-learn or a merge). It is never re-run on its own; **Run again…** is offered so you decide.
+
+Two honest limits. The replay uses **today's configuration** — the plugs that are metered now and the
+current sample grid — so a back-filled history can differ from what live detection would have counted back
+then if the metered set or the interval changed since. And the energy of the **first live hour**, the hour
+the device was confirmed, is not back-filled: a newly confirmed device can be back-filled once that first
+live hour has been recorded.
+
+In the **Energy dashboard** the back-filled hours sit next to your live history with **no jump and no
+negative bar** in the hour, day, week and month views. One accepted exception: a **5-minute** statistics
+view (a statistics graph using the 5-minute period) can show the whole back-filled amount once, at the
+first live 5-minute row of a freshly confirmed device, until the recorder purges its short-term rows after
+about 10 days. That is expected, not a fault.
+
+## Sharing a profile
+
+The **Share** tab builds a **profile file** of what PowerGuesser has learned about your household, shows you
+exactly what is in it, and saves it on the device you are using. Building, previewing and downloading never
+leave your Home Assistant instance and your browser: the only request the page makes for them is the
+authenticated download of the file from your own instance. Sending the file to the PowerGuesser project is a
+separate, optional step with a consent of its own (see [Uploading to the PowerGuesser
+project](#uploading-to-the-powerguesser-project) below). Without that consent the file is for you to keep or
+to hand to someone yourself; the schema is documented in [bundle-schema-v1.json](bundle-schema-v1.json).
+
+**What the file contains.** Signatures and fingerprints of your devices and candidates with one category each,
+power traces and captures with times relative to the start of each run, validation results, and the local
+**hour of day** (0 to 23) at which each run started. When per-phase power is configured it also carries the
+electrical phase each load mostly sits on.
+
+**What it never contains.** Names, entity IDs, location, time zone, dates, and your solar, grid or battery
+series. Names are shown on the Share tab only so you can recognise a row; they are not in the file.
+
+**The time pattern can identify a household.** The hour of day, and the spread of a device's runs over the 24
+hours and the 7 weekdays, tell a reader when your household uses things. The file has no dates, no weekday per
+run and no time zone, but this time pattern makes it easier to link to a household. The page says so next to
+the file contents and the notice cannot be dismissed.
+
+**The power window.** An optional extra, **off by default**: one stretch of whole-house power and the part
+PowerGuesser cannot explain, as means of at least 5 minutes with times relative to the start of the stretch.
+Daily patterns, such as when the house is empty or when the sun rises, can still be read from the values. Tick
+the checkbox on the **Power window** card to include it; the setting is saved at once and sends nothing (an
+upload needs the separate consent described below, and changing this setting pauses an active one). It is
+the same setting as **Profile sharing** in the options flow (see [Configuration](CONFIGURATION.md)), and either
+place shows the value set in the other.
+
+**Categories.** Each device and candidate in the file carries one category. The **Categories** card lists them
+with the category PowerGuesser suggested (**Suggested automatically**) or the one you chose (**Set by you**).
+Pick another category in a row's list to change it, or press **Confirm** on a suggestion to accept it as it is;
+either marks the row **Set by you**. Rows whose category is still Unknown are called out above the list. A
+category change, like the power window, makes an existing preview out of date.
+
+**File preview.** Press **Build preview** to build the file in the background at low priority (it can take a
+while on small hardware; the page re-reads its progress every 3 seconds while you stay on the tab). When it is
+done the card shows the contents per section with their entry counts and sizes (sizes are before compression),
+the **compressed file size** against its limit, and the file's **SHA-256** in groups of eight characters.
+**Copy SHA-256** puts the plain 64-character value on the clipboard. A profile over the size limit is refused,
+never cut to fit.
+
+**Out of date.** A preview becomes **Preview out of date** when you change the power window or a category, when
+a learning run, merge, dismissal or refit changed the profile, or when the stored file is gone. The SHA-256 and
+the total disappear (an old digest is never shown next to new settings), **Download file** is disabled with its
+reason, and **Rebuild preview** is the filled button again.
+
+**Download file.** Admin only. It saves `powerguesser-profile-v1-<first 8 characters of the SHA-256>.json.gz` on
+the device you are using; the file's SHA-256 equals the one the page shows. If the stored file has been removed
+the page returns to **Preview out of date** with focus on **Rebuild preview**; if the file does not match its
+preview it is not saved and the page says so.
+
+PowerGuesser keeps the **newest three** built files (plus any built in the last few minutes) and removes older
+ones, so rebuilding does not fill your disk.
+
+### Uploading to the PowerGuesser project
+
+Uploading the file to the PowerGuesser project is **optional and off by default**. It has its own consent,
+separate from the consent for the LLM endpoint and from the power window setting, and nothing leaves your
+instance until you give it. The **How your data is used** card on the Share tab summarises what happens to the
+file (who is responsible, the purpose, what is sent, where it goes, the 24-month retention, your rights, how to
+ask for removal and the legal basis) and links the full privacy document: [PRIVACY.md](PRIVACY.md), with a
+German translation in [PRIVACY.de.md](PRIVACY.de.md). Read it before you consent.
+
+- **Giving consent.** On the **Upload to the PowerGuesser project** card, tick that you are entitled to
+  share this household's data and that other occupants are informed, then press **Give consent**. The
+  consent is bound to the collection server's address, the file format, the data-use text and whether the
+  file includes the power window. If any of these changes, uploads **pause** and the card asks for your
+  consent again, saying what changed. Nothing is sent while it is paused.
+- **Uploading.** **Upload profile now** sends the built file exactly as you could download it (its SHA-256
+  is the one the preview shows). With **Upload automatically every week** on, PowerGuesser builds the file
+  in the background once a week and uploads it only if it changed since the last upload. A failed upload is
+  tried again after 24 hours; after three failed attempts in a row Home Assistant shows a message under
+  **Repairs**, which goes away after the next successful upload or when you turn the schedule off.
+- **Status.** The card shows the last attempt and its outcome, the last and next upload, failed attempts in
+  a row, when you gave consent, the scope, the collection server, and the **first 8 characters of your
+  sharing ID**. Note these characters: they are what you quote to ask for removal of your files by email.
+- **Withdrawing.** **Withdraw consent** stops all uploads at once and removes the sharing ID from this
+  device. Files already received are kept until they expire (24 months), unless you ask for their removal
+  by email.
+
 ## Dismissing runs
 
 A **run** (one occurrence of a candidate or a confirmed device) can be dismissed when you know it does
@@ -217,8 +349,8 @@ What a dismissal **never** changes:
 - **Live detection** is unaffected, and so are the device **power and energy sensors**.
 - **Validation figures** (the plug-holdout measurements) are not affected — a dismissal is not a way to
   cherry-pick a flattering validation result.
-- A later **back-fill** of a device's history (Phase 15) follows live detection, so it also ignores
-  dismissals.
+- A later **back-fill** of a device's history follows live detection (see *Back-filling a device's
+  history*, above), so it also ignores dismissals.
 - The **capture hints** (the capture insight, the near-twin check and the earlier-runs count) still
   count a dismissed run.
 
@@ -230,8 +362,10 @@ section then: the only way back is the **10-second Undo** of that last dismissal
 
 When PowerGuesser has been updated but the browser tab is still running the earlier panel bundle,
 the panel shows a **reload banner** reading that PowerGuesser was updated, with the button
-**Reload page**. Press it to load the new version. This is exactly the behaviour to expect after an
-update — no manual cache clearing and no missing features.
+**Reload page**. Press it to load the new version: the button reloads the page at its current address
+with a one-time cache-busting parameter, so the browser fetches the new panel instead of reusing an old
+copy. This is exactly the behaviour to expect after an update — no manual cache clearing and no missing
+features.
 
 ## Troubleshooting
 

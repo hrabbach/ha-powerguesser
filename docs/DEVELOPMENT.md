@@ -145,6 +145,23 @@ container it named (`pg-dev-ha`); no Home Assistant MCP tool is used against it.
 config (which holds a throwaway admin token) stays in the git-ignored `frontend/dev/ha/config/`
 and is removed by `down`.
 
+## Upload endpoint override (`share_endpoint`)
+
+The optional profile upload (Phase 17) posts to one fixed collection endpoint,
+`DEFAULT_UPLOAD_ENDPOINT` in `const.py` (`https://collect.powerguesser.rabbit-systems.com/v1/bundles`).
+A developer can point it at another server, for example the receiver from `receiver/` running locally
+behind a TLS proxy, with the config entry option `share_endpoint`:
+
+- The value must be an **https** URL with a host and **no userinfo, query or fragment**. Anything else
+  fails closed: `resolve_endpoint` returns `None` and no request is ever made.
+- There is **no options-flow field** for it (OQ-3). Set it in the entry's options directly: with
+  `hass.config_entries.async_update_entry(entry, options={**entry.options, "share_endpoint": url})`
+  from a script, or in `.storage/core.config_entries` while Home Assistant is stopped.
+- The consent is bound to the endpoint **origin** (scheme, host and port). A change of the origin pauses
+  an active upload consent with the renewal reason `endpoint`, and the Share tab asks for consent again,
+  naming the new host. Nothing is sent to the new server before then.
+- Diagnostics redact the option, and any collection origin other than the default.
+
 ## Running tests
 
 pytest is configured in `pyproject.toml` (`asyncio_mode = "auto"`, `testpaths = ["tests"]`,

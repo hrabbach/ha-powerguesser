@@ -48,6 +48,7 @@ from .const import (
     CONF_SCHEDULE_TIME,
     CONF_SCHEDULE_WEEKDAY,
     CONF_SHARE_NAMES,
+    CONF_SHARE_WINDOW,
     CONF_TRUNCATION_GUARD,
     CONF_VALIDATE_AFTER_LEARNING,
     DEFAULT_MAX_TOKENS,
@@ -474,7 +475,7 @@ class PowerGuesserOptionsFlow(OptionsFlow):
             step_id="init",
             menu_options=[
                 "phases", "llm_endpoint", "learning", "review",
-                "plug_sessions", "capture",
+                "plug_sessions", "capture", "share",
             ],
         )
 
@@ -1654,6 +1655,37 @@ class PowerGuesserOptionsFlow(OptionsFlow):
                 schema, user_input if user_input is not None else suggested
             ),
             errors=errors,
+        )
+
+    async def async_step_share(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Mirror the power-window consent of the panel's Share tab (D-14, SHARE-03).
+
+        The one toggle the options flow carries; building, previewing and
+        downloading a profile stay in the panel. The value is merged through the
+        shared ``review_actions`` backend, so both surfaces read the same stored
+        option.
+        """
+        if user_input is not None:
+            return self.async_create_entry(
+                data=review_actions.share_window_options(
+                    self.config_entry.options,
+                    bool(user_input[CONF_SHARE_WINDOW]),
+                )
+            )
+        schema = vol.Schema({vol.Required(CONF_SHARE_WINDOW): selector.BooleanSelector()})
+        return self.async_show_form(
+            step_id="share",
+            data_schema=self.add_suggested_values_to_schema(
+                schema,
+                {
+                    # Same strict reading as share/state: only a real True is on.
+                    CONF_SHARE_WINDOW: (
+                        self.config_entry.options.get(CONF_SHARE_WINDOW, False) is True
+                    )
+                },
+            ),
         )
 
     async def async_step_review(

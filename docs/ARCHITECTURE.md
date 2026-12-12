@@ -105,7 +105,19 @@ runner publishes its progress through `bootstrap_coordinator` to
    `STAGE_TIMEOUT_S` timeout. The worker reports progress as JSON-lines events on stdout.
    The stage sequence is defined in engine/learning/worker.py:
    `extract → compile_score → rescore → refit → capture_refit → validate → validate_sessions →
-   shadow_link → evidence`.
+   shadow_link → evidence → backfill → bundle`.
+   `backfill` is the on-demand history back-fill (Phase 15): it replays every confirmed device's active
+   version together, keyed by device uuid with the live detector's threshold, over the buffered window.
+   The HA-side `backfill.py` then imports the target device's hourly energy as zero-based rows before its
+   first live hour and shifts the live chain by the total from that hour, and can remove it again (a range
+   clear plus the reverse shift).
+   `bundle` is the on-demand profile bundle build (Phase 16): the HA-free allow-list builder in
+   `engine/export/` turns the name-free job the HA-side `share.py` collects into the canonical schema v1
+   bytes (key set frozen and published as `docs/bundle-schema-v1.json`, generated from the in-repo spec),
+   gzips them and writes `BUFFER_DIR/export/<sha256>.json.gz` atomically in the worker. The file is
+   sent only through the consent-gated upload of `share_upload.py` (Phase 17: a separate, default-off
+   consent, one POST of the stored file unchanged, weekly or on demand); an admin can also download
+   it through an authenticated view. See [PRIVACY.md](PRIVACY.md).
 3. `extract` reads the residual series from the buffer (engine/learning/series.py), detects
    edges and episodes (episodes.py), clusters features with DBSCAN (digest.py), and emits a
    canonical digest. The supervisor builds the prompt (engine/learning/prompts.py) and calls
@@ -250,6 +262,7 @@ as `validation.last_superseded_proposal`) and Accept appends a version that roll
 | `ValidationManager` | `custom_components/powerguesser/validation.py` | Shadow/validation stores and the `run_validation` holdout pipeline. |
 | `DeviceRuntime` | `custom_components/powerguesser/devices.py` | Confirmed-device records, online-detector wiring, and per-device sensor state. |
 | `ConsentStore` | `custom_components/powerguesser/consent.py` | Persisted, destination-bound LLM consent records. |
+| `ShareUploadManager` (`share_upload` module) | `custom_components/powerguesser/share_upload.py` | The optional profile upload (Phase 17): its own consent Store (`powerguesser.share_upload`, never the LLM `ConsentStore`) bound to the endpoint origin, schema version, consent-text version and power-window scope, the random sharing ID, the weekly schedule and status, and the single outbound POST of the stored bundle file to the collection server. Consent is re-checked immediately before the POST; any drift pauses uploads until the user consents again. |
 | `review_actions` | `custom_components/powerguesser/review_actions.py` | Shared review backend for the options flow and the panel, including the expect-token stale-candidate guard: confirm / rename / dismiss / merge for candidates and devices with typed errors, plus `evidence_view` and `evidence_text`. |
 | `panel_api` | `custom_components/powerguesser/panel_api.py` | The panel's admin-gated websocket commands (`powerguesser/*`) across every family — `review/*` (list, candidate, confirm, rename, dismiss, merge), `traces`, `compare`, `capture/*` (state, start, stop, cancel, trace, delete, reassign, residual, preview, create), `devices/*` (list, detail, report) — plus panel registration, the single-file static bundle route and the content-hash cache busting. |
 | `panel_views` | `custom_components/powerguesser/panel_views.py` | Pure payload shapers for the panel: `evidence_payload`, `candidate_row`, `compare_side`/`compare_diff`, `device_row`/`device_detail`, `report_view`, `capture_view`/`preview_view`. They build new dicts from fixed key lists, so no entity id, channel number or signature id leaks, and every figure is null (never a coerced 0) when it is not a measured value. |
@@ -271,6 +284,9 @@ custom_components/powerguesser/        Home Assistant integration package
 ├── panel/powerguesser-panel.js        The committed review-panel bundle (built from frontend/)
 ├── hub.py, buffer_writer.py           Runtime coordinator and buffer write path
 ├── learning.py, validation.py         Supervisors for the worker subprocess pipelines
+├── backfill.py                        History back-fill: eligibility, hourly import + shift, Store
+├── share.py                           Profile bundle: job collector, build wrapper and the authenticated download view
+├── share_upload.py                    Optional consent-gated upload of the bundle: consent Store, schedule, status, the one POST
 ├── capture.py                         Guided capture: captures Store, admin services, previews
 ├── devices.py, review_store.py        Confirmed devices and candidate review state
 ├── review_actions.py                  Shared review backend (confirm/rename/dismiss/merge, evidence view)
@@ -289,6 +305,8 @@ custom_components/powerguesser/        Home Assistant integration package
     ├── worker_entry.py                     Standalone subprocess entrypoint
     ├── detect/                             Online detection (stream, online, joint, program, replay)
     ├── capture/                            Guided capture (window, snap, preview, similar, earlier_runs, replay_check, exclusion, constants)
+    ├── backfill.py                         History back-fill: hourly UTC binning, coverage rule, zero-based rows
+    ├── export/                             Profile bundle: schema v1 spec, validator and JSON Schema (schema), allow-list builder (bundle)
     ├── learning/                           Learning stages (episodes, digest, examples, prompts, compile, score, split, evidence, worker)
     └── validation/                         Holdout validation (link, metrics, classes, drift, report)
 

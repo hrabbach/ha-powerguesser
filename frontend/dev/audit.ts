@@ -13,6 +13,18 @@
 import { session } from "../src/lib/store.ts";
 import { drawEnabled } from "../src/lib/chart.ts";
 import { t, type Lang } from "../src/lib/i18n.ts";
+import type { ShareState } from "../src/lib/api.ts";
+import type { StringKey } from "../src/i18n/en.ts";
+import { formatBytes, formatWhen } from "../src/lib/format.ts";
+import { CONSENT_TEXT_VERSION, PRIVACY_FACTS, privacyFact } from "../src/lib/privacy-facts.ts";
+import {
+  downloadReason,
+  renewalItems,
+  shareViewState,
+  statusRows,
+  uploadCardState,
+  uploadNowState,
+} from "../src/lib/share-view.ts";
 
 export interface AuditOutcome {
   ok: boolean;
@@ -172,6 +184,33 @@ function insideToolbar(el: Element): boolean {
   return false;
 }
 
+/** True when `el` sits inside a screen-reader-only box: an ancestor (across shadow
+ *  boundaries) that is at most 1 px wide and 1 px high and clips its overflow, the
+ *  pattern `.visually-hidden` and the narrow Share table header use. Its text is
+ *  meant to be clipped, so the clipped-text probe skips it. */
+function insideScreenReaderOnly(el: Element): boolean {
+  let node: Element | null = el;
+  while (node) {
+    const rect = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    if (
+      rect.width <= 1.5 &&
+      rect.height <= 1.5 &&
+      (style.overflow === "hidden" || style.clipPath !== "none")
+    ) {
+      return true;
+    }
+    const parent: Element | null = node.parentElement;
+    if (parent) {
+      node = parent;
+    } else {
+      const root = node.getRootNode() as Partial<ShadowRoot> | null;
+      node = root && root.host ? (root.host as Element) : null;
+    }
+  }
+  return false;
+}
+
 /** All text of a node, including its shadow tree (textContent skips shadow DOM). */
 export function nodeText(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
@@ -326,6 +365,11 @@ export function runAudit(cellTexts: Record<string, string>): AuditOutcome {
       continue;
     }
     if (el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0) {
+      // So is every cell inside one (the Share contents table keeps its header
+      // row for assistive technology below CW 540 and hides it this way).
+      if (insideScreenReaderOnly(el)) {
+        continue;
+      }
       reasons.push(`clipped text: ${describe(el)} ${directText(el).slice(0, 40)}`);
     }
   }
@@ -689,6 +733,1455 @@ export function mergeSurfaceReasons(): string[] {
   return reasons;
 }
 
+/** The nearest opaque background colour strictly *behind* `el` (its ancestors,
+ *  across shadow boundaries), so a control's own surface is skipped and the card
+ *  or dialog it sits on is measured instead. A `.track` inside its component's
+ *  shadow root has no `parentElement` (its parent node is the ShadowRoot), so the
+ *  walk steps to the host before measuring: starting at `el.parentElement` would
+ *  fall straight through to `document.body`. */
+function backgroundBehind(el: Element): [number, number, number, number] | null {
+  /** The next ancestor, crossing a shadow boundary to the host when needed. */
+  const above = (node: Element | null): Element | null => {
+    if (node === null) {
+      return null;
+    }
+    const parent: Element | null = node.parentElement;
+    if (parent) {
+      return parent;
+    }
+    const root = node.getRootNode() as Partial<ShadowRoot> | null;
+    return root && root.host ? (root.host as Element) : null;
+  };
+  // Skip the element's own surface (the fill's track), then take the first opaque
+  // ancestor: the card or dialog the progress bar sits on.
+  let node = above(el);
+  while (node) {
+    const bg = parseColor(getComputedStyle(node).backgroundColor);
+    if (bg && bg[3] > 0.05) {
+      return bg;
+    }
+    node = above(node);
+  }
+  const body = document.body ? getComputedStyle(document.body).backgroundColor : "";
+  return parseColor(body);
+}
+
+/** The Phase 15 back-fill surface checks (D-08, D-10, D-11). Each returns []
+ *  when its element is not on the page, so the other surfaces are unaffected.
+ *
+ *  - the progressbar carries aria-valuemin and aria-valuetext; the determinate
+ *    pair must agree (a bar with aria-valuemax reads aria-valuenow, and a bar
+ *    that reads aria-valuenow carries its aria-valuemax — the "Starting…" state
+ *    legitimately omits both);
+ *  - its fill measures >= 3:1 against the track's background and the
+ *    card/dialog surface, while the track's border measures >= 3:1 against that
+ *    surface;
+ *  - every per-day header cell carries scope="col";
+ *  - the acknowledgement checkbox has an accessible name;
+ *  - a per-day row's Gaps cell has text;
+ *  - neither the dialog nor the card overflows horizontally. */
+export function backfillSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const els = allElements();
+
+  for (const host of els) {
+    if (host.tagName !== "PG-PROGRESS" || !host.shadowRoot) {
+      continue;
+    }
+    const bar = host.shadowRoot.querySelector(
+      '[role="progressbar"]',
+    ) as HTMLElement | null;
+    if (bar === null) {
+      reasons.push("backfill: the progress bar is not a progressbar");
+      continue;
+    }
+    for (const attr of ["aria-valuemin", "aria-valuetext"]) {
+      if (!bar.hasAttribute(attr)) {
+        reasons.push(`backfill: the progressbar is missing ${attr}`);
+      }
+    }
+    // pg-progress binds aria-valuemax from job.days and aria-valuenow from
+    // job.day, and both are null before the first day ("Starting…"), so the two
+    // arrive together: a determinate bar (one with a max) must also read a now,
+    // and a bar that reads a now must carry its max (review !38).
+    const hasMax = bar.hasAttribute("aria-valuemax");
+    const hasNow = bar.hasAttribute("aria-valuenow");
+    if (hasMax && !hasNow) {
+      reasons.push("backfill: the determinate progressbar is missing aria-valuenow");
+    } else if (hasNow && !hasMax) {
+      reasons.push("backfill: the progressbar is missing aria-valuemax");
+    }
+    const surface = backgroundBehind(bar);
+    const fill = bar.querySelector(".fill") as HTMLElement | null;
+    if (fill) {
+      const fillColor = parseColor(getComputedStyle(fill).backgroundColor);
+      const trackColor = parseColor(getComputedStyle(bar).backgroundColor);
+      if (fillColor && trackColor) {
+        const ratio = contrast(fillColor, trackColor);
+        if (ratio < 3.0 - 0.01) {
+          reasons.push(`backfill: progress fill vs track ${ratio.toFixed(2)} < 3`);
+        }
+      }
+      if (fillColor && surface) {
+        const ratio = contrast(fillColor, surface);
+        if (ratio < 3.0 - 0.01) {
+          reasons.push(`backfill: progress fill vs surface ${ratio.toFixed(2)} < 3`);
+        }
+      }
+    }
+    const border = parseColor(getComputedStyle(bar).borderTopColor);
+    if (border && surface) {
+      const ratio = contrast(border, surface);
+      if (ratio < 3.0 - 0.01) {
+        reasons.push(
+          `backfill: progress track border vs surface ${ratio.toFixed(2)} < 3`,
+        );
+      }
+    }
+  }
+
+  for (const host of els) {
+    if (host.tagName !== "PG-BACKFILL-DIALOG" || !host.shadowRoot) {
+      continue;
+    }
+    const root = host.shadowRoot;
+    const table = root.querySelector("table");
+    if (table) {
+      for (const th of Array.from(table.querySelectorAll("th"))) {
+        if (th.getAttribute("scope") !== "col") {
+          reasons.push('backfill: a per-day header cell lacks scope="col"');
+        }
+      }
+      for (const row of Array.from(table.querySelectorAll("tbody tr"))) {
+        const cells = row.querySelectorAll("td");
+        const gaps = cells[cells.length - 1] as HTMLElement | undefined;
+        if (gaps && (gaps.textContent ?? "").trim() === "") {
+          reasons.push("backfill: a per-day row's Gaps cell has no text");
+        }
+      }
+    }
+    const ack = root.querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement | null;
+    if (ack) {
+      const label = ack.closest("label");
+      const name = (ack.getAttribute("aria-label") ?? label?.textContent ?? "").trim();
+      if (name === "") {
+        reasons.push("backfill: the acknowledgement checkbox has no accessible name");
+      }
+    }
+    const dialog = root.querySelector("dialog") as HTMLElement | null;
+    if (dialog && dialog.scrollWidth > dialog.clientWidth + 1) {
+      reasons.push("backfill: the dialog overflows horizontally");
+    }
+  }
+
+  for (const host of els) {
+    if (host.tagName !== "PG-BACKFILL-CARD" || !host.shadowRoot) {
+      continue;
+    }
+    const card = host.shadowRoot.querySelector(".card") as HTMLElement | null;
+    if (card && card.scrollWidth > card.clientWidth + 1) {
+      reasons.push("backfill: the card overflows horizontally");
+    }
+  }
+
+  return reasons;
+}
+
+/** The evidence record `main.ts` keeps per scenario (paths fetched, blob anchors
+ *  clicked, the text a clipboard stub received, the tab after each key press). */
+interface PgAuditState {
+  scenario: string;
+  fetches: string[];
+  downloads: { download: string; href: string }[];
+  clipboardText: string | null;
+  keyLog: string[];
+  /** Every websocket message the panel sent in this scenario, in order. */
+  calls: Record<string, unknown>[];
+  /** The layout before and after each click of the scenario's steps. */
+  presses: { pressed: string | null; before: ShareLayoutSnapshot; after: ShareLayoutSnapshot }[];
+}
+
+function auditState(): PgAuditState | null {
+  const holder = window as unknown as { __pgState?: PgAuditState };
+  return holder.__pgState ?? null;
+}
+
+/** The focused element, descending through shadow roots. */
+function deepActiveElement(): Element | null {
+  let active: Element | null = document.activeElement;
+  for (;;) {
+    const inner: Element | null | undefined = (active as HTMLElement | null)?.shadowRoot?.activeElement;
+    if (!inner) {
+      return active;
+    }
+    active = inner;
+  }
+}
+
+/** The shadow host of `el`'s root, or null in the light DOM. */
+function hostAbove(el: Element): Element | null {
+  const root = el.getRootNode() as Partial<ShadowRoot> | null;
+  return root && root.host ? (root.host as Element) : null;
+}
+
+/** The width a closed native select has for its label: its box less the field
+ *  padding and the platform arrow. */
+const SELECT_ARROW_PX = 24;
+
+/** The Phase 16 Share surface checks (UI-SPEC items 58-70, 73-75; D-13..D-17,
+ *  T-16-42, T-16-43). Reads the live DOM like the other surface checks and
+ *  returns [] when the Share tab is not on the page.
+ *
+ *  - every interactive element is at least 44 x 44 px (both sides);
+ *  - at 360 / 320 px the card content measures the viewport less the 66 px of
+ *    body padding, card padding and borders (294 at 360 px), nothing scrolls
+ *    sideways, and from 600 px the page column is capped at 720 px and starts
+ *    where the tab strip starts;
+ *  - the four-tab strip shows four tabs, every label inside the viewport, no
+ *    forced mid-word break, the selected bar visible;
+ *  - no element of the SHA group, and no old SHA, is on the page while the
+ *    preview is stale; the SHA is 64 characters in eight groups with no
+ *    whitespace, none of them overflowing or breaking;
+ *  - Download is aria-disabled with an aria-describedby target whose text is the
+ *    visible reason in none, building and stale, exactly as the pure rule says;
+ *  - the hour notice exists whenever a contents table does, the window note only
+ *    with the window row, and neither has a dismiss control;
+ *  - no text reads "anonym" (the file is not anonymous);
+ *  - the checkbox mark, the select border and the muted pairs hold 3:1;
+ *  - per scenario: the download anchor, the fetched path, the clipboard text, the
+ *    selected text of the no-clipboard fallback, the focus after each write, the
+ *    offline lock and the tab-strip key sequence. */
+export function shareSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const tab = hostOf("PG-SHARE-TAB");
+  if (!tab || !tab.shadowRoot) {
+    return reasons;
+  }
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const els = allElements();
+  const record = auditState();
+  const scenario = record?.scenario ?? "";
+  const tabRoot = tab.shadowRoot;
+
+  // Every interactive element: 44 x 44 px on both sides (UI-SPEC item 59).
+  for (const el of els) {
+    if (!isInteractive(el) || !isVisible(el)) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && (rect.width < 43.5 || rect.height < 43.5)) {
+      reasons.push(
+        `share: control under 44 x 44 px: ${describe(el)} ${rect.width.toFixed(0)}x${rect.height.toFixed(0)}`,
+      );
+    }
+  }
+
+  // Layout: card content, column cap, alignment, no sideways scroll (item 69).
+  const viewport = document.documentElement.clientWidth;
+  const cards = [
+    ...Array.from(tabRoot.querySelectorAll(".card")),
+    ...[
+      "PG-SHARE-CONSENT-CARD",
+      "PG-SHARE-CATEGORIES-CARD",
+      "PG-SHARE-PREVIEW-CARD",
+      "PG-SHARE-PRIVACY-CARD",
+      "PG-SHARE-UPLOAD-CARD",
+    ].flatMap(
+      (name) => {
+        const host = hostOf(name);
+        const card = host?.shadowRoot?.querySelector(".card");
+        return card ? [card] : [];
+      },
+    ),
+  ] as HTMLElement[];
+  if (window.innerWidth <= 400) {
+    const contents = (): number[] =>
+      cards.map((card) => {
+        const style = getComputedStyle(card);
+        return (
+          card.clientWidth -
+          Number.parseFloat(style.paddingLeft) -
+          Number.parseFloat(style.paddingRight)
+        );
+      });
+    // As rendered: the headless browser keeps a classic 15 px scrollbar, so the
+    // layout viewport is narrower than the window and the cards measure the
+    // layout viewport less the 66 px of body padding, card padding and borders.
+    for (const content of contents()) {
+      const want = viewport - 66;
+      if (Math.abs(content - want) > 1.01) {
+        reasons.push(
+          `share: card content ${content.toFixed(1)} px, wanted ${want} px at a ${viewport} px viewport`,
+        );
+      }
+    }
+    // Phone reference (UI-SPEC Layout and Placement): with an overlay scrollbar
+    // the 360 px window is a 360 px layout and the card content measures 294 px
+    // (254 px at 320 px). The scrollbar is hidden for this one measurement.
+    const root = document.documentElement;
+    const before = root.style.scrollbarWidth;
+    root.style.scrollbarWidth = "none";
+    const overlay = contents();
+    const overlayViewport = root.clientWidth;
+    root.style.scrollbarWidth = before;
+    for (const content of overlay) {
+      const want = window.innerWidth - 66;
+      if (overlayViewport !== window.innerWidth || Math.abs(content - want) > 1.01) {
+        reasons.push(
+          `share: phone reference: card content ${content.toFixed(1)} px of a ${overlayViewport} px layout, wanted ${want} px`,
+        );
+      }
+    }
+  }
+  const tabRect = tab.getBoundingClientRect();
+  const pane = tab.parentElement;
+  if (pane) {
+    const paneStyle = getComputedStyle(pane);
+    const available =
+      pane.clientWidth - Number.parseFloat(paneStyle.paddingLeft) - Number.parseFloat(paneStyle.paddingRight);
+    const want = Math.min(720, available);
+    if (Math.abs(tabRect.width - want) > 1.01) {
+      reasons.push(`share: page column ${tabRect.width.toFixed(1)} px, wanted ${want.toFixed(1)} px (cap 720)`);
+    }
+  }
+  const strip = els.filter((el) => el.getAttribute("role") === "tab");
+  if (window.innerWidth >= 600 && strip.length > 0) {
+    const first = strip[0].getBoundingClientRect().left;
+    if (Math.abs(tabRect.left - first) > 1.5) {
+      reasons.push(
+        `share: page column starts at ${tabRect.left.toFixed(1)} px, the first tab at ${first.toFixed(1)} px`,
+      );
+    }
+  }
+  if (tab.scrollWidth > tab.clientWidth + 1) {
+    reasons.push(`share: the page scrolls sideways (${tab.scrollWidth} > ${tab.clientWidth})`);
+  }
+
+  // The four-tab strip (item 60).
+  if (strip.length !== 4) {
+    reasons.push(`share: the tab strip has ${strip.length} tabs, wanted 4`);
+  }
+  for (const el of strip) {
+    const rect = el.getBoundingClientRect();
+    if (rect.left < -0.5 || rect.right > window.innerWidth + 0.5) {
+      reasons.push(`share: tab "${nodeText(el).trim()}" outside the viewport`);
+    }
+    if (rect.height < 47.5) {
+      reasons.push(`share: tab "${nodeText(el).trim()}" ${rect.height.toFixed(0)} px high (< 48)`);
+    }
+    const style = getComputedStyle(el);
+    if (style.wordBreak === "break-all" || style.overflowWrap === "anywhere" || style.overflowWrap === "break-word") {
+      reasons.push(`share: tab "${nodeText(el).trim()}" may break mid-word (${style.overflowWrap}/${style.wordBreak})`);
+    }
+  }
+  const selectedTab = strip.find((el) => el.getAttribute("aria-selected") === "true");
+  if (selectedTab) {
+    const bar = getComputedStyle(selectedTab, "::after");
+    if (bar.content === "none" || Number.parseFloat(bar.height) < 3.5 || !(parseColor(bar.backgroundColor)?.[3] ?? 0)) {
+      reasons.push("share: the selected tab shows no accent bar");
+    }
+  }
+
+  // The intro lists six items and the never-line (S32).
+  const intro = tabRoot.querySelector(".intro");
+  if (intro) {
+    if (intro.querySelectorAll(".included li").length !== 6) {
+      reasons.push("share: the intro does not list six items");
+    }
+    if (!nodeText(intro).includes(t(lang, "share.excluded"))) {
+      reasons.push("share: the intro lacks the never-line");
+    }
+  }
+
+  // No text calls the file anonymous (T-16-43).
+  const labels = els
+    .flatMap((el) => [el.getAttribute("aria-label") ?? "", el.getAttribute("title") ?? ""])
+    .join(" ");
+  if (/anonym/i.test(nodeText(document.documentElement)) || /anonym/i.test(labels)) {
+    reasons.push('share: a text calls the file "anonymous"');
+  }
+
+  // The consent and category controls: 3:1 marks and borders (item 58).
+  const consent = hostOf("PG-SHARE-CONSENT-CARD");
+  const mark = consent?.shadowRoot?.querySelector(".mark") as HTMLElement | null | undefined;
+  const box = consent?.shadowRoot?.querySelector("input[type=checkbox]") as HTMLInputElement | null | undefined;
+  if (mark && box) {
+    const surface = backgroundBehind(mark);
+    const ink = parseColor(
+      getComputedStyle(mark)[box.checked ? "backgroundColor" : "borderTopColor"],
+    );
+    if (surface && ink && contrast(ink, surface) < 3.0 - 0.01) {
+      reasons.push(`share: checkbox mark ${contrast(ink, surface).toFixed(2)} < 3`);
+    }
+  }
+  const uploadCard = hostOf("PG-SHARE-UPLOAD-CARD");
+  for (const input of Array.from(
+    uploadCard?.shadowRoot?.querySelectorAll("input[type=checkbox]") ?? [],
+  ) as HTMLInputElement[]) {
+    const uploadMark = input.nextElementSibling as HTMLElement | null;
+    if (!uploadMark) {
+      continue;
+    }
+    const surface = backgroundBehind(uploadMark);
+    const ink = parseColor(
+      getComputedStyle(uploadMark)[input.checked ? "backgroundColor" : "borderTopColor"],
+    );
+    if (surface && ink && contrast(ink, surface) < 3.0 - 0.01) {
+      reasons.push(`share: upload checkbox mark (${input.className}) ${contrast(ink, surface).toFixed(2)} < 3`);
+    }
+  }
+  const categories = hostOf("PG-SHARE-CATEGORIES-CARD");
+  const selects = Array.from(categories?.shadowRoot?.querySelectorAll("select") ?? []);
+  for (const select of selects) {
+    const surface = backgroundBehind(select);
+    const border = parseColor(getComputedStyle(select).borderTopColor);
+    if (surface && border && contrast(border, surface) < 3.0 - 0.01) {
+      reasons.push(`share: select border ${contrast(border, surface).toFixed(2)} < 3`);
+    }
+    // The closed select shows its whole selected label (the German "Sonstige
+    // ohmsche Last" at the narrowest width): measured, as a native select
+    // clips with no overflow signal.
+    const label = select.selectedOptions[0]?.textContent ?? "";
+    const style = getComputedStyle(select);
+    const canvas = document.createElement("canvas").getContext("2d");
+    if (canvas && label) {
+      canvas.font = `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      const room =
+        select.clientWidth -
+        Number.parseFloat(style.paddingLeft) -
+        Number.parseFloat(style.paddingRight) -
+        SELECT_ARROW_PX;
+      if (canvas.measureText(label).width > room + 0.5) {
+        reasons.push(
+          `share: select label "${label}" needs ${canvas.measureText(label).width.toFixed(0)} px of ${room.toFixed(0)} px`,
+        );
+      }
+    }
+  }
+  if (categories) {
+    // The unknown notice matches the rows (0, 1 and 3 `unknown` rows).
+    const rows = (categories as Element & { rows?: { category: string }[] }).rows ?? [];
+    const unknown = rows.filter((row) => row.category === "unknown").length;
+    const notices = categories.shadowRoot?.querySelectorAll("pg-notice").length ?? 0;
+    if (notices !== (unknown > 0 ? 1 : 0)) {
+      reasons.push(`share: ${notices} unknown notice(s) for ${unknown} unknown row(s)`);
+    }
+    // A name never reaches an attribute as markup: the select's label carries it
+    // as one literal string (the XSS name).
+    for (const select of selects) {
+      const aria = select.getAttribute("aria-label") ?? "";
+      const row = rows.find(
+        (r) => (r as { id?: string }).id === select.dataset.id,
+      ) as { name?: string | null } | undefined;
+      if (row?.name && !aria.includes(row.name)) {
+        reasons.push(`share: select aria-label lacks the literal name "${row.name.slice(0, 20)}"`);
+      }
+    }
+  }
+
+  // The preview card: SHA, stale, Download, notices (items 63, 67).
+  const preview = hostOf("PG-SHARE-PREVIEW-CARD") as
+    | (Element & {
+        state?: ShareState | null;
+        statusLine?: string | null;
+        downloadPending?: boolean;
+        offline?: boolean;
+      })
+    | undefined;
+  const state = preview?.state ?? null;
+  const previewRoot = preview?.shadowRoot ?? null;
+  if (preview && previewRoot && state) {
+    const view = shareViewState(state);
+    const build = state.build;
+    const stale = build !== null && state.stale !== null;
+    const building = view === "building" || preview.statusLine === "building";
+    const sha = build?.build_id ?? "";
+    const shaEl = previewRoot.querySelector(".sha") as HTMLElement | null;
+    const copy = Array.from(previewRoot.querySelectorAll("pg-button")).some((el) =>
+      nodeText(el).includes(t(lang, "share.sha.copy")),
+    );
+    if (stale || build === null) {
+      if (shaEl || previewRoot.querySelector(".sha-group") || copy) {
+        reasons.push("share: an element of the SHA group is on the page while the preview is stale or absent");
+      }
+      if (build !== null) {
+        const page = textExcept(document.documentElement, "PG-SHARE-UPLOAD-CARD");
+        if (page.includes(sha) || page.includes(sha.slice(0, 8))) {
+          reasons.push("share: the old SHA is still visible on a stale page");
+        }
+      }
+    } else if (build !== null) {
+      if (!shaEl) {
+        reasons.push("share: the SHA is missing on a current preview");
+      } else {
+        const text = shaEl.textContent ?? "";
+        const groups = Array.from(shaEl.querySelectorAll(".sha-group")) as HTMLElement[];
+        if (/\s/.test(text) || text !== sha || text.length !== 64) {
+          reasons.push(`share: the SHA text is not the 64 characters without whitespace (${text.length})`);
+        }
+        if (groups.length !== 8) {
+          reasons.push(`share: the SHA has ${groups.length} groups, wanted 8`);
+        }
+        const host = shaEl.getBoundingClientRect();
+        for (const group of groups) {
+          const rect = group.getBoundingClientRect();
+          if (rect.right > host.right + 1 || rect.left < host.left - 1 || rect.height > 24.5) {
+            reasons.push(`share: a SHA group overflows or breaks (${rect.width.toFixed(0)}x${rect.height.toFixed(0)})`);
+          }
+          if (group.scrollWidth > group.clientWidth + 1) {
+            reasons.push("share: a SHA group is clipped");
+          }
+        }
+      }
+      if (!copy) {
+        reasons.push("share: Copy SHA-256 is missing on a current preview");
+      }
+    }
+
+    // Download: aria-disabled and the visible reason are the one pure rule.
+    const download = previewRoot.querySelector(".download pg-button") as HTMLElement | null;
+    const inner = download?.shadowRoot?.querySelector("button") ?? null;
+    if (!download || !inner) {
+      if (view !== "empty") {
+        reasons.push("share: the Download button is missing");
+      }
+    } else {
+      const pending = preview.downloadPending === true;
+      const canDownload = preview.offline !== true && !building && !pending && view === "ready";
+      if ((inner.getAttribute("aria-disabled") === "true") !== !canDownload) {
+        reasons.push(`share: Download aria-disabled ${inner.getAttribute("aria-disabled")} but can-download is ${canDownload}`);
+      }
+      const rule = downloadReason(building ? "building" : view, pending);
+      const wantText = rule === null ? null : t(lang, rule);
+      const describedBy = inner.getAttribute("aria-describedby");
+      const target = describedBy ? download.shadowRoot?.getElementById(describedBy) ?? null : null;
+      if (wantText === null) {
+        if (describedBy !== null || target !== null) {
+          reasons.push("share: Download carries a reason where the rule has none");
+        }
+      } else if (target === null) {
+        reasons.push("share: Download's aria-describedby does not resolve");
+      } else if ((target.textContent ?? "") !== wantText || !isVisible(target)) {
+        reasons.push(`share: Download reason "${target.textContent}" is not the visible "${wantText}"`);
+      }
+    }
+
+    // The hour notice with every table, the window note with the window row.
+    const table = previewRoot.querySelector(".table");
+    const notices = Array.from(previewRoot.querySelectorAll("pg-notice")) as (HTMLElement & { label?: string })[];
+    const hour = notices.filter((el) => el.label === t(lang, "share.hour_notice")).length;
+    const windowNote = notices.filter((el) => el.label === t(lang, "share.window_note")).length;
+    const hasWindow = (build?.sections ?? []).some((section) => section.id === "window");
+    if (table && hour !== 1) {
+      reasons.push(`share: ${hour} hour notices beside a contents table, wanted 1`);
+    }
+    if (!table && hour !== 0) {
+      reasons.push("share: an hour notice without a contents table");
+    }
+    if (table && windowNote !== (hasWindow ? 1 : 0)) {
+      reasons.push(`share: ${windowNote} window notice(s) with the window row ${hasWindow ? "present" : "absent"}`);
+    }
+    for (const notice of notices) {
+      const dismiss = notice.shadowRoot?.querySelector("button, [role=button]") ?? notice.querySelector("button, [role=button]");
+      if (dismiss) {
+        reasons.push("share: a time-content notice has a dismiss control");
+      }
+    }
+  }
+
+  // Scenario evidence (the download, the clipboard, focus, offline, the keys).
+  const active = deepActiveElement();
+  const shaOf = (preview?.state?.build?.build_id ?? "") as string;
+  if (scenario === "loading") {
+    const skeleton = tabRoot.querySelector(".skeleton");
+    if (skeleton?.getAttribute("aria-busy") !== "true" || skeleton.querySelectorAll(".skeleton-block").length !== 2) {
+      reasons.push("share: the first read shows two placeholders under aria-busy");
+    }
+  }
+  if (scenario === "download-ok" && record) {
+    const want = `/api/powerguesser/export/${shaOf}`;
+    if (record.fetches.length !== 1 || record.fetches[0] !== want) {
+      reasons.push(`share: the download fetched ${JSON.stringify(record.fetches)}, wanted [${want}]`);
+    }
+    const saved = record.downloads;
+    if (
+      saved.length !== 1 ||
+      saved[0].download !== `powerguesser-profile-v1-${shaOf.slice(0, 8)}.json.gz` ||
+      !saved[0].href.startsWith("blob:")
+    ) {
+      reasons.push(`share: the saved file is ${JSON.stringify(saved)}`);
+    }
+  }
+  if ((scenario === "download-404" || scenario === "download-corrupt") && record && record.downloads.length !== 0) {
+    reasons.push("share: a refused download still saved a file");
+  }
+  if (scenario === "download-404") {
+    const host = active ? hostAbove(active) : null;
+    if (!host || host.tagName !== "PG-BUTTON" || !host.classList.contains("build")) {
+      reasons.push("share: after a pruned download the focus is not on Rebuild preview");
+    }
+  }
+  if (scenario === "copy-clipboard" && record && (record.clipboardText !== shaOf || shaOf.length !== 64)) {
+    reasons.push(`share: the clipboard received ${JSON.stringify(record.clipboardText)}, wanted the 64 characters`);
+  }
+  if (scenario === "copy-no-clipboard" && preview) {
+    if (navigator.clipboard !== undefined) {
+      reasons.push("share: the no-clipboard scenario still has navigator.clipboard");
+    }
+    const withSelection = preview.shadowRoot as (ShadowRoot & { getSelection?: () => Selection | null }) | null;
+    const own = withSelection?.getSelection?.()?.toString() ?? "";
+    const selected = own !== "" ? own : (window.getSelection()?.toString() ?? "");
+    if (selected !== shaOf || shaOf.length !== 64) {
+      reasons.push(`share: the fallback selection is ${JSON.stringify(selected)}, wanted the 64 characters`);
+    }
+    const page = nodeText(document.documentElement);
+    if (!page.includes(t(lang, "toast.share_sha_copied")) && !page.includes(t(lang, "toast.share_sha_copy_failed"))) {
+      reasons.push("share: neither copy toast shows after Copy SHA-256");
+    }
+  }
+  if (scenario === "consent-write" || scenario === "consent-write-fails") {
+    const checked = box?.checked ?? null;
+    if (checked !== (scenario === "consent-write")) {
+      reasons.push(`share: the consent box reads ${checked} after the ${scenario} flow`);
+    }
+    if (box?.getAttribute("aria-disabled") === "true") {
+      reasons.push("share: the consent box is still locked after the write");
+    }
+  }
+  if (scenario === "category-select" || scenario === "category-confirm" || scenario === "xss-names") {
+    const confirms = categories?.shadowRoot?.querySelectorAll("pg-button.confirm").length ?? 0;
+    const want = scenario === "xss-names" ? 0 : 1;
+    if (confirms !== want) {
+      reasons.push(`share: ${confirms} Confirm button(s) after the write, wanted ${want}`);
+    }
+    if (!(active instanceof HTMLSelectElement) || active.dataset.id !== "dev-1") {
+      reasons.push("share: after a category write the focus is not on that row's select");
+    }
+  }
+  if (scenario === "category-conflict") {
+    const host = active ? hostAbove(active) : null;
+    if (!host || host.tagName !== "PG-BANNER") {
+      reasons.push("share: after a conflict the focus is not on the banner's Reload");
+    }
+  }
+  if (scenario === "offline" || scenario === "up-offline") {
+    for (const control of Array.from(
+      uploadCard?.shadowRoot?.querySelectorAll("input.tick, input.schedule") ?? [],
+    )) {
+      if (control.getAttribute("aria-disabled") !== "true") {
+        reasons.push(`share: offline, the card 6 ${control.className} box is not aria-disabled`);
+      }
+    }
+    for (const button of Array.from(uploadCard?.shadowRoot?.querySelectorAll("pg-button") ?? [])) {
+      if (button.shadowRoot?.querySelector("button")?.getAttribute("aria-disabled") !== "true") {
+        reasons.push(`share: offline, card 6 "${nodeText(button).trim().slice(0, 24)}" is not aria-disabled`);
+      }
+    }
+  }
+  if (scenario === "offline") {
+    if (box && box.getAttribute("aria-disabled") !== "true") {
+      reasons.push("share: offline, the consent box is not aria-disabled");
+    }
+    for (const select of selects) {
+      if (!select.disabled) {
+        reasons.push("share: offline, a category select is not disabled");
+      }
+    }
+    const buttons = [
+      ...Array.from(categories?.shadowRoot?.querySelectorAll("pg-button") ?? []),
+      ...Array.from(previewRoot?.querySelectorAll("pg-button") ?? []),
+    ];
+    for (const button of buttons) {
+      const innerButton = button.shadowRoot?.querySelector("button");
+      if (innerButton?.getAttribute("aria-disabled") !== "true") {
+        reasons.push(`share: offline, "${nodeText(button).trim().slice(0, 24)}" is not aria-disabled`);
+      }
+    }
+  }
+  if (scenario === "tab-keys" && record) {
+    const want = ["review", "share", "review", "share"];
+    if (JSON.stringify(record.keyLog) !== JSON.stringify(want)) {
+      reasons.push(`share: the tab key sequence selected ${JSON.stringify(record.keyLog)}, wanted ${JSON.stringify(want)}`);
+    }
+  }
+  return reasons;
+}
+
+/** All text of a node as `nodeText` reads it (the shadow trees included), with
+ *  every element whose tag name is `tag` skipped. The stale-SHA check reads the
+ *  page this way so card 6's Last upload row, which shows the first 8 characters
+ *  of the last accepted file by design (UI-SPEC S47), is not mistaken for a stale
+ *  preview's SHA; the preview card, the toasts, the banners and the intro stay
+ *  checked (review 8d880fc). */
+export function textExcept(node: Node, tag: string): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.textContent ?? "";
+  }
+  if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === tag) {
+    return "";
+  }
+  let text = "";
+  const host = node as HTMLElement;
+  if (host.shadowRoot) {
+    text += textExcept(host.shadowRoot, tag);
+  }
+  node.childNodes.forEach((child) => {
+    text += textExcept(child, tag);
+  });
+  return text;
+}
+
+/** Whitespace collapsed and the ends trimmed: how the upload checks compare text. */
+function flat(text: string | null | undefined): string {
+  return (text ?? "").replace(/\s+/g, " ").trim();
+}
+
+/** The ten rows of the data-use card, in the S42 order (term key, value key). */
+const PRIVACY_ROW_KEYS: readonly (readonly [StringKey, StringKey])[] = [
+  ["share.priv.controller.term", "share.priv.controller"],
+  ["share.priv.purpose.term", "share.priv.purpose"],
+  ["share.priv.data.term", "share.priv.data"],
+  ["share.priv.recipient.term", "share.priv.recipient"],
+  ["share.priv.country.term", "share.priv.country"],
+  ["share.priv.conn.term", "share.priv.conn"],
+  ["share.priv.retention.term", "share.priv.retention"],
+  ["share.priv.rights.term", "share.priv.rights"],
+  ["share.priv.deletion.term", "share.priv.deletion"],
+  ["share.priv.basis.term", "share.priv.basis"],
+];
+
+/** The two scenarios that end with the occupants tick set (the form stays). */
+const TICKED_SCENARIOS = new Set(["up-consent-pending", "up-consent-mismatch"]);
+
+/** What the layout snapshot holds: the [left, top] of each card above card 6 and
+ *  of card 6's controls, relative to the Share tab, so a banner or a scroll above
+ *  the tab moves nothing in it. */
+export interface ShareLayoutSnapshot {
+  cards: Record<string, [number, number]>;
+  controls: Record<string, [number, number]>;
+}
+
+type UploadHost = Element & {
+  state?: ShareState | null;
+  tz?: string;
+  offline?: boolean;
+  pending?: boolean;
+  revokePending?: boolean;
+  nowPending?: boolean;
+  schedulePending?: boolean;
+};
+
+/** Where the cards above card 6 and card 6's controls sit now (see
+ *  `ShareLayoutSnapshot`). Empty maps when the Share tab is not on the page. */
+export function shareLayoutSnapshot(): ShareLayoutSnapshot {
+  const out: ShareLayoutSnapshot = { cards: {}, controls: {} };
+  const tab = hostOf("PG-SHARE-TAB");
+  if (!tab || !tab.shadowRoot) {
+    return out;
+  }
+  const origin = tab.getBoundingClientRect();
+  const at = (el: Element | null | undefined): [number, number] | null => {
+    if (!el) {
+      return null;
+    }
+    const rect = el.getBoundingClientRect();
+    return [rect.left - origin.left, rect.top - origin.top];
+  };
+  const cards: [string, Element | null | undefined][] = [
+    ["intro", tab.shadowRoot.querySelector(".intro")],
+    ["consent", hostOf("PG-SHARE-CONSENT-CARD")],
+    ["categories", hostOf("PG-SHARE-CATEGORIES-CARD")],
+    ["preview", hostOf("PG-SHARE-PREVIEW-CARD")],
+    ["privacy", hostOf("PG-SHARE-PRIVACY-CARD")],
+  ];
+  for (const [name, el] of cards) {
+    const place = at(el);
+    if (place) {
+      out.cards[name] = place;
+    }
+  }
+  const upload = hostOf("PG-SHARE-UPLOAD-CARD");
+  const root = upload?.shadowRoot;
+  if (root) {
+    const row = (selector: string): Element | null =>
+      root.querySelector(selector)?.closest(".row") ?? null;
+    const button = (key: StringKey): Element | null => {
+      const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+      return (
+        Array.from(root.querySelectorAll("pg-button")).find(
+          (el) => (el as Element & { label?: string }).label === t(lang, key),
+        ) ?? null
+      );
+    };
+    const controls: [string, Element | null][] = [
+      ["tick", row("input.tick")],
+      ["schedule", row("input.schedule")],
+      ["now", button("share.upload.now.cta") ?? button("share.upload.now.pending")],
+      ["withdraw", button("share.upload.withdraw.cta")],
+      ["give", button("share.upload.consent.cta") ?? button("share.upload.reconsent.cta")],
+    ];
+    for (const [name, el] of controls) {
+      const place = at(el);
+      if (place) {
+        out.controls[name] = place;
+      }
+    }
+  }
+  return out;
+}
+
+/** The Phase 17 upload-surface checks (UI-SPEC Verification Matrix 76-92; D-01,
+ *  D-04, D-07, D-24, T-17-33, T-17-34). Reads the live DOM like the other surface
+ *  checks and returns [] when the Share tab is not on the page. The generic probes
+ *  (44 px targets, clipped text, text contrast, horizontal overflow) already run on
+ *  every element of both new cards; this adds what only these cards know:
+ *
+ *  - the data-use card: ten rows in the S42 order whose values equal their strings,
+ *    never collapsible, the one external link with its three attributes;
+ *  - card 6 in its server-decided state (A, B, C or D): which controls exist and
+ *    which do not, the renewal items in the fixed order, the status rows in the
+ *    S47 order with every value, the sharing ID as 8 characters with its hint, no
+ *    full ID anywhere, the tick unchecked on a fresh fixture, Give consent and
+ *    Upload profile now aria-disabled with their visible reasons, the weekly
+ *    checkbox only in state C;
+ *  - the Power window card: its upload note is always there and its height never
+ *    changes between upload states;
+ *  - phone widths: every card 6 button is full width and 44 px high, the status
+ *    and data-use lists stack; wide: both cards stay inside the 720 px column;
+ *  - the network: no request leaves this origin and none goes to the collection
+ *    host; no animation, no dimming on the three cards;
+ *  - per scenario, from the evidence record: each write the panel sent (its exact
+ *    keys and values), the focus after each outcome, and that the pressed control
+ *    and every card above card 6 stayed in place. */
+export function uploadSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const tab = hostOf("PG-SHARE-TAB") as UploadHost | undefined;
+  if (!tab || !tab.shadowRoot) {
+    return reasons;
+  }
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const na = t(lang, "common.na");
+  const els = allElements();
+  const record = auditState();
+  const scenario = record?.scenario ?? "";
+  const state = tab.state ?? null;
+  const narrow = window.innerWidth <= 400;
+  const hostTz = new URLSearchParams(location.search).get("tz") ?? "Europe/Berlin";
+
+  // Card 2: the Power window note is present in every state, and the card keeps its
+  // height whatever the upload state is (S49). The height is compared between the
+  // scenarios of this page load at the same card width (a classic scrollbar changes
+  // the width, and the wrapping with it).
+  const consentCard = hostOf("PG-SHARE-CONSENT-CARD") as UploadHost | undefined;
+  if (consentCard?.shadowRoot) {
+    const note = consentCard.shadowRoot.querySelector("pg-notice.upload-note") as
+      | (HTMLElement & { label?: string })
+      | null;
+    if (!note || note.label !== t(lang, "share.consent.upload_note") || !isVisible(note)) {
+      reasons.push("upload: the Power window note is missing or not visible on card 2");
+    }
+    if (!consentCard.shadowRoot.querySelector(".saving")) {
+      const rect = consentCard.getBoundingClientRect();
+      const holder = window as unknown as {
+        __pgCard2?: Record<string, { height: number; scenario: string }>;
+      };
+      holder.__pgCard2 = holder.__pgCard2 ?? {};
+      const key = `${lang}:${window.innerWidth}:${rect.width.toFixed(0)}`;
+      const seen = holder.__pgCard2[key];
+      if (seen === undefined) {
+        holder.__pgCard2[key] = { height: rect.height, scenario };
+      } else if (Math.abs(seen.height - rect.height) > 0.6) {
+        reasons.push(
+          `upload: card 2 is ${rect.height.toFixed(1)} px high here and ${seen.height.toFixed(1)} px in ${seen.scenario}`,
+        );
+      }
+    }
+  }
+
+  // Card 5: the data-use card (matrix 76, 80, 87).
+  const privacy = hostOf("PG-SHARE-PRIVACY-CARD") as UploadHost | undefined;
+  const external = els.filter(
+    (el) => el.tagName === "A" && /^https?:/i.test(el.getAttribute("href") ?? ""),
+  );
+  if (external.length > (privacy ? 1 : 0)) {
+    reasons.push(`upload: ${external.length} external anchors on the page, wanted ${privacy ? 1 : 0}`);
+  }
+  if (privacy?.shadowRoot) {
+    const root = privacy.shadowRoot;
+    const params = {
+      name: privacyFact(PRIVACY_FACTS.controllerName) ?? na,
+      address: privacyFact(PRIVACY_FACTS.controllerAddress) ?? na,
+      mailbox: privacyFact(PRIVACY_FACTS.mailbox) ?? na,
+      country: privacyFact(PRIVACY_FACTS.country) ?? na,
+      host: privacyFact(state?.upload.endpoint_host ?? "") ?? na,
+    };
+    if (flat(root.querySelector("h3")?.textContent) !== flat(t(lang, "share.priv.heading"))) {
+      reasons.push("upload: the data-use heading is not share.priv.heading");
+    }
+    const rows = Array.from(root.querySelectorAll("dl.facts .entry"));
+    if (rows.length !== PRIVACY_ROW_KEYS.length) {
+      reasons.push(`upload: the data-use card has ${rows.length} rows, wanted 10`);
+    }
+    PRIVACY_ROW_KEYS.forEach(([termKey, valueKey], index) => {
+      const row = rows[index];
+      if (!row) {
+        return;
+      }
+      if (flat(row.querySelector("dt")?.textContent) !== flat(t(lang, termKey))) {
+        reasons.push(`upload: data-use row ${index + 1} term is not ${termKey}`);
+      }
+      if (flat(row.querySelector("dd")?.textContent) !== flat(t(lang, valueKey, params))) {
+        reasons.push(`upload: data-use row ${index + 1} value is not ${valueKey}`);
+      }
+      if (narrow) {
+        const dt = row.querySelector("dt")?.getBoundingClientRect();
+        const dd = row.querySelector("dd")?.getBoundingClientRect();
+        if (dt && dd && (dd.top < dt.bottom - 1 || Math.abs(dd.left - dt.left) > 1.5)) {
+          reasons.push(`upload: data-use row ${index + 1} does not stack at ${window.innerWidth} px`);
+        }
+      }
+    });
+    if (root.querySelector("button, details, summary, [aria-expanded], [role=button]")) {
+      reasons.push("upload: the data-use card has a control (it is never collapsed or dismissed)");
+    }
+    const links = Array.from(root.querySelectorAll("a"));
+    const link = links[0];
+    if (links.length !== 1 || !link) {
+      reasons.push(`upload: the data-use card has ${links.length} anchors, wanted 1`);
+    } else {
+      const wantDoc = lang === "de" ? "/docs/PRIVACY.de.md" : "/docs/PRIVACY.md";
+      const href = link.getAttribute("href") ?? "";
+      const rel = (link.getAttribute("rel") ?? "").split(/\s+/);
+      if (!href.startsWith("https://") || !href.endsWith(wantDoc)) {
+        reasons.push(`upload: the privacy link points at ${href}, wanted ...${wantDoc}`);
+      }
+      if (link.getAttribute("target") !== "_blank" || !rel.includes("noopener") || !rel.includes("noreferrer")) {
+        reasons.push("upload: the privacy link lacks target _blank or rel noopener noreferrer");
+      }
+      if (flat(link.textContent) !== flat(t(lang, "share.priv.link"))) {
+        reasons.push("upload: the privacy link label is not share.priv.link");
+      }
+      if (external.length === 1 && external[0] !== link) {
+        reasons.push("upload: the one external anchor is not the privacy link");
+      }
+    }
+  }
+
+  // Card 6: its state decides everything (matrix 78-82, 87-91).
+  const upload = hostOf("PG-SHARE-UPLOAD-CARD") as UploadHost | undefined;
+  if (state === null && (privacy || upload)) {
+    // The first read, a read error, an unloaded entry and a non-admin show their
+    // Phase 10 block alone (matrix 88: forbidden shows no upload card).
+    reasons.push("upload: a data-use or upload card renders without a share read model");
+  }
+  if (state !== null) {
+    const view = uploadCardState(state);
+    const wantCard = !state.empty || view === "empty";
+    if (wantCard !== (upload !== undefined)) {
+      reasons.push(`upload: card 6 ${upload ? "renders" : "is missing"} in state ${view}`);
+    }
+  }
+  const page = nodeText(document.documentElement);
+  if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(page)) {
+    reasons.push("upload: a full sharing ID (a UUID) is in the DOM");
+  }
+  if (state !== null && upload?.shadowRoot) {
+    const root = upload.shadowRoot;
+    const view = uploadCardState(state);
+    const consent = state.upload.consent;
+    const connected = tab.offline !== true;
+    const locked =
+      upload.pending === true ||
+      upload.revokePending === true ||
+      upload.nowPending === true ||
+      upload.schedulePending === true ||
+      upload.offline === true;
+    const host = state.upload.endpoint_host ?? na;
+    const buttons = Array.from(root.querySelectorAll("pg-button")) as (HTMLElement & {
+      label?: string;
+    })[];
+    const byLabel = (key: StringKey): (HTMLElement & { label?: string }) | undefined =>
+      buttons.find((el) => el.label === t(lang, key));
+    const innerOf = (el: HTMLElement | undefined): HTMLButtonElement | null =>
+      (el?.shadowRoot?.querySelector("button") as HTMLButtonElement | null | undefined) ?? null;
+    /** The visible description line a pg-button points its aria-describedby at. */
+    const describedText = (el: HTMLElement | undefined): string | null => {
+      const inner = innerOf(el);
+      const id = inner?.getAttribute("aria-describedby");
+      if (!el || !id) {
+        return null;
+      }
+      const target = el.shadowRoot?.getElementById(id) ?? null;
+      return target !== null && isVisible(target) ? flat(target.textContent) : "";
+    };
+
+    if (flat(root.querySelector("h3")?.textContent) !== flat(t(lang, "share.upload.heading"))) {
+      reasons.push("upload: the card heading is not share.upload.heading");
+    }
+    const tick = root.querySelector("input.tick") as HTMLInputElement | null;
+    const schedule = root.querySelector("input.schedule") as HTMLInputElement | null;
+    const notice = root.querySelector("pg-notice") as HTMLElement | null;
+    const status = root.querySelector("dl.status") as HTMLElement | null;
+    const wantForm = view === "off" || view === "renewal";
+    const give = byLabel(view === "renewal" ? "share.upload.reconsent.cta" : "share.upload.consent.cta");
+    const withdraw = byLabel("share.upload.withdraw.cta");
+    const now = uploadNowState(state, shareViewState(state), connected);
+    const nowButton = byLabel("share.upload.now.cta") ?? byLabel("share.upload.now.pending");
+
+    // Which controls exist in which state (S43 table).
+    if ((tick !== null) !== wantForm) {
+      reasons.push(`upload: the occupants tick is ${tick ? "shown" : "absent"} in state ${view}`);
+    }
+    if ((give !== undefined) !== wantForm) {
+      reasons.push(`upload: Give consent is ${give ? "shown" : "absent"} in state ${view}`);
+    }
+    if ((view === "renewal") !== (notice !== null)) {
+      reasons.push(`upload: the renewal notice is ${notice ? "shown" : "absent"} in state ${view}`);
+    }
+    if ((view !== "off") !== (status !== null)) {
+      reasons.push(`upload: the status block is ${status ? "shown" : "absent"} in state ${view}`);
+    }
+    if (now.rendered !== (nowButton !== undefined)) {
+      reasons.push(`upload: Upload profile now is ${nowButton ? "shown" : "absent"} in state ${view}`);
+    }
+    if ((view === "on" || view === "empty") !== (schedule !== null)) {
+      reasons.push(`upload: the weekly checkbox is ${schedule ? "shown" : "absent"} in state ${view}`);
+    }
+    if ((view !== "off") !== (withdraw !== undefined)) {
+      reasons.push(`upload: Withdraw consent is ${withdraw ? "shown" : "absent"} in state ${view}`);
+    }
+    if (view === "off" && flat(root.textContent).includes(flat(t(lang, "share.upload.status.id.term")))) {
+      reasons.push("upload: the sharing ID row is on the card with no consent");
+    }
+
+    // The renewal notice (S43 B): the fixed order, nothing dismissible.
+    if (view === "renewal" && notice) {
+      const items = renewalItems(state.upload, state.consent?.window === true).map((item) =>
+        flat(
+          t(
+            lang,
+            item.key,
+            item.params.host === "" ? { ...item.params, host: na } : item.params,
+          ),
+        ),
+      );
+      const shown = Array.from(notice.querySelectorAll("li")).map((li) => flat(li.textContent));
+      if (JSON.stringify(shown) !== JSON.stringify(items)) {
+        reasons.push(`upload: renewal items ${JSON.stringify(shown)}, wanted ${JSON.stringify(items)}`);
+      }
+      if (flat(notice.querySelector(".renew-title")?.textContent) !== flat(t(lang, "share.upload.renew.title"))) {
+        reasons.push("upload: the renewal title is not share.upload.renew.title");
+      }
+      if (notice.querySelector("button, [role=button]") || notice.shadowRoot?.querySelector("button, [role=button]")) {
+        reasons.push("upload: the renewal notice has a dismiss control");
+      }
+    }
+
+    // The occupants tick and Give consent (S44, matrix 79).
+    if (tick) {
+      const wantChecked = TICKED_SCENARIOS.has(scenario);
+      if (tick.checked !== wantChecked) {
+        reasons.push(`upload: the occupants tick reads ${tick.checked} in ${scenario || "this fixture"}, wanted ${wantChecked}`);
+      }
+      if (flat(tick.closest(".row")?.textContent) !== flat(t(lang, "share.upload.tick"))) {
+        reasons.push("upload: the tick label is not share.upload.tick");
+      }
+      if (upload.pending === true && tick.getAttribute("aria-disabled") !== "true") {
+        reasons.push("upload: the tick is not aria-disabled while the consent writes");
+      }
+    }
+    if (give) {
+      const inner = innerOf(give);
+      const wantDisabled = locked || tick?.checked !== true;
+      if (!inner || (inner.getAttribute("aria-disabled") === "true") !== wantDisabled) {
+        reasons.push(`upload: Give consent aria-disabled ${inner?.getAttribute("aria-disabled")}, wanted ${wantDisabled}`);
+      }
+      if (inner?.hasAttribute("disabled")) {
+        reasons.push("upload: Give consent carries the disabled attribute (it must stay focusable)");
+      }
+      const wantLine =
+        upload.pending === true
+          ? t(lang, "share.upload.saving")
+          : tick?.checked === true
+            ? ""
+            : t(lang, "share.upload.consent.reason");
+      const line = describedText(give);
+      if (wantLine === "" ? line !== null : line !== flat(wantLine)) {
+        reasons.push(`upload: the line under Give consent is ${JSON.stringify(line)}, wanted ${JSON.stringify(wantLine)}`);
+      }
+    }
+
+    // The status block (S47, matrix 91).
+    if (status && consent !== null) {
+      const entries = Array.from(status.querySelectorAll(".entry"));
+      const rows = statusRows(state.upload);
+      if (entries.length !== rows.length) {
+        reasons.push(`upload: the status block has ${entries.length} rows, wanted ${rows.length}`);
+      }
+      if (flat(root.querySelector(".sub-heading")?.textContent) !== flat(t(lang, "share.upload.status.heading"))) {
+        reasons.push("upload: the status heading is not share.upload.status.heading");
+      }
+      const tz = upload.tz ?? "";
+      if (tz !== hostTz) {
+        reasons.push(`upload: the card stamps times in ${JSON.stringify(tz)}, the Home Assistant zone is ${hostTz}`);
+      }
+      rows.forEach((row, index) => {
+        const entry = entries[index];
+        if (!entry) {
+          return;
+        }
+        const dd = entry.querySelector("dd");
+        const text = flat(dd?.textContent);
+        if (flat(entry.querySelector("dt")?.textContent) !== flat(t(lang, row.term))) {
+          reasons.push(`upload: status row ${index + 1} term is not ${row.term}`);
+        }
+        let want = "";
+        switch (row.value.kind) {
+          case "text":
+            want = t(lang, row.value.key);
+            break;
+          case "when":
+            want = formatWhen(row.value.ms, hostTz, lang) ?? na;
+            break;
+          case "attempt":
+            want = t(lang, "share.upload.status.attempt", {
+              when: formatWhen(row.value.ms, hostTz, lang) ?? na,
+              outcome: t(lang, row.value.outcome, { code: row.value.code }),
+            });
+            break;
+          case "last":
+            want = `${formatBytes(lang, row.value.bytes)} · ${row.value.sha8 ?? na}`;
+            break;
+          case "count":
+            want = String(row.value.n);
+            break;
+          case "host":
+            want = row.value.host ?? na;
+            break;
+          case "id":
+            want = `${row.value.id8} ${t(lang, "share.upload.status.id.hint")}`;
+            break;
+        }
+        if (text !== flat(want)) {
+          reasons.push(`upload: status row ${row.id} reads ${JSON.stringify(text)}, wanted ${JSON.stringify(flat(want))}`);
+        }
+        if (/^0( |$)/.test(text)) {
+          reasons.push(`upload: status row ${row.id} prints a bare 0 (${JSON.stringify(text)}), wanted ${na}`);
+        }
+        if (row.value.kind === "id" || row.value.kind === "last") {
+          const mono = dd?.querySelector(".mono");
+          const wantMono = row.value.kind === "id" ? row.value.id8 : (row.value.sha8 ?? na);
+          if (!mono || mono.textContent !== wantMono) {
+            reasons.push(`upload: the ${row.id} figure is not monospace text ${JSON.stringify(wantMono)}`);
+          } else if (mono && getComputedStyle(mono).fontFamily.toLowerCase().includes("roboto")) {
+            reasons.push(`upload: the ${row.id} figure is not in the monospace face`);
+          }
+        }
+        if (row.value.kind === "id") {
+          const mono = dd?.querySelector(".mono");
+          const hint = mono?.nextElementSibling;
+          if (!hint || !hint.classList.contains("hint") || flat(hint.textContent) !== flat(t(lang, "share.upload.status.id.hint"))) {
+            reasons.push("upload: the ID hint is not directly under the sharing ID");
+          } else {
+            const idRect = mono.getBoundingClientRect();
+            const hintRect = hint.getBoundingClientRect();
+            if (hintRect.top < idRect.bottom - 1) {
+              reasons.push("upload: the ID hint is not below the sharing ID");
+            }
+          }
+        }
+      });
+      if (narrow) {
+        entries.forEach((entry, index) => {
+          const dt = entry.querySelector("dt")?.getBoundingClientRect();
+          const dd = entry.querySelector("dd")?.getBoundingClientRect();
+          if (dt && dd && (dd.top < dt.bottom - 1 || Math.abs(dd.left - dt.left) > 1.5)) {
+            reasons.push(`upload: status row ${index + 1} does not stack at ${window.innerWidth} px`);
+          }
+        });
+      }
+    }
+
+    // Upload profile now (S45, matrix 89): aria-disabled and its visible line.
+    if (nowButton) {
+      const inner = innerOf(nowButton);
+      const pending = now.pending || upload.nowPending === true;
+      const wantLabel = pending ? "share.upload.now.pending" : "share.upload.now.cta";
+      if (nowButton.label !== t(lang, wantLabel)) {
+        reasons.push(`upload: the Upload now label is ${JSON.stringify(nowButton.label)}, wanted ${wantLabel}`);
+      }
+      const wantDisabled = locked || !now.enabled || pending;
+      if (!inner || (inner.getAttribute("aria-disabled") === "true") !== wantDisabled) {
+        reasons.push(`upload: Upload now aria-disabled ${inner?.getAttribute("aria-disabled")}, wanted ${wantDisabled}`);
+      }
+      if (inner?.hasAttribute("disabled")) {
+        reasons.push("upload: Upload now carries the disabled attribute (it must stay focusable)");
+      }
+      const sha = state.build !== null ? state.build.build_id.slice(0, 8) : na;
+      const wantLine = pending
+        ? t(lang, "share.upload.now.status", { host })
+        : now.noteKey !== null
+          ? t(lang, now.noteKey, { host, sha })
+          : now.reasonKey !== null
+            ? t(lang, now.reasonKey)
+            : "";
+      const line = describedText(nowButton);
+      if (wantLine === "" ? line !== null : line !== flat(wantLine)) {
+        reasons.push(`upload: the line under Upload now is ${JSON.stringify(line)}, wanted ${JSON.stringify(flat(wantLine))}`);
+      }
+    }
+
+    // The weekly checkbox (S46, matrix 90).
+    if (schedule && consent) {
+      if (!locked && schedule.checked !== (consent.schedule === true)) {
+        reasons.push(`upload: the weekly box reads ${schedule.checked}, the server holds ${consent.schedule}`);
+      }
+      const body = root.querySelector("#schedule-body");
+      if (flat(body?.textContent) !== flat(t(lang, "share.upload.schedule.body"))) {
+        reasons.push("upload: the weekly body is not share.upload.schedule.body");
+      }
+      if (schedule.getAttribute("aria-describedby") !== "schedule-body") {
+        reasons.push("upload: the weekly box does not point at its body");
+      }
+      if (flat(schedule.closest(".row")?.textContent) !== flat(t(lang, "share.upload.schedule.label"))) {
+        reasons.push("upload: the weekly label is not share.upload.schedule.label");
+      }
+      if (body && getComputedStyle(body).color !== getComputedStyle(root.querySelector(".label") ?? body).color) {
+        reasons.push("upload: the weekly body is not in the text colour of the label");
+      }
+    }
+
+    // Withdraw (S48): its permanent note is its visible description.
+    if (withdraw && !locked && describedText(withdraw) !== flat(t(lang, "share.upload.withdraw.note"))) {
+      reasons.push("upload: the line under Withdraw consent is not share.upload.withdraw.note");
+    }
+
+    // Rows are 44 px; at phone widths every button is full width and 44 px high.
+    for (const row of Array.from(root.querySelectorAll(".row")) as HTMLElement[]) {
+      if (row.getBoundingClientRect().height < 43.5) {
+        reasons.push(`upload: a checkbox row is ${row.getBoundingClientRect().height.toFixed(0)} px high (< 44)`);
+      }
+    }
+    if (narrow) {
+      const content = root.querySelector(".content") as HTMLElement | null;
+      for (const el of buttons) {
+        const inner = innerOf(el);
+        const rect = inner?.getBoundingClientRect();
+        if (rect && content) {
+          if (rect.width < content.clientWidth - 1.5) {
+            reasons.push(`upload: "${el.label}" is ${rect.width.toFixed(0)} px wide, the card content ${content.clientWidth} px`);
+          }
+          if (rect.height < 43.5) {
+            reasons.push(`upload: "${el.label}" is ${rect.height.toFixed(0)} px high (< 44)`);
+          }
+        }
+      }
+    }
+  }
+
+  // Both cards stay inside the 720 px column.
+  for (const card of [privacy, upload]) {
+    if (card && card.getBoundingClientRect().width > 720.5) {
+      reasons.push(`upload: ${card.tagName.toLowerCase()} is ${card.getBoundingClientRect().width.toFixed(0)} px wide (cap 720)`);
+    }
+  }
+
+  // The network (matrix 84): same-origin only, nothing to the collection host.
+  for (const entry of performance.getEntriesByType("resource")) {
+    try {
+      const url = new URL(entry.name, location.href);
+      if (/^https?:$/.test(url.protocol) && url.origin !== location.origin) {
+        reasons.push(`upload: a request left this origin: ${url.origin}`);
+      }
+      if (url.host === "collect.example.test") {
+        reasons.push("upload: a request went to the collection host");
+      }
+    } catch {
+      /* not a URL */
+    }
+  }
+  for (const path of record?.fetches ?? []) {
+    if (!path.startsWith("/api/")) {
+      reasons.push(`upload: the panel fetched ${path}, wanted a same-origin /api/ path`);
+    }
+  }
+
+  // No animation and no dimming on the three cards (matrix 85).
+  for (const host of [consentCard, privacy, upload]) {
+    if (!host) {
+      continue;
+    }
+    if (getComputedStyle(host).opacity !== "1") {
+      reasons.push(`upload: ${host.tagName.toLowerCase()} is dimmed (opacity ${getComputedStyle(host).opacity})`);
+    }
+    for (const el of Array.from(host.shadowRoot?.querySelectorAll("*") ?? [])) {
+      if (el.tagName === "BUTTON" || el.tagName === "PG-BUTTON") {
+        continue;
+      }
+      const running = el.getAnimations ? el.getAnimations({ subtree: false }) : [];
+      if (running.length > 0) {
+        reasons.push(`upload: running animation on <${el.tagName.toLowerCase()}> in ${host.tagName.toLowerCase()}`);
+      }
+    }
+  }
+  const pageEl = tab.shadowRoot.querySelector(".page") as HTMLElement | null;
+  if (pageEl && getComputedStyle(pageEl).opacity !== "1") {
+    reasons.push("upload: the share page is dimmed");
+  }
+
+  // Scenario evidence: what each write carried, where the focus went, what moved.
+  if (scenario.startsWith("up-") && record) {
+    const calls = record.calls ?? [];
+    const sent = (type: string): Record<string, unknown>[] =>
+      calls.filter((call) => call.type === `powerguesser/share/${type}`);
+    const keys = (call: Record<string, unknown>): string =>
+      Object.keys(call).sort().join(",");
+    const active = deepActiveElement();
+    const activeHost = active ? hostAbove(active) : null;
+    const headingFocused =
+      active?.tagName === "H3" && activeHost?.tagName === "PG-SHARE-UPLOAD-CARD";
+    const bannerFocused = active?.classList?.contains("upload-banner") === true;
+    const banners = els.filter(
+      (el) => el.tagName === "PG-BANNER" && el.classList.contains("upload-banner"),
+    );
+    const upCalls = calls.filter((call) => String(call.type).startsWith("powerguesser/share/upload_"));
+    // No dialog opens for any upload action (D-04: one press, no confirmation).
+    if (els.some((el) => el.tagName === "DIALOG" && (el as HTMLDialogElement).open)) {
+      reasons.push("upload: a dialog is open (consent, withdrawal and upload never open one)");
+    }
+    // The panel sends an upload command only when a control is pressed (matrix 84).
+    if ((record.presses ?? []).length === 0 && upCalls.length > 0) {
+      reasons.push(`upload: ${upCalls.length} upload command(s) sent with no press in ${scenario}`);
+    }
+    const expectCalls = (type: string, wantKeys: string, count = 1): Record<string, unknown> | null => {
+      const found = sent(type);
+      if (found.length !== count) {
+        reasons.push(`upload: ${found.length} ${type} write(s) in ${scenario}, wanted ${count}`);
+        return null;
+      }
+      if (found[0] && keys(found[0]) !== wantKeys) {
+        reasons.push(`upload: the ${type} write carried ${keys(found[0])}, wanted ${wantKeys}`);
+      }
+      return found[0] ?? null;
+    };
+    if (["up-consent-ok", "up-reconsent", "up-consent-pending", "up-consent-mismatch"].includes(scenario)) {
+      const write = expectCalls("upload_consent", "consent_text_version,host,occupants,schema_version,type");
+      if (write) {
+        if (write.occupants !== true) {
+          reasons.push("upload: the consent write does not carry occupants true");
+        }
+        if (write.consent_text_version !== CONSENT_TEXT_VERSION) {
+          reasons.push(`upload: the consent write carries text version ${String(write.consent_text_version)}, wanted ${CONSENT_TEXT_VERSION}`);
+        }
+        if (write.schema_version !== state?.upload.schema_version) {
+          reasons.push("upload: the consent write does not carry the schema version of the read model");
+        }
+        if (write.host !== (state?.upload.endpoint_host ?? null)) {
+          reasons.push("upload: the consent write does not carry the host the card showed");
+        }
+      }
+    }
+    if (scenario === "up-consent-ok" || scenario === "up-reconsent") {
+      if (state !== null && uploadCardState(state) !== "on") {
+        reasons.push(`upload: card 6 is in state ${uploadCardState(state)} after the consent, wanted on`);
+      }
+      if (!headingFocused) {
+        reasons.push("upload: after the consent the focus is not on the card 6 heading");
+      }
+      if (state?.upload.consent?.schedule === true) {
+        reasons.push("upload: the weekly schedule is on right after the consent");
+      }
+    }
+    if (scenario === "up-consent-mismatch") {
+      const banner = banners[0] as (HTMLElement & { text?: string; actionLabel?: string }) | undefined;
+      if (!banner || banner.text !== t(lang, "banner.upload_consent_mismatch") || banner.actionLabel !== t(lang, "banner.reload_action")) {
+        reasons.push("upload: the consent_mismatch banner or its reload action is missing");
+      }
+      if (!bannerFocused) {
+        reasons.push("upload: the consent_mismatch banner does not hold the focus");
+      }
+      if (state !== null && uploadCardState(state) !== "off") {
+        reasons.push("upload: the card left state A after a refused consent");
+      }
+    }
+    if (scenario === "up-withdraw-ok" || scenario === "up-withdraw-pending") {
+      expectCalls("upload_revoke", "type");
+    }
+    if (scenario === "up-withdraw-ok") {
+      if (state !== null && uploadCardState(state) !== "off") {
+        reasons.push("upload: card 6 did not flip to state A after the withdrawal");
+      }
+      if (!headingFocused) {
+        reasons.push("upload: after the withdrawal the focus is not on the card 6 heading");
+      }
+      if (page.includes("a1b2c3d4") || upCalls.length !== 1) {
+        reasons.push("upload: the sharing ID is still on the page, or a request followed the withdrawal");
+      }
+    }
+    if (scenario.startsWith("up-now-") || scenario.startsWith("up-refused-")) {
+      const write = expectCalls("upload_now", "build_id,type");
+      if (write && write.build_id !== state?.build?.build_id) {
+        reasons.push("upload: the Upload now write does not carry the build id the preview shows");
+      }
+    }
+    if (["up-now-failed", "up-now-rejected", "up-refused-stale", "up-refused-consent", "up-refused-busy"].includes(scenario)) {
+      if (banners.length !== 1 || !bannerFocused) {
+        reasons.push(`upload: ${banners.length} upload banner(s), focus ${bannerFocused ? "on" : "not on"} the banner`);
+      }
+    }
+    if (scenario === "up-now-ok" || scenario === "up-now-deferred") {
+      if (banners.length !== 0) {
+        reasons.push("upload: an upload banner shows for a result that earns only a toast");
+      }
+    }
+    if (scenario === "up-now-ok" && state?.upload.preview_uploaded !== true) {
+      reasons.push("upload: after an ok upload the preview is not marked uploaded");
+    }
+    if (scenario === "up-schedule-toggle-on" || scenario === "up-schedule-toggle-off") {
+      const write = expectCalls("upload_schedule", "enabled,type");
+      if (write && write.enabled !== (scenario === "up-schedule-toggle-on")) {
+        reasons.push("upload: the schedule write carries the wrong value");
+      }
+    }
+    if (scenario === "up-schedule-fails") {
+      const box = upload?.shadowRoot?.querySelector("input.schedule") as HTMLInputElement | null | undefined;
+      if (!box || box.checked !== false) {
+        reasons.push("upload: a failed schedule write did not revert the checkbox");
+      }
+    }
+    if (scenario === "up-window-pause") {
+      const write = expectCalls("set_consent", "type,window");
+      if (write && write.window !== true) {
+        reasons.push("upload: the window write does not carry true");
+      }
+      if (state !== null && uploadCardState(state) !== "renewal") {
+        reasons.push("upload: the next read after the window write is not state B");
+      }
+    }
+    // Nothing above card 6 moves, and the pressed control stays put (S43 accepted
+    // shifts); the window toggle's own Phase 16 stale notice is excluded.
+    if (scenario !== "up-window-pause") {
+      for (const press of record.presses ?? []) {
+        for (const [name, before] of Object.entries(press.before.cards)) {
+          const after = press.after.cards[name];
+          if (after && (Math.abs(after[0] - before[0]) > 0.6 || Math.abs(after[1] - before[1]) > 0.6)) {
+            reasons.push(`upload: the ${name} card moved by ${(after[0] - before[0]).toFixed(1)}, ${(after[1] - before[1]).toFixed(1)} px at a press`);
+          }
+        }
+        const pressed = press.pressed;
+        const was = pressed ? press.before.controls[pressed] : undefined;
+        const is = pressed ? press.after.controls[pressed] : undefined;
+        if (was && is && (Math.abs(is[0] - was[0]) > 0.6 || Math.abs(is[1] - was[1]) > 0.6)) {
+          reasons.push(`upload: the pressed ${pressed} control moved by ${(is[0] - was[0]).toFixed(1)}, ${(is[1] - was[1]).toFixed(1)} px`);
+        }
+      }
+    }
+  }
+  return reasons;
+}
+
 /** The row checks that apply to a surface, run per scenario (plan 11-08). */
 export function rowCheckReasons(surface: string): string[] {
   const reasons: string[] = [];
@@ -697,11 +2190,24 @@ export function rowCheckReasons(surface: string): string[] {
   if (surface === "heatmap") {
     reasons.push(...heatmapReasons());
   }
-  if (surface === "capture" || surface === "compare" || surface === "devices" || surface === "traces") {
+  if (
+    surface === "capture" ||
+    surface === "compare" ||
+    surface === "devices" ||
+    surface === "traces" ||
+    surface === "share"
+  ) {
     reasons.push(...phoneLayoutReasons());
   }
   if (surface === "merge") {
     reasons.push(...mergeSurfaceReasons());
+  }
+  if (surface === "backfill") {
+    reasons.push(...backfillSurfaceReasons());
+  }
+  if (surface === "share") {
+    reasons.push(...shareSurfaceReasons());
+    reasons.push(...uploadSurfaceReasons());
   }
   reasons.push(...xssReasons());
   return reasons;

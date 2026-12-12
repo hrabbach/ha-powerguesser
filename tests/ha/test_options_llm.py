@@ -42,7 +42,7 @@ async def test_options_menu_lists_phases_and_llm_endpoint(
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
 ) -> None:
-    """Options menu lists phases, llm_endpoint, learning, review, plug_sessions and capture."""
+    """Options menu lists phases, llm_endpoint, learning, review, plug_sessions, capture and share."""
     energy_manager.data = std_prefs
     async_set_power(hass, "sensor.grid_power", 500)
     async_set_power(hass, "sensor.solar_power", 1200)
@@ -60,6 +60,7 @@ async def test_options_menu_lists_phases_and_llm_endpoint(
         "review",
         "plug_sessions",
         "capture",
+        "share",
     ]
 
 

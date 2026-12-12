@@ -6,8 +6,15 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
 from . import PowerGuesserConfigEntry
-from .const import CONF_LLM_API_KEY, CONF_LLM_BASE_URL, CONF_LLM_PROBE
+from .const import (
+    CONF_LLM_API_KEY,
+    CONF_LLM_BASE_URL,
+    CONF_LLM_PROBE,
+    CONF_SHARE_ENDPOINT,
+    DEFAULT_UPLOAD_ENDPOINT,
+)
 from .engine.intervals import MeasuredFrom, Mode
+from .share_upload import current_origin
 
 # CLEAN-01 (D-16): the explicit allow-list copied out of entry.data["llm_probe"].
 # The probe dict is built by llm_client.probe with exactly these keys (no secrets);
@@ -20,6 +27,35 @@ LLM_PROBE_DIAG_KEYS = (
     "model_mismatch",
     "probed_at",
 )
+
+# D-11: the explicit allow-list copied out of the upload manager's diagnostics source.
+# No part of the sharing ID is among them (not even its first eight characters, the
+# removal credential: diagnostics get attached to public issues), and
+# ``endpoint_origin`` is shown only when it is the default collection origin.
+SHARE_UPLOAD_DIAG_KEYS = (
+    "endpoint_origin",
+    "schema_version",
+    "consent_text_version",
+    "scope_window",
+    "schedule_allowed",
+    "failures",
+    "last_outcome",
+    "last_code",
+)
+_REDACTED = "**REDACTED**"  # the marker async_redact_data writes
+
+
+def _share_upload_block(hub: Any) -> dict[str, Any] | None:
+    """The upload block of the dump: allow-listed copy, None without a consent."""
+    manager = getattr(hub, "share_upload", None)
+    source = manager.diagnostics_source() if manager is not None else None
+    if source is None:
+        return None
+    block = {key: source.get(key) for key in SHARE_UPLOAD_DIAG_KEYS}
+    # A custom override host must not leak here while the option itself is redacted.
+    if block["endpoint_origin"] != current_origin(DEFAULT_UPLOAD_ENDPOINT):
+        block["endpoint_origin"] = _REDACTED
+    return block
 
 
 async def async_get_config_entry_diagnostics(
@@ -80,8 +116,8 @@ async def async_get_config_entry_diagnostics(
     # Bootstrap status and report
     bootstrap = dict(hub.bootstrap_coordinator.data or {})
 
-    # Entry options
-    options = dict(entry.options)
+    # Entry options (redacted: the upload endpoint override may name a private host)
+    options = async_redact_data(dict(entry.options), {CONF_SHARE_ENDPOINT})
 
     # Entry data (redacted: the key and the whole base URL, which may carry
     # userinfo or a key in the query, CLEAN-01 / T-07-04)
@@ -112,4 +148,5 @@ async def async_get_config_entry_diagnostics(
         "options": options,
         "data": data,
         "llm_probe": llm_probe,
+        "share_upload": _share_upload_block(hub),
     }

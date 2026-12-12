@@ -59,6 +59,7 @@ from .engine.detect.stream import GridResampler
 from .engine.intervals import EVENT_TYPE_MIN_S, EventType, gate
 from .engine.learning.artefact import SignatureArtefact, detection_differs, fingerprint_of
 from .engine.learning.episodes import MIN_EDGE_W
+from .engine.learning.prompts import CATEGORIES
 from .engine.model import Problem, Severity, Snapshot
 from .engine.validation.classes import derive_class
 from .engine.validation.drift import REASON_VALIDATION_ERROR_RISING, LiveDrift
@@ -75,8 +76,12 @@ _LOGGER = logging.getLogger(__name__)
 # rejected proposal) lives inside it, never as new record keys (Pitfall 8).
 # Phase 14 (Plan 14-01) deliberately adds exactly ONE further key,
 # "pending_merge" (the D-01 pending-merge marker: {} = none), and ONE version
-# key, "merge" (a merge version's provenance, null on every other version); no
-# other phase adds a record or version key.
+# key, "merge" (a merge version's provenance, null on every other version).
+# Phase 16 (Plan 16-09) deliberately adds exactly ONE further record key,
+# "category_override" (the D-12 user category of a confirmed device,
+# {category, source: "user"}; {} = none), kept on the record and outside its
+# versions so a new version, a rollback or a merge never touches it; no other
+# phase adds a record or version key.
 # Every record loaded from disk is normalised to exactly this set (missing
 # keys get defaults).
 DEVICE_RECORD_DEFAULTS: dict[str, Any] = {
@@ -97,7 +102,25 @@ DEVICE_RECORD_DEFAULTS: dict[str, Any] = {
     "last_refit": None,
     "validation": {},
     "pending_merge": {},
+    "category_override": {},
 }
+
+
+def override_category(raw: Any) -> str | None:
+    """The category of a stored user override, or None when it is unusable.
+
+    ``raw`` is a device record's ``category_override`` or a review decision's:
+    only a mapping whose ``category`` is one of the share ``CATEGORIES`` counts.
+    A bare string, a list, a keyless mapping or a category outside the enum (a
+    hand-edited Store) is ignored, never raised on (T-16-26).
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    category = raw.get("category")
+    if isinstance(category, str) and category in CATEGORIES:
+        return category
+    return None
+
 
 # Keys of one parameter version entry (v1). Plan 14-01 adds "merge": exactly the
 # {sources, prev_v, rolled_back_at} provenance on an accepted merge version and
@@ -451,6 +474,38 @@ class DeviceRuntime:
                 pass
         threshold = max(MIN_EDGE_W, min(thresholds)) if thresholds else MIN_EDGE_W
         return models, mismatched, errors, threshold
+
+    def detector_inputs(self) -> dict[str, Any]:
+        """The job inputs the live detector runs on (Phase 15, D-04 amended).
+
+        ``grid_s``/``enabled_event_types``/``suppress_alignment`` come from
+        :meth:`_profile_settings`; ``actives`` is the live compile set — the keys
+        of the models :meth:`_compile_models` returns (confirmed, grid match,
+        compiles), paired with each record's active artefact, sorted by uuid — and
+        ``threshold_w`` is the threshold :meth:`_compile_models` returns. This is
+        the replay set per CONTEXT D-04 amended (owner, 2026-12-07): the live
+        compile set, not ``gate_actives()``; a confirmed device live does not run
+        (grid mismatch or failed compile) is excluded, so the back-fill result is
+        what live counted (SC4). Key order matters (``online.py`` sorts models by
+        key), so the list is sorted by uuid.
+        """
+        grid_s, enabled, suppress = self._profile_settings()
+        models, _mismatched, _errors, threshold_w = self._compile_models(grid_s)
+        actives: list[tuple[str, dict[str, Any]]] = []
+        for model in models:
+            rec = self._devices.get(model.key)
+            artefact = self._active_artefact(rec) if rec is not None else None
+            if artefact is None:
+                continue
+            actives.append((str(model.key), dict(artefact)))
+        actives.sort(key=lambda pair: pair[0])
+        return {
+            "grid_s": grid_s,
+            "enabled_event_types": [t.value for t in enabled],
+            "suppress_alignment": suppress,
+            "actives": actives,
+            "threshold_w": threshold_w,
+        }
 
     def _confirmed_fingerprint(self) -> tuple[tuple[str, int, int], ...]:
         """Hash the confirmed record set so reconcile can diff it cheaply."""
@@ -1822,6 +1877,24 @@ class DeviceRuntime:
         rec["pending_merge"] = dict(marker)
         await self._async_save_cold()
 
+    async def async_set_category_override(self, uuid: str, category: str) -> None:
+        """Write a confirmed device's user category in one cold save (D-12, Plan 16-09).
+
+        Stores ``{"category": category, "source": "user"}`` under
+        ``category_override`` and nothing else: the record's versions, active
+        version, aliases and energy totals are untouched, and the key lives
+        outside the versions so a new version, a rollback or a merge keeps it. An
+        unknown or unconfirmed uuid writes nothing; a ``category`` outside the
+        share ``CATEGORIES`` raises ``ValueError`` before any write (T-16-26).
+        """
+        if not isinstance(category, str) or category not in CATEGORIES:
+            raise ValueError("category must be one of the share categories")
+        rec = self._devices.get(uuid)
+        if rec is None or rec.get("status") != "confirmed":
+            return
+        rec["category_override"] = {"category": category, "source": "user"}
+        await self._async_save_cold()
+
     async def async_finish_merge(
         self, uuid: str, *, last_refit: Mapping[str, Any] | None = None
     ) -> None:
@@ -2735,6 +2808,7 @@ class DeviceRuntime:
         *,
         preview: bool,
         trained_at: str | None,
+        category_override: Mapping[str, Any] | None = None,
     ) -> str:
         """Confirm a candidate as a device: cold record, subentry, entities.
 
@@ -2752,12 +2826,18 @@ class DeviceRuntime:
         entities get the same unique_ids and the energy sensor continues from
         its retained total (HA restores the user's entity_id from the
         deleted-entity registry row).
+
+        Plan 16-09 (OQ4): ``category_override`` is the candidate's review
+        decision override. A mapping whose category is one of the share
+        ``CATEGORIES`` is stored as ``{"category", "source": "user"}`` on the new
+        or re-confirmed record; anything else (None, malformed) leaves a new
+        record's key ``{}`` and a re-confirmed record's existing value in place.
         """
         signature_id = str(candidate.get("signature_id") or "")
         existing = self.device_for_signature(signature_id)
         if existing is not None:
             return existing
-
+        carried = override_category(category_override)
         now = dt_util.utcnow().isoformat()
         artefact = {
             k: v
@@ -2783,6 +2863,8 @@ class DeviceRuntime:
             rec["subentry_id"] = None
             rec["name"] = name
             rec["preview"] = bool(preview)
+            if carried is not None:
+                rec["category_override"] = {"category": carried, "source": "user"}
             if _artefact_states_differ(self._active_artefact(rec), artefact):
                 next_v = (
                     max(
@@ -2837,7 +2919,10 @@ class DeviceRuntime:
                 "last_refit": None,
                 "validation": {},
                 "pending_merge": {},
+                "category_override": {},
             }
+            if carried is not None:
+                rec["category_override"] = {"category": carried, "source": "user"}
             # No await between the dedupe check above and this in-memory write.
             self._devices[device_uuid] = rec
         self._energy_wh.setdefault(device_uuid, 0.0)

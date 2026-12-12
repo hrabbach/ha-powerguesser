@@ -42,7 +42,8 @@ from typing import Any
 
 from homeassistant.util import dt as dt_util
 
-from .const import EVIDENCE_MAX_FAILURES, SUBENTRY_TYPE_DEVICE
+from .const import CONF_SHARE_WINDOW, EVIDENCE_MAX_FAILURES, SUBENTRY_TYPE_DEVICE
+from .devices import override_category
 from .engine.capture.constants import CONFIRM_MIN_RUNS
 from .engine.learning.artefact import fingerprint_of
 from .engine.learning.evidence import (
@@ -51,6 +52,7 @@ from .engine.learning.evidence import (
     TOD_MIN_CONCENTRATION,
     subtract_runs,
 )
+from .engine.learning.prompts import CATEGORIES
 from .engine.learning.tombstones import (
     d07_tolerance_ms,
     match_occurrences,
@@ -1358,6 +1360,24 @@ def _guard(
     return cand
 
 
+def _decision_override(hub: Any, sig_id: str) -> Any:
+    """The raw ``category_override`` of a candidate's review decision, else None.
+
+    Tolerant of an absent review store, an absent decision and a non-Mapping
+    record (a hand-edited Store must never raise, T-16-26); the value itself is
+    returned unvalidated, :func:`override_category` decides whether it counts.
+    """
+    learning = getattr(hub, "learning", None)
+    review = getattr(learning, "review", None)
+    decisions = getattr(review, "decisions", None)
+    if not isinstance(decisions, Mapping):
+        return None
+    record = decisions.get(sig_id)
+    if not isinstance(record, Mapping):
+        return None
+    return record.get("category_override")
+
+
 def candidate_is_preview(hub: Any, cand: Mapping[str, Any]) -> bool:
     """True when the candidate is a preview: today's confirm rule (D-14).
 
@@ -1601,11 +1621,19 @@ async def async_confirm_candidate(
             if created_at:
                 trained_at = str(created_at)
 
+        # Plan 16-09 (OQ4): a category the user set on the candidate follows it
+        # into its device record. Only a valid override is passed (a malformed
+        # or absent one carries nothing and a re-confirmed record keeps its own).
+        carry: dict[str, Any] = {}
+        decision_override = _decision_override(hub, str(cand_id or ""))
+        if override_category(decision_override) is not None:
+            carry["category_override"] = decision_override
         await hub.devices.async_confirm(
             cand,
             norm_name,
             preview=candidate_is_preview(hub, cand),
             trained_at=trained_at,
+            **carry,
         )
 
 
@@ -2274,3 +2302,223 @@ async def async_restore_occurrence(hub: Any, tombstone_id: str) -> None:
     learning = getattr(hub, "learning", None)
     if learning is not None:
         await learning._async_maybe_evidence()
+
+
+# ---------------------------------------------------------------------------
+# Share rows (Phase 16, SHARE-01/SHARE-04): the one read model of what the
+# Share page lists and the profile bundle contains.
+# ---------------------------------------------------------------------------
+
+
+def _share_category(artefact: Any) -> str:
+    """The effective share category of an artefact, coerced into CATEGORIES.
+
+    Plan 16-01: the learning LLM's category with source ``llm``; an unknown or
+    foreign value is ``unknown``. A user override (Plan 16-09) is applied by
+    :func:`share_rows`, never here.
+    """
+    category = artefact.get("category") if isinstance(artefact, Mapping) else None
+    return category if isinstance(category, str) and category in CATEGORIES else "unknown"
+
+
+def _share_counts(evidence: Any, state: str) -> tuple[int | None, int]:
+    """``(n_runs, n_captured)`` of an evidence view: n_runs only when ready, else None."""
+    if state != "ready" or not isinstance(evidence, Mapping):
+        return None, 0
+    n_runs = evidence.get("n_runs")
+    n_captured = evidence.get("n_captured")
+    return (
+        n_runs if isinstance(n_runs, int) and not isinstance(n_runs, bool) else None,
+        n_captured
+        if isinstance(n_captured, int) and not isinstance(n_captured, bool)
+        else 0,
+    )
+
+
+def _device_expect(uuid: str, status: str, signature_id: str) -> str:
+    """The stale-guard token of a confirmed device row: its identity, not its content.
+
+    The first ``TOKEN_LEN`` hex of the sha256 over the canonical JSON of
+    ``{uuid, status, signature_id}``, so a refit between reading and writing a
+    category never raises a spurious conflict.
+    """
+    payload = json.dumps(
+        {"uuid": uuid, "status": status, "signature_id": signature_id},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:TOKEN_LEN]
+
+
+def _candidate_share_category(hub: Any, cand: Mapping[str, Any]) -> tuple[str, str]:
+    """``(category, category_source)`` of a candidate row (D-11, D-12, OQ13).
+
+    Precedence: the review decision's valid ``category_override`` (source
+    ``user``); else, for a row re-offered from an unconfirmed device record
+    (found through :func:`_resolve_unconfirmed_uuid`, the helper the evidence
+    view uses), that record's valid ``category_override`` (source ``user``);
+    else the artefact's category coerced into ``CATEGORIES`` (source ``llm``). A
+    malformed override at either place is ignored.
+    """
+    chosen = override_category(_decision_override(hub, str(cand.get("signature_id") or "")))
+    if chosen is None and getattr(hub, "devices", None) is not None:
+        dev_uuid = _resolve_unconfirmed_uuid(hub, cand)
+        record = hub.devices.record(dev_uuid) if dev_uuid else None
+        if isinstance(record, Mapping):
+            chosen = override_category(record.get("category_override"))
+    if chosen is not None:
+        return chosen, "user"
+    return _share_category(cand), "llm"
+
+
+def share_rows(hub: Any, visible: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """One row per visible candidate and per confirmed device: what a bundle holds.
+
+    ``visible`` is the caller's single ``visible_candidates()`` read (it re-fits
+    every capture preview on the event loop, so a caller reads it once). Reads
+    only: no lock, no write, no job. Each row is ``{kind, id, name, category,
+    category_source, n_runs, n_captured, expect, active_v}`` plus ``cand`` (the
+    candidate dict) or ``uuid``. ``n_captured`` and ``active_v`` are internal
+    (stale tokens only) and never reach the state view. Sorted by ``(category !=
+    "unknown", casefolded name, kind, id)``.
+    """
+    rows: list[dict[str, Any]] = []
+    for cand in visible:
+        evidence, state = evidence_view(hub, cand=cand)
+        n_runs, n_captured = _share_counts(evidence, state)
+        category, category_source = _candidate_share_category(hub, cand)
+        rows.append(
+            {
+                "kind": "candidate",
+                "id": str(cand.get("signature_id") or ""),
+                "name": hub.learning.display_name(cand),
+                "category": category,
+                "category_source": category_source,
+                "n_runs": n_runs,
+                "n_captured": n_captured,
+                "expect": candidate_token(hub, cand),
+                "active_v": None,
+                "cand": cand,
+            }
+        )
+    devices = getattr(hub, "devices", None)
+    for entry in devices.confirmed_entries() if devices is not None else []:
+        uuid = str(entry.get("device_uuid") or "")
+        record = devices.record(uuid)
+        if not uuid or record is None:
+            continue
+        artefact, active_v = devices.active_artefact_and_version(uuid)
+        evidence, state = evidence_view(hub, dev_uuid=uuid)
+        n_runs, n_captured = _share_counts(evidence, state)
+        record_override = override_category(record.get("category_override"))
+        rows.append(
+            {
+                "kind": "device",
+                "id": uuid,
+                "name": str(entry.get("label") or ""),
+                "category": record_override or _share_category(artefact),
+                "category_source": "user" if record_override else "llm",
+                "n_runs": n_runs,
+                "n_captured": n_captured,
+                "expect": _device_expect(
+                    uuid,
+                    str(record.get("status") or ""),
+                    str(record.get("signature_id") or ""),
+                ),
+                "active_v": active_v,
+                "uuid": uuid,
+            }
+        )
+    rows.sort(
+        key=lambda r: (
+            r["category"] != "unknown",
+            str(r["name"]).casefold(),
+            r["kind"],
+            r["id"],
+        )
+    )
+    return rows
+
+
+async def async_set_share_category(
+    hub: Any, kind: str, ident: str, category: str, expect: str
+) -> None:
+    """Confirm or change the category of one Share row (D-11, D-12, Plan 16-09).
+
+    A confirm and a change are the same call: the category the row shows, or a
+    new one; both store source ``user``. ``category`` outside ``CATEGORIES`` (or a
+    ``kind`` other than ``candidate`` / ``device``) raises ``ValueError`` before
+    anything is read or written. Under :func:`_review_lock`, taken exactly once:
+
+    - ``candidate``: one ``visible_candidates()`` read and :func:`_guard`
+      (``CandidateGone`` when it is no longer visible, ``StaleCandidate`` on a
+      token mismatch), then ``ReviewStore.async_set_category``. The candidate
+      token ignores the category, so a write never stales another row's token.
+    - ``device``: the record must be confirmed (``CandidateGone``) and ``expect``
+      must equal the :func:`share_rows` device token (``StaleCandidate``), then
+      ``DeviceRuntime.async_set_category_override``. When the device's review
+      decision already carries an override (copied at confirm, OQ4) the decision
+      is updated too, so un-confirming the device later re-offers the row with the
+      category the user last chose rather than the confirm-time one (T-16-27).
+    """
+    if not isinstance(category, str) or category not in CATEGORIES:
+        raise ValueError("category must be one of the share categories")
+    if kind not in ("candidate", "device"):
+        raise ValueError("kind must be candidate or device")
+    async with _review_lock(hub):
+        if kind == "candidate":
+            visible = hub.learning.visible_candidates()
+            _guard(hub, ident, expect, visible)
+            await hub.learning.review.async_set_category(ident, category)
+            return
+        record = hub.devices.record(ident)
+        if record is None or record.get("status") != "confirmed":
+            raise CandidateGone(f"Device {ident} is no longer confirmed")
+        token = _device_expect(
+            ident, str(record.get("status") or ""), str(record.get("signature_id") or "")
+        )
+        if token != expect:
+            raise StaleCandidate(
+                f"Device {ident} changed since it was read; reload and retry"
+            )
+        await hub.devices.async_set_category_override(ident, category)
+        sig_id = str(record.get("signature_id") or "")
+        if override_category(_decision_override(hub, sig_id)) is not None:
+            await hub.learning.review.async_set_category(sig_id, category)
+
+
+# ---------------------------------------------------------------------------
+# The power-window consent (Phase 16, SHARE-03, D-14): one persisted option the
+# panel command and the options-flow step both write through here.
+# ---------------------------------------------------------------------------
+
+
+def share_window_options(options: Mapping[str, Any], value: Any) -> dict[str, Any]:
+    """The options with ``share_power_window`` set to ``value`` (a real bool only).
+
+    A string such as ``"true"`` or an int is never coerced: it raises
+    ``ValueError`` (the panel maps it to ``invalid_request``), so the consent can
+    only ever be set by an explicit boolean. Every other option key is kept.
+    """
+    if not isinstance(value, bool):
+        raise ValueError("share_power_window must be a boolean")
+    return {**options, CONF_SHARE_WINDOW: value}
+
+
+async def async_set_share_window(hub: Any, value: Any) -> None:
+    """Persist the power-window consent (D-14); the one backend of both surfaces.
+
+    Under :func:`_review_lock` it merges the value into the entry options and
+    writes them only when the stored value is not already that real bool (an
+    absent option reads ``False`` and stays absent on a ``False`` write; a stored
+    non-bool such as ``"true"`` is rewritten to the real bool, which heals it).
+    It never reloads the entry: ``async_update_entry`` fires the entry's update
+    listener like any options save, and that listener leaves learning alone for
+    a share-window-only change (``__init__``).
+    """
+    async with _review_lock(hub):
+        options = hub.entry.options
+        new_options = share_window_options(options, value)
+        if options.get(CONF_SHARE_WINDOW, False) is value:
+            return
+        hub.hass.config_entries.async_update_entry(hub.entry, options=new_options)

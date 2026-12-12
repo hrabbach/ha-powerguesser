@@ -1,0 +1,9 @@
+{
+  "versions": {
+    "1": {
+      "schema_keys_sha256": "06a115b16fa4c8eb1633d39b3b4ce48e2f41f92015581ac40798e728f655889e",
+      "text_sha256": "8a3fad271bc1bf17d2a50108157366c9a7229c73daa3ff0658fc8ca3889b1d5e",
+      "typo_fixes": []
+    }
+  }
+}

@@ -8,7 +8,7 @@
 //
 // Pure: no DOM, no Lit. A null or undefined input returns null, so a view can
 // print `common.na` — never 0 (UI-SPEC Data rules).
-import type { Lang } from "./i18n.ts";
+import { t, type Lang } from "./i18n.ts";
 
 /** Python's `round`: round-half-to-even on the double value. */
 export function pyRound(x: number): number {
@@ -255,6 +255,37 @@ export function formatDecimal(
     maximumFractionDigits: digits,
     useGrouping: false,
   }).format(Number(value));
+}
+
+/** A file size in decimal (SI) units (UI-SPEC Formatters, Share page).
+ *
+ *  A missing or non-finite size prints `common.na` (never 0). Below 1 000 the
+ *  size is ``{n} B``; below 1 000 000 it is ``{x} kB`` with one decimal, capped
+ *  at 999.9 kB so a size just under 1 MB never rounds up to 1000.0 kB or to MB;
+ *  from 1 000 000 it is ``{x} MB`` with two decimals, so a 2 MiB limit reads
+ *  ``2.10 MB``, never ``2 MB``. The decimal mark follows `Intl` (a comma in
+ *  German); the units are not translated. */
+export function formatBytes(
+  lang: Lang,
+  n: number | null | undefined,
+): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) {
+    return t(lang, "common.na");
+  }
+  const size = Number(n);
+  const decimals = (value: number, digits: number): string =>
+    new Intl.NumberFormat(lang, {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+      useGrouping: false,
+    }).format(value);
+  if (size < 1000) {
+    return `${decimals(size, 0)} B`;
+  }
+  if (size < 1_000_000) {
+    return `${decimals(Math.min(size / 1000, 999.9), 1)} kB`;
+  }
+  return `${decimals(size / 1_000_000, 2)} MB`;
 }
 
 /** A step as ``+N W`` (whole watts via `pyRound`), or null for a missing step.

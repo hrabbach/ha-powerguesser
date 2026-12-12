@@ -181,3 +181,12 @@ MERGE_RETENTION_MIN_PCT = 80
 # the runs the merge adds and the runs the device already claims; a p10-p90 band
 # of rise_w or dur_s that does not overlap flags "looks like two modes".
 MERGE_MULTIMODAL_BAND = (10, 90)
+
+# --- Back-fill (Phase 15, D-12) ---
+# D-12: an hour gets a back-fill row only when the share of its gridded steps
+# that carry a finite residual (and, when phases are used, all three finite
+# phases) is at least this. Hours below it get NO row (never 0 energy), and the
+# window's first and last partial hours are dropped regardless (engine/backfill).
+# INITIAL VALUE, provisional, to be tuned on the reference install (Pitfall 11);
+# the preview shows this threshold to the user. Stdlib only; HA-free.
+BACKFILL_MIN_HOUR_COVERAGE = 0.9

@@ -1,6 +1,7 @@
 """Tests for PowerGuesser diagnostics download."""
 
 from datetime import timedelta
+import json
 from typing import Any
 import pytest
 
@@ -16,8 +17,12 @@ from custom_components.powerguesser.const import (
     CONF_LLM_BASE_URL,
     CONF_LLM_MODEL,
     CONF_LLM_PROBE,
+    CONF_SHARE_ENDPOINT,
+    DEFAULT_UPLOAD_ENDPOINT,
+    SHARE_UPLOAD_STORE_KEY,
 )
 from custom_components.powerguesser.diagnostics import async_get_config_entry_diagnostics
+from custom_components.powerguesser.share_upload import current_origin
 from tests.conftest import async_set_power, async_setup_via_flow
 
 
@@ -95,7 +100,8 @@ async def test_diagnostics_top_level_and_aggregates(
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
 
-    # Exactly top-level keys: buffer, profiles, effective, bootstrap, options, data, llm_probe
+    # Exactly top-level keys: buffer, profiles, effective, bootstrap, options, data,
+    # llm_probe and (Phase 17) share_upload
     assert set(diag.keys()) == {
         "buffer",
         "profiles",
@@ -104,6 +110,7 @@ async def test_diagnostics_top_level_and_aggregates(
         "options",
         "data",
         "llm_probe",
+        "share_upload",
     }
     # No probe was configured in this entry, so the allow-list key is None
     assert diag["llm_probe"] is None
@@ -325,3 +332,125 @@ async def test_diagnostics_llm_probe_drops_unknown_keys(
     assert "Bearer leak" not in str(diag)
     assert set(diag["data"][CONF_LLM_PROBE]) == set(diag["llm_probe"])
 
+
+
+# ---------------------------------------------------------------------------
+# Upload block (Phase 17, Plan 17-04, D-11): never the full sharing ID, never a custom host
+# ---------------------------------------------------------------------------
+
+CUSTOM_ENDPOINT = "https://private-host.example.invalid:8443/v1/bundles"
+CUSTOM_HOST = "private-host.example.invalid"
+
+
+async def _setup_with_consent(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    *,
+    endpoint: str | None = None,
+    host: str | None = None,
+) -> Any:
+    from tests.ha.share_helpers import async_give_upload_consent
+
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 1200)
+    async_set_power(hass, "sensor.battery_power", -300)
+    async_set_power(hass, "sensor.washer_power", 200)
+    entry = await async_setup_via_flow(hass)
+    if endpoint is not None:
+        hass.config_entries.async_update_entry(
+            entry, options={**entry.options, CONF_SHARE_ENDPOINT: endpoint}
+        )
+        await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+    await async_give_upload_consent(hass, ws, host=host)
+    return entry
+
+
+async def test_diagnostics_share_upload_is_none_without_consent(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """A missing upload consent dumps None."""
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 1200)
+    async_set_power(hass, "sensor.battery_power", -300)
+    async_set_power(hass, "sensor.washer_power", 200)
+    entry = await async_setup_via_flow(hass)
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag["share_upload"] is None
+
+
+async def test_diagnostics_never_contain_the_donor_id(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """The dump holds no part of the donor ID, exactly the allow-listed keys, and a redacted endpoint option."""
+    from custom_components.powerguesser.diagnostics import SHARE_UPLOAD_DIAG_KEYS
+
+    entry = await _setup_with_consent(hass, hass_ws_client, energy_manager, std_prefs)
+    donor_id = hass_storage[SHARE_UPLOAD_STORE_KEY]["data"]["consent"]["donor_id"]
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_SHARE_ENDPOINT: CUSTOM_ENDPOINT}
+    )
+    await hass.async_block_till_done()
+
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    block = diag["share_upload"]
+    assert set(block) == set(SHARE_UPLOAD_DIAG_KEYS)
+    assert "id8" not in block
+    assert donor_id[:8] not in json.dumps(diag)
+    assert block["failures"] == 0
+    assert block["last_outcome"] is None
+    assert block["last_code"] is None
+    assert block["schedule_allowed"] is False
+    assert donor_id not in json.dumps(diag)
+    assert donor_id not in str(diag)
+    assert diag["options"][CONF_SHARE_ENDPOINT] == "**REDACTED**"
+    _walk_diagnostics(diag["share_upload"])
+
+
+async def test_diagnostics_default_origin_is_shown(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """With the default endpoint the block shows the default collection origin."""
+    entry = await _setup_with_consent(hass, hass_ws_client, energy_manager, std_prefs)
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag["share_upload"]["endpoint_origin"] == current_origin(DEFAULT_UPLOAD_ENDPOINT)
+
+
+async def test_diagnostics_redact_a_custom_origin(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """A consent given for a custom override host never shows that host in the dump (8d880fc)."""
+    entry = await _setup_with_consent(
+        hass,
+        hass_ws_client,
+        energy_manager,
+        std_prefs,
+        endpoint=CUSTOM_ENDPOINT,
+        host=CUSTOM_HOST,
+    )
+    diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert diag["share_upload"]["endpoint_origin"] == "**REDACTED**"
+    text = json.dumps(diag)
+    assert CUSTOM_HOST not in text
+    assert "8443" not in text
+    assert CUSTOM_HOST not in str(diag)

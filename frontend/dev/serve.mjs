@@ -14,6 +14,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 export const HOST = "127.0.0.1";
 export const PORT = 8321;
 
+/** The largest `/report` body accepted. A page's audit report is a few hundred KB at
+ *  most; a body past this is junk (the dev server listens on loopback, but any page
+ *  open in the developer's browser can reach it). */
+export const MAX_REPORT_BYTES = 8 * 1024 * 1024;
+
 /** Bundle the dev page in memory and return the JS text. */
 export async function bundleDev() {
   const result = await esbuild.build({
@@ -39,17 +44,30 @@ export async function startServer() {
     const url = req.url ?? "/";
     if (req.method === "POST" && url === "/report") {
       let body = "";
+      let size = 0;
+      let tooLarge = false;
       req.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > MAX_REPORT_BYTES) {
+          tooLarge = true;
+          return; // drop the rest; the answer is the 413 at the end
+        }
         body += chunk.toString();
       });
       req.on("end", () => {
+        if (tooLarge) {
+          res.writeHead(413, { "content-type": "text/plain; charset=utf-8" });
+          res.end("report too large");
+          return;
+        }
         try {
           reports.push(JSON.parse(body));
         } catch {
           reports.push({ error: "bad report body" });
         }
         waiters.splice(0).forEach((wake) => wake());
-        res.writeHead(204, { "access-control-allow-origin": "*" });
+        // Same-origin only: the page is served from this server, so no CORS header.
+        res.writeHead(204);
         res.end();
       });
       return;
@@ -74,7 +92,7 @@ export async function startServer() {
     url: `http://${HOST}:${PORT}`,
     reports,
     /** Wait for the report at `index` (the page posts one per page load). */
-    nextReport: (index, timeoutMs = 60_000) =>
+    nextReport: (index, timeoutMs = 240_000) =>
       new Promise((resolveReport, rejectReport) => {
         if (reports.length > index) {
           resolveReport(reports[index]);

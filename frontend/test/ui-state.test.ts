@@ -40,24 +40,27 @@ import {
 } from "../src/lib/ui-state.ts";
 import { type CandidateRow, type MergeCandidate } from "../src/lib/api.ts";
 
-test("nextTab moves and wraps, mirrored in RTL, with Home and End", () => {
+test("nextTab moves and wraps over review, capture, devices and share, mirrored in RTL, with Home and End", () => {
   // ArrowRight/ArrowLeft move to the next/previous tab and wrap at both ends.
   assert.equal(nextTab("review", "ArrowRight", false), "capture");
   assert.equal(nextTab("capture", "ArrowRight", false), "devices");
-  assert.equal(nextTab("devices", "ArrowRight", false), "review");
+  assert.equal(nextTab("devices", "ArrowRight", false), "share");
+  assert.equal(nextTab("share", "ArrowRight", false), "review");
+  assert.equal(nextTab("share", "ArrowLeft", false), "devices");
   assert.equal(nextTab("devices", "ArrowLeft", false), "capture");
-  assert.equal(nextTab("review", "ArrowLeft", false), "devices");
+  assert.equal(nextTab("review", "ArrowLeft", false), "share");
   // Mirrored in RTL (ArrowRight moves visually right, i.e. to the previous tab).
-  assert.equal(nextTab("review", "ArrowRight", true), "devices");
+  assert.equal(nextTab("review", "ArrowRight", true), "share");
+  assert.equal(nextTab("share", "ArrowRight", true), "devices");
   assert.equal(nextTab("devices", "ArrowRight", true), "capture");
   assert.equal(nextTab("review", "ArrowLeft", true), "capture");
-  assert.equal(nextTab("devices", "ArrowLeft", true), "review");
-  // Home and End jump to the first and last tab.
-  assert.equal(nextTab("devices", "Home", false), "review");
-  assert.equal(nextTab("review", "End", false), "devices");
+  assert.equal(nextTab("share", "ArrowLeft", true), "review");
+  // Home and End jump to the first and last tab (the last tab is now share).
+  assert.equal(nextTab("share", "Home", false), "review");
+  assert.equal(nextTab("review", "End", false), "share");
   // Any other key keeps the current tab (and never throws).
   assert.equal(nextTab("review", "Enter", false), "review");
-  assert.equal(nextTab("devices", "Tab", false), "devices");
+  assert.equal(nextTab("share", "Tab", false), "share");
   assert.equal(nextTab("review", " ", false), "review");
 });
 

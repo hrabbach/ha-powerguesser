@@ -15,9 +15,11 @@ import type { ButtonVariant } from "./pg-button.ts";
 import type { StringKey } from "../i18n/en.ts";
 
 export class PgMergeUndoDialog extends PgDialog {
-  /** The device name in the title is bidi-isolated (UI-SPEC S29 long text). The
-   *  base styles still apply: Lit merges `static styles` up the superclass chain. */
+  /** The device name in the title is bidi-isolated (UI-SPEC S29 long text). A
+   *  subclass `static styles` REPLACES the base's, so the base is spread first:
+   *  Lit does not merge them up the superclass chain (review !38). */
   static styles = [
+    ...PgDialog.styles,
     css`
       .title {
         unicode-bidi: isolate;

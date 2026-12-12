@@ -13,6 +13,7 @@ import { tokens } from "../styles/tokens.ts";
 import { t, type Lang } from "../lib/i18n.ts";
 import { listView, type ListView } from "../lib/ui-state.ts";
 import {
+  type BackfillState,
   type CompareView,
   type DeviceDetail,
   type DeviceRow,
@@ -49,6 +50,11 @@ export class PgDevicesTab extends LitElement {
     offline: { type: Boolean },
     // The undoable or blocked merge forwarded to the detail (D-15, S29).
     mergeUndo: { attribute: false },
+    // The device's back-fill read state, or null (Phase 15; D-08). The detail is
+    // rendered only here, so every back-fill property passes through this tab.
+    backfillState: { attribute: false },
+    // The in-flight back-fill action ("cancel" while a cancel runs), or null.
+    backfillPending: { attribute: false },
     // The start_ms whose occurrence dismissal is in flight (UI-SPEC S17).
     pendingStart: { type: Number },
     // The tombstone id whose occurrence restore is in flight (UI-SPEC S21).
@@ -75,6 +81,8 @@ export class PgDevicesTab extends LitElement {
   declare proposalError: string | null;
   declare offline: boolean;
   declare mergeUndo: MergeUndo | null;
+  declare backfillState: BackfillState | null;
+  declare backfillPending: string | null;
   declare pendingStart: number | null;
   declare pendingRestoreId: string | null;
 
@@ -262,6 +270,9 @@ export class PgDevicesTab extends LitElement {
         .offline=${this.offline}
         .pendingMerge=${this.detail.pending_merge}
         .mergeUndo=${this.detail.merge_undo}
+        .backfill=${this.detail.backfill ?? { record: null, running: false }}
+        .backfillState=${this.backfillState}
+        .backfillPending=${this.backfillPending}
         .pendingStart=${this.pendingStart}
         .pendingRestoreId=${this.pendingRestoreId}
       ></pg-device-detail>`;

@@ -3,7 +3,9 @@
 // A row directly under the toolbar (not sticky): 48 px high, 1 px divider
 // bottom border, no inline padding below 600 px container width (tabs fill the
 // width edge to edge) and 24 px padding plus the 1200 px content max from
-// 600 px. Each tab is a `role="tab"` button: 48 px target, 14/500 in both
+// 600 px. Below 600 px each tab sizes to its label (flex 1 1 auto, 8 px inline
+// padding, min-width 0) so the four labels of the Share phase fit; from 600 px a
+// tab is 120 px minimum with 16 px inline padding, as before. Each tab is a `role="tab"` button: 48 px target, 14/500 in both
 // states (no layout jump), a 4 px accent bar at the bottom edge when selected,
 // roving tabindex with automatic activation (`nextTab`). A label that cannot fit
 // wraps to two lines and the strip grows (no ellipsis). The active tab lives in
@@ -61,8 +63,9 @@ export class PgTabs extends LitElement {
         align-items: center;
         justify-content: center;
         min-height: 48px;
-        padding: 0 16px;
-        flex: 1 1 0;
+        padding: 0 8px;
+        flex: 1 1 auto;
+        min-width: 0;
         border: 0;
         background: transparent;
         color: var(--pg-text-2);
@@ -74,10 +77,13 @@ export class PgTabs extends LitElement {
         cursor: pointer;
       }
 
+      /* From 600 px every tab renders as it did with three tabs; the padding is
+         restated because the base rule's padding is now the narrow 8 px. */
       @container (min-width: 600px) {
         .tab {
           flex: 0 0 auto;
           min-width: 120px;
+          padding: 0 16px;
         }
       }
 

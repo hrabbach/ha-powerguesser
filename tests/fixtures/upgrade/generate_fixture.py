@@ -330,6 +330,32 @@ async def test_generate_upgrade_fixture(
         )
         await hass.async_block_till_done()
 
+    # 7c. One occurrence dismissal (DISM-03). The dismissals Store arrives with
+    #     0.5.0; the guard keeps the older trees regenerating the same stores
+    #     byte-for-byte. The tombstone has the shape 0.5.0's review_actions writes
+    #     (its physical time, owner and provenance), and a fixed id so the
+    #     fixture is deterministic. It is taken from the last kettle run: each
+    #     element of ``truth.kettle_runs`` is the pair (start_ms, end_ms).
+    dismissals = getattr(entry.runtime_data, "dismissals", None)
+    if dismissals is not None and hasattr(dismissals, "async_add"):
+        start_ms, end_ms = truth.kettle_runs[-1]
+        dur_s = (end_ms - start_ms) / 1000.0
+        await dismissals.async_add(
+            {
+                "id": "fixture-dismissal",
+                "start_ms": start_ms,
+                "dur_s": dur_s,
+                "step_ms": 30000,
+                "step_w": 2000.0,
+                "energy_wh": round(2000.0 * dur_s / 3600, 1),
+                "captured": False,
+                "capture_ids": [],
+                "owner": {"kind": "device", "id": dev_uuid},
+                "dismissed_at": FROZEN.isoformat(),
+            }
+        )
+        await hass.async_block_till_done()
+
     # 8. Captures (0.2.3 and later): one finished window capture over a kettle
     #    run, then one live capture left recording.
     if _has_captures(hass):

@@ -187,6 +187,11 @@ _REQUIRED_STAGE_OUTPUTS: dict[str, tuple[str, ...]] = {
     "refit": ("result", "reason", "passed"),
     "capture_refit": ("result", "n_devices"),
     "evidence": ("result",),
+    # Phase 15 (D-08): a back-fill stage result without these fails the job.
+    "backfill": ("preview", "row_count"),
+    # Phase 16 (SHARE-04): a profile bundle stage result without these fails the job.
+    # A returned refusal keeps all of them (sha256 empty), so the check passes on presence.
+    "bundle": ("sha256", "total_bytes", "sections"),
 }
 
 
@@ -315,6 +320,10 @@ class LearningSupervisor:
         # never read by candidate, preview or device logic.
         self._capture_verdicts: dict[str, str] = {}
         self.run_task: asyncio.Task[Any] | None = None
+        # Phase 15 (D-08): the back-fill stage's progress callback, set by
+        # async_start_exclusive_stage while its task runs and cleared once the
+        # stage returned (so no progress call arrives after the job ended).
+        self._stage_progress: Callable[[int, int], None] | None = None
         # Set synchronously while a run or rescore start is between its slot check and
         # the task assignment, which spans awaits (WR-09)
         self._start_pending = False
@@ -1292,6 +1301,148 @@ class LearningSupervisor:
                 self.run_task = None
             await self._async_maybe_refit()
             await self._async_maybe_evidence()
+
+    async def async_start_exclusive_stage(
+        self,
+        stage: str,
+        job_path: Path | str,
+        *,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> asyncio.Task[Any]:
+        """Start one worker stage under the slot and return at once (Phase 15, D-08).
+
+        The synchronous sibling of :meth:`async_run_exclusive_stage`: it makes the
+        same ``_job_active``/``_stopped`` check BEFORE any await (so the busy
+        refusal reaches the websocket caller before the response) and creates ONE
+        background task, registered as ``self.run_task``, which it returns instead
+        of awaiting. The inner runner checks the stage's required outputs, awaits
+        the refit then evidence follow-ups one after the other in its ``finally``
+        (skipping them after a cancel, so a cancelled stage frees the slot at
+        once), and clears ``self.run_task`` (only while it is still this task) and
+        ``self._stage_progress`` after the stage returned — so every progress line
+        is delivered before the clear and none arrives after the job ended. It
+        stores ``on_progress`` in ``self._stage_progress`` for ``_read_stdout``.
+        ``_async_run_stage``'s signature is never widened (the in-process test
+        fixture monkeypatches exactly ``(self, stage, job_path)``).
+        """
+        if self._job_active() or self._stopped:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="already_running",
+            )
+        self._stage_progress = on_progress
+        # A one-element holder instead of a closure over the task name: with an
+        # eager task factory (HA sets asyncio.eager_task_factory) `_runner` can
+        # run to completion before the create call returns, so a bare
+        # `current_task` reference in its finally would raise NameError (#15-03).
+        started: list[asyncio.Task[Any]] = []
+
+        async def _runner() -> dict[str, Any]:
+            cancelled = False
+            try:
+                outputs = await self._async_run_stage(stage, job_path)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                if started and self.run_task is started[0]:
+                    self.run_task = None
+                self._stage_progress = None
+            outputs = _require_outputs(stage, outputs)
+            if not cancelled and not self._stopped:
+                await self._async_maybe_refit()
+                await self._async_maybe_evidence()
+            return outputs
+
+        task = self.entry.async_create_background_task(
+            self.hass, _runner(), f"powerguesser_{stage}"
+        )
+        started.append(task)
+        self.run_task = task
+        return task
+
+    def build_backfill_channels(self, window_end_ms: int) -> dict[str, Any]:
+        """Build the capture channel context for a back-fill job (Phase 15, executor only).
+
+        Modelled on :meth:`build_context_job`: it calls ``_build_extract_job_data``
+        the same way (which reads the buffer's channel rows through SQLite, a
+        blocking call) and copies exactly ``buffer_path``, ``metered_channels`` and
+        ``phase_channels``, so no ``tombstones`` key can reach the back-fill job
+        (BKF-05). ``session_windows`` comes from :meth:`_backfill_session_windows`
+        over the cache the call above just refreshed, never from the extract job's
+        own windows (those follow the current target resolution and include
+        device-target windows that live never subtracted).
+        """
+        job_extract, _cache_key, _window_end_ms = self._build_extract_job_data(
+            Path(self.hass.config.path(BUFFER_DIR, LEARNING_DIR))
+        )
+        return {
+            "buffer_path": job_extract["buffer_path"],
+            "metered_channels": job_extract["metered_channels"],
+            "phase_channels": job_extract["phase_channels"],
+            "session_windows": self._backfill_session_windows(
+                self._channel_rows_cache or [], window_end_ms
+            ),
+        }
+
+    def _backfill_session_windows(
+        self,
+        channel_rows: Sequence[tuple[int, str, str, str]],
+        window_end_ms: int,
+    ) -> list[dict[str, Any]]:
+        """Session windows the live replay subtracted (Phase 15, D-20).
+
+        One ``{channel, start_ms, end_ms}`` per record of ``self.review.sessions``
+        whose recorded ``target_kind`` is ``"candidate"`` (the target live resolved
+        when the session started; a later confirm, merge or dismissal requests no
+        hub rebuild, so live kept subtracting the plug until the session ended) and
+        whose ``plug_entity_id`` has a ``KIND_SESSION`` channel in ``channel_rows``.
+        ``end_ms`` is ``min(end_ts, window_end_ms)`` for an ended session; for an
+        open session (``end_ts`` null) it is ``min(planned_end_ts, window_end_ms)``
+        when ``planned_end_ts`` is set, else ``window_end_ms`` — live's
+        ``active_sessions`` stops subtracting an open session once its planned end
+        has passed, even when HA was stopped at that time and never wrote
+        ``end_ts``. A window is kept only when ``start_ms < end_ms``; the list is
+        sorted by ``(channel, start_ms, end_ms)``.
+        """
+        sessions = self.review.sessions
+        if not sessions:
+            return []
+        session_channels = {
+            str(entity_id): int(ch)
+            for ch, entity_id, _role, kind in channel_rows
+            if kind == KIND_SESSION
+        }
+        if not session_channels:
+            return []
+        windows: list[dict[str, Any]] = []
+        for record in sessions:
+            if str(record.get("target_kind")) != "candidate":
+                continue
+            plug = str(record.get("plug_entity_id") or "")
+            channel = session_channels.get(plug)
+            if channel is None:
+                continue
+            start_ms = _parse_iso_ms(record.get("start_ts"))
+            if start_ms is None:
+                continue
+            end_ts = record.get("end_ts")
+            if end_ts:
+                end_ms = _parse_iso_ms(end_ts)
+            else:
+                planned = record.get("planned_end_ts")
+                planned_ms = _parse_iso_ms(planned) if planned else None
+                end_ms = planned_ms if planned_ms is not None else window_end_ms
+            if end_ms is None:
+                continue
+            end_ms = min(int(end_ms), int(window_end_ms))
+            if start_ms >= end_ms:
+                continue
+            windows.append(
+                {"channel": int(channel), "start_ms": int(start_ms), "end_ms": int(end_ms)}
+            )
+        windows.sort(key=lambda w: (w["channel"], w["start_ms"], w["end_ms"]))
+        return windows
 
     def _plug_names(
         self,
@@ -4756,6 +4907,16 @@ class LearningSupervisor:
                         event.get("id"),
                         event.get("error"),
                     )
+                elif ev_type == "progress" and event.get("step") == "day":
+                    # Phase 15 (D-08): forward the back-fill stage's per-day
+                    # progress to the manager's callback. A non-int i/n is
+                    # ignored, never raised.
+                    callback = self._stage_progress
+                    if callback is not None:
+                        try:
+                            callback(int(event.get("i")), int(event.get("n")))
+                        except (TypeError, ValueError):
+                            pass
 
             await proc.wait()
             await drain_task

@@ -14,7 +14,7 @@ import type {
 // `listView`, `keepSelection` and `initialSelection`, and later plans add theirs.
 
 /** The panel's tabs, in strip order (D-14). */
-export type TabId = "review" | "capture" | "devices";
+export type TabId = "review" | "capture" | "devices" | "share";
 
 /** The tab strip's keyboard model (UI-SPEC S1).
  *
@@ -23,7 +23,7 @@ export type TabId = "review" | "capture" | "devices";
  *  visually right, i.e. to the previous tab); Home/End jump to the first/last
  *  tab. Any other key keeps the current tab. */
 export function nextTab(current: TabId, key: string, rtl: boolean): TabId {
-  const ids: TabId[] = ["review", "capture", "devices"];
+  const ids: TabId[] = ["review", "capture", "devices", "share"];
   const last = ids.length - 1;
   if (key === "Home") {
     return ids[0];
@@ -214,7 +214,12 @@ export type DialogKind =
   | "capre"
   // The S29 undo dialog overrides both its cancel and its submit label, so this
   // kind's `${kind}.cancel` / `${kind}.cta` fallbacks are never resolved.
-  | "mrgundo";
+  | "mrgundo"
+  // Phase 15: the back-fill preview dialog ("bkf") and the remove-history confirm
+  // ("bkfrm"). Both override cancelLabelKey and submitLabel, so their
+  // `${kind}.*` fallbacks are never resolved either.
+  | "bkf"
+  | "bkfrm";
 
 /** The submit label key of a dialog: its `*.cta` text, or `*.pending` while a
  *  request is in flight (UI-SPEC Dialogs, "submit label switches to its
@@ -407,6 +412,12 @@ export function toastKey(action: DialogKind): StringKey {
       // The S29 undo's completion toast (S29 success); its dialog footer labels
       // come from the dialog's own hooks, not from `submitLabelKey`.
       return "toast.mrg_undone";
+    case "bkf":
+      // The Phase 15 preview dialog's completion toast (the write landed).
+      return "toast.bkf_written";
+    case "bkfrm":
+      // The Phase 15 remove-history confirm's completion toast.
+      return "toast.bkf_removed";
   }
 }
 

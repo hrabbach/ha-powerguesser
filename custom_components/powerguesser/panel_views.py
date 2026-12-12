@@ -298,9 +298,20 @@ def device_detail(hub: Any, uuid: str) -> dict[str, Any]:
     # figure. 0 without a Store.
     validation["excluded_n"] = len(review_actions.dismissed_for(hub, dev_uuid=uuid))
     reason = drift_view.get("reason")
+    # D-11: the back-fill block carries the device's BackfillRecord (or null) and
+    # whether a preview job runs for it. A hub without a backfill attribute reads
+    # {record: None, running: False}, so an old call path never crashes.
+    backfill = getattr(hub, "backfill", None)
+    backfill_block = {
+        "record": backfill.record_view(uuid) if backfill is not None else None,
+        "running": bool(backfill.job_running_for(uuid))
+        if backfill is not None
+        else False,
+    }
     return {
         "device": row,
         "validation": validation,
+        "backfill": backfill_block,
         "drift": {
             "detected": bool(drift_view.get("drift")),
             "reason": str(reason) if reason else None,

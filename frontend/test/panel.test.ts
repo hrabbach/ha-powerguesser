@@ -727,3 +727,599 @@ test("a failed device re-read of a loaded detail raises the action-error banner 
   );
 });
 
+// --- Phase 15: history back-fill (BKF-01..05; D-08, D-11) -------------------
+
+test("the back-fill poll uses shouldPollBackfill on a 10 s timer (D-08)", () => {
+  assert.match(PANEL_SRC, /shouldPollBackfill/, "the poll reads the pure predicate (D-08)");
+  const body = block(PANEL_SRC, "private _scheduleBackfillPoll(): void {");
+  assert.match(body, /shouldPollBackfill\(/, "the poll gate is shouldPollBackfill (D-08)");
+  assert.match(body, /10_000/, "the poll interval is 10 s (D-08)");
+});
+
+test("the back-fill open handler calls startBackfillPreview before opening the dialog (D-08)", () => {
+  const body = block(PANEL_SRC, "private _onBackfillOpen = async");
+  assert.match(body, /startBackfillPreview\(/, "the open handler starts a preview (D-08)");
+  const start = body.indexOf("startBackfillPreview(");
+  const open = body.indexOf(".open()");
+  assert.ok(
+    start >= 0 && open > start,
+    "startBackfillPreview runs before the dialog opens (D-08)",
+  );
+});
+
+test("the back-fill cancel is guarded by _bkfPending (D-08)", () => {
+  const body = block(PANEL_SRC, "private _onBackfillCancel = async");
+  assert.match(
+    body,
+    /this\._bkfPending !== null/,
+    "a second cancel is rejected while one is in flight (D-08)",
+  );
+  assert.match(body, /this\._bkfPending = "cancel"/, "the in-flight cancel is recorded (D-08)");
+});
+
+test("the back-fill poll is stopped on disconnect and on device change (D-08)", () => {
+  const disconnected = block(PANEL_SRC, "disconnectedCallback()");
+  assert.match(disconnected, /_stopBackfillPoll\(\)/, "disconnect stops the poll (D-08)");
+  const clear = block(PANEL_SRC, "private _clearDeviceDetail()");
+  assert.match(clear, /_stopBackfillPoll\(\)/, "a device change stops the poll (D-08)");
+});
+
+test("_clearDeviceDetail resets every back-fill transient (D-08)", () => {
+  const clear = block(PANEL_SRC, "private _clearDeviceDetail()");
+  for (const field of [
+    "this._bkfState = null",
+    "this._bkfRefusal = null",
+    "this._bkfStale = false",
+    "this._bkfRemoveStale = false",
+  ]) {
+    assert.match(
+      clear,
+      new RegExp(field.replace(/\./g, "\\.")),
+      `${field} is reset on device change`,
+    );
+  }
+});
+
+test("the back-fill dialog's close handler nulls the captured token (D-08)", () => {
+  const body = block(PANEL_SRC, "private _onBackfillDialogCancel");
+  assert.match(body, /this\._bkfExpect = null/, "the captured preview token clears on close (D-08)");
+});
+
+test("the back-fill write sends the captured token and acknowledgement (BKF-02, T-15-18)", () => {
+  const body = block(PANEL_SRC, "private _onBackfillSubmit = async");
+  assert.match(body, /const expect = this\._bkfExpect;/, "the captured token is read once into a local");
+  assert.match(
+    body,
+    /writeBackfill\(\s*this\.hass,\s*uuid,\s*expect,\s*ack\)/,
+    "the send carries the captured token and the acknowledgement, never a re-read (T-15-18)",
+  );
+  assert.ok(
+    !/this\._bkfState\?\.preview/.test(body),
+    "the submit never reads the live preview after the click (T-15-18)",
+  );
+});
+
+test("a write conflict sets the stale banner and closes the dialog (BKF-02)", () => {
+  const body = block(PANEL_SRC, "private _onBackfillSubmit = async");
+  assert.match(
+    body,
+    /if \(code === "conflict"\) \{\s*this\._bkfStale = true;[\s\S]*?dialog\?\.close\(\);/,
+    "the conflict raises banner.bkf_stale and closes the dialog (BKF-02)",
+  );
+});
+
+test("the remove sends the written_at captured when the dialog opened (BKF-04)", () => {
+  const open = block(PANEL_SRC, "private _onBackfillRemoveOpen =");
+  assert.match(
+    open,
+    /this\._bkfWrittenAt = record\.written_at;/,
+    "the written_at is captured when the dialog opens",
+  );
+  const submit = block(PANEL_SRC, "private _onBackfillRemoveSubmit = async");
+  assert.match(submit, /const writtenAt = this\._bkfWrittenAt;/, "the submit reads the captured written_at");
+  assert.match(
+    submit,
+    /removeBackfill\(this\.hass, uuid, writtenAt\)/,
+    "the send uses the captured written_at",
+  );
+});
+
+// --- Phase 16: profile share (SHARE-01, SHARE-03, SHARE-04; D-09, D-12..D-16) --
+
+test("the Share tab id is a fourth tab and _onTab accepts it (S32)", () => {
+  assert.match(
+    PANEL_SRC,
+    /\.ids=\$\{\["review", "capture", "devices", "share"\]\}/,
+    "the tab strip is given the four ids",
+  );
+  const tab = block(PANEL_SRC, "private _onTab = (event: Event): void => {");
+  assert.match(tab, /id !== "share"/, "the _onTab guard accepts share");
+  assert.match(
+    tab,
+    /if \(id === "share"\) \{[\s\S]*?void this\._loadShareState\(\)/,
+    "showing the tab re-reads share/state",
+  );
+  assert.match(PANEL_SRC, /<pg-share-tab/, "the tab panel renders pg-share-tab");
+  assert.match(PANEL_SRC, /id="panel-share"/, "the panel id is panel-share");
+  assert.match(
+    PANEL_SRC,
+    /aria-labelledby="tab-share"/,
+    "the panel is labelled by tab-share",
+  );
+});
+
+test("the share poll gates on shouldPollShare and the 3 s constant (D-16)", () => {
+  const body = block(PANEL_SRC, "private _scheduleSharePoll(): void {");
+  assert.match(body, /shouldPollShare\(/, "the poll gate is shouldPollShare");
+  assert.match(body, /this\._tab === "share"/, "the poll runs only on the Share tab");
+  assert.match(body, /SHARE_POLL_MS/, "the interval is SHARE_POLL_MS");
+  assert.match(
+    body,
+    /_loadShareState\(\{ busy: false, quiet: true \}\)/,
+    "a poll tick is a quiet read that keeps the last state on an error",
+  );
+  assert.match(
+    PANEL_SRC,
+    /import \{[^}]*SHARE_POLL_MS[^}]*\} from "\.\/lib\/share-view\.ts"/,
+    "the 3 s constant comes from share-view.ts",
+  );
+  const read = block(PANEL_SRC, "private async _loadShareState(");
+  assert.match(
+    read,
+    /\n {4}this\._scheduleSharePoll\(\);/,
+    "every committed or failed read reschedules the poll",
+  );
+});
+
+test("a read commits only for the latest share request (D-16)", () => {
+  const read = block(PANEL_SRC, "private async _loadShareState(");
+  assert.match(read, /const seq = \+\+this\._shareRequestSeq;/, "reads are numbered");
+  assert.equal(
+    (read.match(/seq !== this\._shareRequestSeq/g) ?? []).length,
+    2,
+    "both the answer and the error drop a superseded read",
+  );
+  assert.match(
+    read,
+    /if \(busy\) \{\s*this\._shareBusySeq = seq;/,
+    "a busy read records its seq as the owner of the busy flag (MR !39 round 2 #13)",
+  );
+  assert.match(
+    read,
+    /if \(seq === this\._shareBusySeq\) \{\s*this\._shareBusy = false;/,
+    "only the busy read lowers the flag, so a quiet poll that settles first cannot clear aria-busy early (MR !39 round 2 #13)",
+  );
+  assert.ok(
+    !/seq === this\._shareRequestSeq\) \{\s*this\._shareBusy = false;/.test(read),
+    "the latest-request comparison no longer owns the busy flag (MR !39 round 2 #13)",
+  );
+});
+
+test("leaving the Share tab stops the poll and clears the Share banners (D-13)", () => {
+  const leave = block(PANEL_SRC, "private _leaveShareTab(): void {");
+  assert.match(leave, /this\._stopSharePoll\(\)/, "the poll stops");
+  assert.match(leave, /this\._shareRefusal = null/, "the refusal banner clears");
+  assert.match(leave, /this\._shareConflict = false/, "the conflict banner clears");
+  assert.ok(
+    !/this\._shareState = null/.test(leave),
+    "the Share state is kept when the tab is left",
+  );
+  const tab = block(PANEL_SRC, "private _onTab = (event: Event): void => {");
+  assert.match(
+    tab,
+    /const leavingShare = this\._tab === "share";[\s\S]*?if \(leavingShare\) \{\s*this\._leaveShareTab\(\);/,
+    "switching away from Share runs the cleanup",
+  );
+  const banners = block(PANEL_SRC, "private _renderBanners(lang: Lang) {");
+  assert.match(
+    banners,
+    /const shareRefused = this\._tab === "share" && this\._shareRefusal !== null;/,
+    "the refusal banner renders on the Share tab only",
+  );
+  assert.match(
+    banners,
+    /const shareConflict = this\._tab === "share" && this\._shareConflict;/,
+    "the conflict banner renders on the Share tab only",
+  );
+});
+
+test("removing the panel from the page stops the share poll (D-13)", () => {
+  const disconnected = block(PANEL_SRC, "disconnectedCallback()");
+  assert.match(disconnected, /_stopSharePoll\(\)/, "disconnect stops the share poll");
+  assert.ok(
+    (PANEL_SRC.match(/_stopSharePoll\(\)/g) ?? []).length >= 2,
+    "the leave-tab path and disconnectedCallback both stop it",
+  );
+});
+
+test("Refresh on the Share tab re-reads share/state only and returns before the Review tail (S32)", () => {
+  const refresh = block(PANEL_SRC, "private _onRefresh = (): void => {");
+  const share = refresh.indexOf('if (this._tab === "share") {');
+  const tail = refresh.indexOf("void this._loadList(true);");
+  assert.ok(share >= 0, "the refresh has a share branch");
+  assert.ok(tail > share, "the share branch sits before the Review fallthrough");
+  const branch = refresh.slice(share, tail);
+  assert.match(branch, /void this\._loadShareState\(\);\s*return;/, "the branch ends in return");
+  assert.ok(
+    !/_loadList|_loadDevices|_loadCapture|refreshTraces/.test(branch),
+    "the share branch reloads nothing else",
+  );
+});
+
+test("the Share writes lock their controls, re-read the state, then unlock (D-14)", () => {
+  const consent = block(PANEL_SRC, "private _onShareConsent = async");
+  assert.match(consent, /if \(this\._shareConsentPending \|\| /, "a second write is refused while one is in flight");
+  assert.match(consent, /setShareConsent\(this\.hass, next\)/, "one consent write");
+  assert.ok(
+    consent.indexOf("_loadShareState(") < consent.indexOf("this._shareConsentPending = false"),
+    "the state is re-read before the lock lifts",
+  );
+  assert.match(consent, /toast\.share_consent_on/, "the on toast");
+  assert.match(consent, /toast\.share_consent_off/, "the off toast");
+  const category = block(PANEL_SRC, "private _onShareCategory = async");
+  assert.match(category, /if \(this\._shareCategoryPending \|\| /, "a second category write is refused");
+  assert.match(
+    category,
+    /setShareCategory\(this\.hass, \{\s*kind: detail\.kind,\s*id: detail\.id,\s*category: detail\.category,\s*expect: detail\.expect,\s*\}\)/,
+    "the write carries the row's kind, id, category and expect token",
+  );
+  assert.ok(
+    category.indexOf("_loadShareState(") < category.indexOf("this._shareCategoryPending = false"),
+    "the state is re-read before the lock lifts",
+  );
+  assert.match(category, /code === "conflict"/, "conflict is told apart from other errors");
+  assert.match(category, /_shareRaiseConflict\(\)/, "conflict raises banner.share_conflict");
+  assert.match(
+    category,
+    /this\._shareCategoryPending = false;[\s\S]*?_focusShareCategory\(detail\.kind, detail\.id\)/,
+    "focus returns to the row's select after the pending flag cleared",
+  );
+  assert.match(category, /toast\.share_category/, "the category toast");
+});
+
+test("Build preview shows a refusal banner and never touches an existing build (D-05)", () => {
+  const body = block(PANEL_SRC, "private _onShareBuild = async");
+  assert.match(body, /startShareBuild\(this\.hass\)/, "the build command is sent");
+  assert.match(body, /shareRefusalKey\(code\)/, "a refusal maps through shareRefusalKey");
+  assert.match(
+    body,
+    /this\._shareState = \{ \.\.\.\(this\._shareState \?\? state\), job: result\.job \}/,
+    "ok only adds the running job; the build, rows and SHA are not replaced",
+  );
+  assert.match(body, /this\._shareStatus = "building"/, "the button reads building at once");
+});
+
+test("the share read settles a finished job: failure banner or built toast (D-16)", () => {
+  const body = block(PANEL_SRC, "private _shareSettle(state: ShareState): void {");
+  assert.match(body, /state\.job\?\.state === "running"/, "a running job is the building status");
+  assert.match(body, /_shareRaiseRefusal\(\s*shareRefusalKey\(state\.job\.code\)/, "a failed job raises its banner");
+  assert.match(body, /toast\.share_built/, "a finished job shows the built toast");
+  assert.match(body, /formatBytes\(lang, state\.build\.total_bytes\)/, "the toast carries the compressed size");
+});
+
+test("the build toast needs an observed running job and a current build (MR !39 round 2 #14)", () => {
+  const build = block(PANEL_SRC, "private _onShareBuild = async");
+  const record = build.search(/this\._shareAttempt = \{\s*sawRunning: false\s*\};/);
+  assert.ok(record >= 0, "the build records the attempt as not yet seen running");
+  assert.ok(
+    record < build.indexOf("startShareBuild("),
+    "the attempt is recorded before the start request",
+  );
+  const okStart = build.indexOf("if (result.ok)");
+  assert.ok(okStart >= 0, "the ok branch exists");
+  const okBranch = build.slice(okStart, build.indexOf("return;", okStart));
+  assert.match(okBranch, /result\.job\.state === "running"/, "ok marks only a running job");
+  assert.match(okBranch, /sawRunning = true/, "the ok branch marks the attempt observed");
+  assert.equal(
+    (build.match(/this\._shareAttempt = null;/g) ?? []).length,
+    2,
+    "a refusal and a thrown error drop the attempt",
+  );
+
+  const settle = block(PANEL_SRC, "private _shareSettle(state: ShareState): void {");
+  const runStart = settle.indexOf('state.job?.state === "running"');
+  assert.ok(runStart >= 0, "the running branch exists");
+  const running = settle.slice(runStart, settle.indexOf("return;", runStart));
+  assert.match(running, /sawRunning = true/, "an existing attempt is marked observed");
+  assert.match(running, /sawRunning: true/, "a job this panel did not start is followed too");
+
+  const failed = settle.indexOf('state.job?.state === "failed"');
+  const guard = settle.indexOf("!attempt.sawRunning");
+  const toast = settle.indexOf("toast.share_built");
+  assert.ok(failed >= 0 && guard >= 0 && toast >= 0, "failed, guard and toast all exist");
+  assert.ok(failed < guard && guard < toast, "failed branch, then the optimistic guard, then the toast");
+  const guardBranch = settle.slice(guard, settle.indexOf("return;", guard));
+  assert.ok(
+    !/_shareStatus =/.test(guardBranch),
+    "the optimistic window leaves the status as it is",
+  );
+
+  const doneAt = settle.indexOf('this._shareStatus = "done";');
+  assert.ok(doneAt >= 0, "the done status is set");
+  const ifAt = settle.lastIndexOf("if (", doneAt);
+  const cond = settle.slice(ifAt, doneAt);
+  assert.match(cond, /state\.build !== null/, "done needs a committed build");
+  assert.match(cond, /state\.stale === null/, "done needs a build that is not stale");
+  assert.ok(
+    !/build_id/.test(cond),
+    "no build id comparison: an unchanged rebuild still toasts (owner decision)",
+  );
+  assert.ok(!/baseBuildId/.test(settle), "no base build id is tracked");
+});
+
+test("a window write while an upload consent exists toasts the paused variant, else the Phase 16 toast (S49, review 8d880fc)", () => {
+  const consent = block(PANEL_SRC, "private _onShareConsent = async");
+  const tryStart = consent.indexOf("try {");
+  const before = consent.slice(0, tryStart);
+  assert.match(
+    before,
+    /const next =[\s\S]*?const uploadConsented = this\._shareState\?\.upload\.consent != null;/,
+    "uploadConsented is read BEFORE the write, next to `next`, so a re-read cannot change it",
+  );
+  assert.equal((consent.match(/uploadConsented/g) ?? []).length, 2, "read once, used once");
+  assert.match(consent, /toast\.share_consent_on_paused/, "the paused on toast");
+  assert.match(consent, /toast\.share_consent_off_paused/, "the paused off toast");
+  assert.match(consent, /"toast\.share_consent_on"/, "the Phase 16 on toast stays");
+  assert.match(consent, /"toast\.share_consent_off"/, "the Phase 16 off toast stays");
+  const toast = consent.slice(consent.indexOf("if (!failed) {"));
+  assert.match(
+    toast,
+    /uploadConsented\s*\?\s*next\s*\?\s*"toast\.share_consent_on_paused"\s*:\s*"toast\.share_consent_off_paused"\s*:\s*next\s*\?\s*"toast\.share_consent_on"\s*:\s*"toast\.share_consent_off"/,
+    "the paused variants only while a consent exists",
+  );
+  // The pinned statements stay contiguous and unchanged (review 8d880fc).
+  assert.match(
+    consent,
+    /await setShareConsent\(this\.hass, next\);\s*const current = this\._shareState;/,
+    "the setShareConsent / const current pair is untouched",
+  );
+});
+
+test("the upload withdrawal locks, writes once, re-reads quietly, then unlocks and never opens a dialog (UPL-03, D-04)", () => {
+  const revoke = block(PANEL_SRC, "private _onUploadRevoke = async");
+  assert.match(revoke, /this\._uploadRevokePending = true;/, "the card locks while the write runs");
+  assert.match(revoke, /await this\._loadShareState\(\{ busy: false, quiet: true \}\);/, "the re-read is quiet for both outcomes");
+  assert.ok(
+    revoke.indexOf("this._uploadRevokePending = true") < revoke.indexOf("uploadRevoke(") &&
+      revoke.indexOf("uploadRevoke(") < revoke.indexOf("_loadShareState(") &&
+      revoke.indexOf("_loadShareState(") < revoke.indexOf("this._uploadRevokePending = false"),
+    "lock, write, re-read, unlock",
+  );
+  assert.ok(!/Dialog|dialog|confirm/.test(revoke), "one press, no confirmation (D-04)");
+  assert.match(
+    PANEL_SRC,
+    /uploadRevoke,/,
+    "the wrapper is imported from the api module",
+  );
+});
+
+test("the upload attempt latch: set before the write, settled on a changed server value with the job gone, cleared on refusal, error, revoke and tab leave (T-17-44, review 8d880fc)", () => {
+  const now = block(PANEL_SRC, "private _onUploadNow = async");
+  assert.ok(
+    now.indexOf("this._uploadAttempt = {") >= 0 &&
+      now.indexOf("this._uploadAttempt = {") < now.indexOf("uploadNow(this.hass"),
+    "set before uploadNow",
+  );
+  assert.equal(
+    (now.match(/this\._uploadAttempt = null;/g) ?? []).length,
+    2,
+    "cleared on a typed refusal and on a websocket error",
+  );
+  assert.ok(!/Date\.now\(\)/.test(now), "the handler never compares the browser clock with last_attempt_ms");
+  const settle = block(PANEL_SRC, "private _uploadSettle(state: ShareState): void {");
+  assert.match(settle, /uploadAttemptVerdict\(attempt, upload\)/, "server value against server value, through the one pure rule");
+  assert.match(settle, /verdict === "dropped"/, "an accepted press that recorded nothing is dropped without a message (IN-04)");
+  assert.match(
+    now,
+    /this\._uploadAttempt = \{ \.\.\.this\._uploadAttempt, accepted: true \};/,
+    "the press is marked accepted only once the server answered it",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _onUploadRevoke = async"),
+    /this\._uploadAttempt = null;/,
+    "revoke clears the latch",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _leaveShareTab(): void {"),
+    /this\._uploadAttempt = null;/,
+    "leaving the tab clears the latch",
+  );
+  assert.ok(!/Date\.now\(\)[\s\S]{0,80}last_attempt_ms|last_attempt_ms[\s\S]{0,80}Date\.now\(\)/.test(PANEL_SRC), "no skew-prone comparison anywhere in the panel");
+});
+
+test("an accepted consent write is applied locally and re-read quietly (MR !39 round 2 #15)", () => {
+  const consent = block(PANEL_SRC, "private _onShareConsent = async");
+  const tryStart = consent.indexOf("try {");
+  const catchAt = consent.indexOf("} catch");
+  assert.ok(tryStart >= 0 && catchAt > tryStart, "the write sits in a try/catch");
+  const tryBody = consent.slice(tryStart, catchAt);
+  assert.match(
+    tryBody,
+    /await setShareConsent\(this\.hass, next\);\s*const current = this\._shareState;/,
+    "the accepted value is applied right after the write resolved",
+  );
+  assert.match(
+    tryBody,
+    /consent: \{ \.\.\.current\.consent, window: next \}/,
+    "the local state takes the accepted window value",
+  );
+  assert.match(
+    consent,
+    /await this\._loadShareState\(\{ busy: false, quiet: true \}\);/,
+    "the re-read is quiet for both outcomes",
+  );
+  assert.ok(!/quiet: failed/.test(consent), "the quiet flag no longer follows the write's failure");
+  assert.match(
+    consent,
+    /catch \(err\) \{\s*failed = true;\s*this\._shareFail\(rawCode\(err\)\);/,
+    "a failed write still shows the action-error banner",
+  );
+});
+
+test("the single blob save is one anchor with a blob: href set as a property (T-16-28)", () => {
+  const save = block(PANEL_SRC, "private saveShareBlob(blob: Blob, fileName: string): void {");
+  assert.match(save, /URL\.createObjectURL\(blob\)/, "an object URL is made from the blob");
+  assert.match(save, /anchor\.href = objectUrl;/, "the href is assigned as a property");
+  assert.match(save, /anchor\.download = fileName;/, "the download name is set");
+  assert.match(save, /anchor\.click\(\);/, "the anchor is clicked");
+  assert.match(save, /anchor\.remove\(\);/, "the anchor is removed");
+  assert.match(save, /URL\.revokeObjectURL\(objectUrl\)/, "the object URL is revoked");
+  assert.equal(
+    (PANEL_SRC.match(/\.href = /g) ?? []).length,
+    1,
+    "saveShareBlob holds the only programmatic href in the panel",
+  );
+  assert.equal(
+    (PANEL_SRC.match(/saveShareBlob\(/g) ?? []).length,
+    2,
+    "one declaration and one call site",
+  );
+  assert.ok(
+    !/href=\$\{/.test(PANEL_SRC),
+    "no template href binding is added",
+  );
+});
+
+test("the download maps each outcome as the contract states (D-09, S39)", () => {
+  const body = block(PANEL_SRC, "private _onShareDownload = async");
+  assert.match(body, /fetchShareFile\(this\.hass, buildId\)/, "the authenticated download helper is used");
+  assert.match(body, /const buildId = state\.build\.build_id;/, "the build id is captured before the request");
+  assert.match(body, /exportFileName\(buildId\)/, "the file name is composed from the build id");
+  assert.match(body, /toast\.share_downloaded/, "200 shows the downloaded toast");
+  assert.match(
+    body,
+    /file\.status === 404\) \{\s*refocusBuild = await this\._loadShareState\(\{ busy: false \}\);/,
+    "404 re-reads the state and moves focus to Rebuild preview only when the re-read committed",
+  );
+  assert.ok(
+    !/refocusBuild = true/.test(body),
+    "focus never moves on an unconditional assignment",
+  );
+  assert.match(
+    body,
+    /file\.status === 409\) \{\s*this\._shareRaiseRefusal\("banner\.share_corrupt"/,
+    "409 raises banner.share_corrupt",
+  );
+  assert.match(
+    body,
+    /file\.status === 401 \|\| file\.status === 403\) \{\s*this\._shareLoad = "forbidden"/,
+    "401 and 403 are the forbidden state",
+  );
+  assert.match(body, /this\._shareFail\(String\(file\.status\)\)/, "anything else is the action-error banner");
+  assert.match(
+    body,
+    /this\._shareDownloadPending = false;\s*this\.requestUpdate\(\);\s*if \(refocusBuild\)/,
+    "the button is re-enabled on every outcome",
+  );
+  assert.ok(!/\bfetch\(/.test(PANEL_SRC), "the panel never calls fetch directly");
+});
+
+test("an unauthorized refusal on a quiet read is the forbidden state (S32, MR !39)", () => {
+  const body = block(PANEL_SRC, "private async _loadShareState(");
+  assert.match(
+    body,
+    /\} else if \(result\.refused\.code === "unauthorized" \|\| !quiet\) \{\s*this\._shareReadFailed\(result\.refused\.code\);/,
+    "an ok:false unauthorized refusal reaches the forbidden state even when quiet",
+  );
+  assert.match(
+    body,
+    /if \(code === "unauthorized" \|\| !quiet\) \{\s*this\._shareReadFailed\(code\);/,
+    "the thrown-error branch keeps the same condition",
+  );
+});
+
+test("render() delegates the tab panels to flat helpers (MR !39)", () => {
+  const render = block(PANEL_SRC, "protected render()");
+  assert.match(
+    render,
+    /this\._renderTabPanel\(lang, reviewView, twoPane\)/,
+    "render() asks one helper for the active tab panel",
+  );
+  assert.ok(
+    !/: this\._tab === "capture"/.test(render) && !/: this\._tab === "share"/.test(render),
+    "render() holds no conditional-expression chain over the tabs",
+  );
+  const dispatch = block(PANEL_SRC, "private _renderTabPanel(");
+  assert.match(dispatch, /if \(this\._tab === "review"\)/, "review is an if statement");
+  assert.match(dispatch, /if \(this\._tab === "capture"\)/, "capture is an if statement");
+  assert.match(dispatch, /if \(this\._tab === "share"\)/, "share is an if statement");
+  assert.match(dispatch, /this\._renderSharePanel\(lang\)/, "share is rendered by its helper");
+});
+
+test("Copy SHA-256 answers with the copied or the failed toast (S37)", () => {
+  const body = block(PANEL_SRC, "private _onShareCopied = (event: Event): void => {");
+  assert.match(body, /toast\.share_sha_copied/, "the copied toast");
+  assert.match(body, /toast\.share_sha_copy_failed/, "the could-not-copy toast");
+  assert.match(PANEL_SRC, /@pg-share-copied=\$\{this\._onShareCopied\}/, "the event is wired");
+});
+
+test("offline gates every Share write and the poll (UI-SPEC offline)", () => {
+  for (const decl of [
+    "private _onShareConsent = async",
+    "private _onShareCategory = async",
+    "private _onShareBuild = async",
+    "private _onShareDownload = async",
+    "private _onUploadConsent = async",
+    "private _onUploadRevoke = async",
+    "private _onUploadNow = async",
+    "private _onUploadSchedule = async",
+  ]) {
+    assert.match(
+      block(PANEL_SRC, decl),
+      /this\.hass\.connected !== true/,
+      `${decl} refuses to send while offline`,
+    );
+  }
+  assert.match(
+    PANEL_SRC,
+    /\.offline=\$\{this\.hass\.connected !== true\}\s*\.loadState=/,
+    "the Share tab is told it is offline",
+  );
+});
+
+test("offline: every card 6 write control is aria-disabled and focusable and the poll stops (UI-SPEC offline, S45, S46)", () => {
+  // Card 6 gets the offline flag from the tab, and its one lock covers the tick,
+  // Give consent, Upload profile now, the schedule checkbox and Withdraw.
+  assert.match(
+    PANEL_SRC,
+    /\.offline=\$\{this\.hass\.connected !== true\}\s*\.loadState=/,
+    "the Share tab is told it is offline",
+  );
+  const poll = block(PANEL_SRC, "private _scheduleSharePoll(): void {");
+  assert.match(poll, /this\.hass\.connected === true/, "the poll runs only while connected");
+  assert.match(poll, /this\._tab === "share"/, "and only while the Share tab is visible");
+  assert.match(poll, /shouldPollShare\(/, "through the one rule, which also follows an upload job");
+  // The upload poll start after an accepted press goes through the same guard.
+  assert.match(block(PANEL_SRC, "private _onUploadNow = async"), /this\._scheduleSharePoll\(\)/, "no second timer");
+});
+
+test("a failed read keeps the last state; unauthorized is the forbidden state (S32)", () => {
+  const failed = block(PANEL_SRC, "private _shareReadFailed(code: string): void {");
+  assert.match(failed, /code === "unauthorized"[\s\S]*?"forbidden"/, "unauthorized is forbidden");
+  assert.match(failed, /this\._shareState === null/, "an error page shows only with no state yet");
+  assert.match(failed, /this\._shareFail\(code\)/, "with a state the action-error banner shows");
+  assert.ok(
+    !/this\._shareState = null/.test(failed),
+    "a failed read never drops the shown state",
+  );
+});
+
+test("the update banner Reload navigates with a ha_cache_bust timestamp (folded todo, 16-03 decision)", () => {
+  const reload = block(PANEL_SRC, "private _onReload = (): void => {");
+  assert.match(reload, /new URL\(location\.href\)/, "the target is the current URL");
+  assert.match(
+    reload,
+    /url\.searchParams\.set\("ha_cache_bust", String\(Date\.now\(\)\)\)/,
+    "the parameter is a timestamp",
+  );
+  assert.match(reload, /location\.replace\(url\.toString\(\)\)/, "the navigation is location.replace");
+  assert.ok(
+    !/serviceWorker|caches\./.test(reload),
+    "no service worker is unregistered and no Cache Storage is cleared (owner decision 2026-12-08)",
+  );
+  assert.ok(
+    !PANEL_SRC.includes("location.reload()"),
+    "no plain page reload remains in the panel",
+  );
+});
+
