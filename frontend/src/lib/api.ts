@@ -14,6 +14,9 @@ export interface HomeAssistant {
   /** HA's theme state; `darkMode` drives the panel's color-scheme (row 27). */
   themes?: { darkMode?: boolean };
   callWS<T>(msg: Record<string, unknown>): Promise<T>;
+  /** Authenticated fetch of a same-origin path (HA frontend src/types.ts). The
+   *  panel never builds a token or a query string itself (D-09, T-16-10). */
+  fetchWithAuth(path: string, init?: Record<string, unknown>): Promise<Response>;
 }
 
 /** Minimal shape of the `panel` info HA hands a custom panel. */
@@ -325,6 +328,9 @@ export interface DeviceDetail {
   merge_undo: MergeUndo | null;
   /** Eligible visible switched candidates for the S25 dialog (D-09). */
   merge_candidates: MergeCandidate[];
+  /** The device's back-fill block (D-11), read as `detail.backfill ?? {...}` so a
+   *  backend without the block renders no card. */
+  backfill?: DeviceBackfill;
 }
 
 /** One pending device proposal (PROP-01, D-02).
@@ -983,4 +989,432 @@ export function createCapture(
     expect_rise_ms: expect.rise_ms,
     expect_fall_ms: expect.fall_ms,
   });
+}
+
+// --- History back-fill (Phase 15; BKF-01..05) -------------------------------
+
+/** One running, failed or cancelled back-fill preview job (Phase 15; BKF-01). */
+export interface BackfillJob {
+  uuid: string;
+  state: "running" | "failed" | "cancelled";
+  day: number | null;
+  days: number | null;
+  started_at_ms: number;
+  error: string | null;
+}
+
+/** One day of the preview's per-day table (D-10). */
+export interface BackfillDay {
+  date: string;
+  kwh: number | null;
+  coverage_pct: number;
+  skipped_hours: number;
+  gap: boolean;
+}
+
+/** The plug-already-meters-this warning of a preview (D-15, decision 7). */
+export interface BackfillPlugWarning {
+  plugs: string[];
+  parent: boolean;
+}
+
+/** A cached dry-run preview from the same code path as the write (D-09, D-10). */
+export interface BackfillPreview {
+  expect: string;
+  range_start_ms: number;
+  range_end_ms: number;
+  total_kwh: number;
+  row_count: number;
+  days_covered: number;
+  skipped_hours: number;
+  coverage_min_pct: number;
+  unvalidated: boolean;
+  plug_warning: BackfillPlugWarning | null;
+  replaces_existing: boolean;
+  created_at_ms: number;
+  days: BackfillDay[];
+}
+
+/** The stored back-fill record of one device (D-11, D-19). */
+export interface BackfillRecord {
+  status: "written" | "writing";
+  range_start_ms: number;
+  range_end_ms: number;
+  total_kwh: number;
+  row_count: number;
+  written_at: string;
+  written_at_ms: number;
+  stale: boolean;
+  entity_missing: boolean;
+}
+
+/** The `powerguesser/backfill/state` answer (D-08, D-11). */
+export interface BackfillState {
+  uuid: string;
+  job: BackfillJob | null;
+  preview: BackfillPreview | null;
+  record: BackfillRecord | null;
+}
+
+/** A device's back-fill block: its record (or null) and whether a job runs (D-11). */
+export interface DeviceBackfill {
+  record: BackfillRecord | null;
+  running: boolean;
+}
+
+/** The typed refusal a back-fill command can answer (T-15-16). */
+export interface BackfillRefusal {
+  code: string;
+  details: Record<string, number>;
+}
+
+/** A back-fill command's answer: ok with its own fields, or a typed refusal. */
+export type BackfillResult<T> =
+  | ({ ok: true } & T)
+  | { ok: false; refused: BackfillRefusal };
+
+/** Read the back-fill state of one device (D-08, D-11). */
+export function getBackfillState(
+  hass: HomeAssistant,
+  uuid: string,
+): Promise<BackfillState> {
+  return hass.callWS<BackfillState>({
+    type: "powerguesser/backfill/state",
+    uuid,
+  });
+}
+
+/** Start a dry-run preview job (D-08); the answer carries the running job. */
+export function startBackfillPreview(
+  hass: HomeAssistant,
+  uuid: string,
+): Promise<BackfillResult<{ job: BackfillJob }>> {
+  return hass.callWS<BackfillResult<{ job: BackfillJob }>>({
+    type: "powerguesser/backfill/preview",
+    uuid,
+  });
+}
+
+/** Write the cached preview (D-09, D-17). ``expect`` is the preview token. */
+export function writeBackfill(
+  hass: HomeAssistant,
+  uuid: string,
+  expect: string,
+  acknowledgeEstimate: boolean,
+): Promise<BackfillResult<{ record: BackfillRecord }>> {
+  return hass.callWS<BackfillResult<{ record: BackfillRecord }>>({
+    type: "powerguesser/backfill/write",
+    uuid,
+    expect,
+    acknowledge_estimate: acknowledgeEstimate,
+  });
+}
+
+/** Remove the recorded back-fill (D-11). Its command is registered by Plan 15-02. */
+export function removeBackfill(
+  hass: HomeAssistant,
+  uuid: string,
+  writtenAt: string,
+): Promise<BackfillResult<Record<string, never>>> {
+  return hass.callWS<BackfillResult<Record<string, never>>>({
+    type: "powerguesser/backfill/remove",
+    uuid,
+    expect: writtenAt,
+  });
+}
+
+/** Cancel the running preview job (D-08). Its command is registered by Plan 15-03. */
+export function cancelBackfill(
+  hass: HomeAssistant,
+  uuid: string,
+): Promise<BackfillResult<{ cancelled: boolean }>> {
+  return hass.callWS<BackfillResult<{ cancelled: boolean }>>({
+    type: "powerguesser/backfill/cancel",
+    uuid,
+  });
+}
+
+// --- Profile share (Phase 16; SHARE-01, SHARE-04; D-09, D-15, D-17) ----------
+
+/** The 15 category codes of engine/learning/prompts.py, in the same order
+ *  (test/api.test.ts reads the Python tuple and fails on drift). */
+export const SHARE_CATEGORIES = [
+  "oven",
+  "hob",
+  "kettle",
+  "dryer",
+  "water_heater",
+  "dishwasher",
+  "washer",
+  "ev_charger",
+  "heat_pump",
+  "aircon",
+  "heater",
+  "other_resistive",
+  "other_motor",
+  "other",
+  "unknown",
+] as const;
+
+/** One device or candidate row of the Categories card, in server order (D-12).
+ *  ``category`` is a code the panel maps to a string; it may be outside the 15. */
+export interface ShareRow {
+  kind: "device" | "candidate";
+  id: string;
+  name: string | null;
+  category: string;
+  category_source: "llm" | "user";
+  n_runs: number | null;
+  expect: string;
+}
+
+/** One section of a built file: its size before compression and its counts. */
+export interface ShareSection {
+  id: string;
+  bytes: number | null;
+  counts: { devices?: number; candidates?: number; n?: number };
+}
+
+/** The last built file: its SHA-256 (the build id), compressed size, sections. */
+export interface ShareBuild {
+  build_id: string;
+  total_bytes: number | null;
+  sections: ShareSection[];
+}
+
+/** A running or failed build job. ``code`` is always sent: null while running. */
+export interface ShareJob {
+  state: "running" | "failed";
+  code: string | null;
+}
+
+/** The upload consent the server holds (Phase 17, D-07, D-11). ``id8`` is the
+ *  first 8 characters of the sharing ID: the full ID never reaches the panel.
+ *  ``scope_window`` is the scope the user consented to, not the current power
+ *  window setting (that is ``ShareState.consent.window``). */
+export interface ShareUploadConsent {
+  given_at_ms: number;
+  id8: string;
+  scope_window: boolean;
+  schedule: boolean;
+}
+
+/** The last upload attempt and what comes next (Phase 17, D-11, D-20). Times are
+ *  epoch milliseconds, ``last_ok_sha8`` the first 8 characters of the last
+ *  accepted file's SHA-256. ``last_outcome`` is a closed code (``ok``,
+ *  ``skipped_unchanged``, ``failed``, ``deferred``) the panel maps to a sentence;
+ *  anything else reads as unknown. */
+export interface ShareUploadStatus {
+  last_attempt_ms: number | null;
+  last_outcome: string | null;
+  last_code: string | null;
+  last_ok_bytes: number | null;
+  last_ok_sha8: string | null;
+  failures: number;
+  next_at_ms: number | null;
+}
+
+/** The ``upload`` object of ``share/state`` (Phase 17, UI-SPEC "Data the panel
+ *  needs"). ``endpoint_host`` is null when the endpoint override is invalid;
+ *  ``renewal`` lists the codes that differ from the consented ones (non-empty is
+ *  the renewal state); ``job`` is set while an upload runs. */
+export interface ShareUpload {
+  endpoint_host: string | null;
+  schema_version: number;
+  consent: ShareUploadConsent | null;
+  renewal: string[];
+  status: ShareUploadStatus | null;
+  preview_uploaded: boolean;
+  job: { state: "running" } | null;
+}
+
+/** The `powerguesser/share/state` read model (D-15, D-17). */
+export interface ShareState {
+  empty: boolean;
+  consent: { window: boolean };
+  limit_bytes: number | null;
+  rows: ShareRow[];
+  build: ShareBuild | null;
+  job: ShareJob | null;
+  stale: string | null;
+  upload: ShareUpload;
+}
+
+/** The typed refusal a share command can answer (closed code set, empty details). */
+export interface ShareRefusal {
+  code: string;
+  details: Record<string, number>;
+}
+
+/** A share command's answer: ok with its own fields, or a typed refusal. */
+export type ShareResult<T> =
+  | ({ ok: true } & T)
+  | { ok: false; refused: ShareRefusal };
+
+/** Read the share page's state (never collects: cheap revision tokens only). */
+export function getShareState(
+  hass: HomeAssistant,
+): Promise<ShareResult<{ state: ShareState }>> {
+  return hass.callWS<ShareResult<{ state: ShareState }>>({
+    type: "powerguesser/share/state",
+  });
+}
+
+/** Start the bundle build (a low-priority worker stage); answers the running job. */
+export function startShareBuild(
+  hass: HomeAssistant,
+): Promise<ShareResult<{ job: ShareJob }>> {
+  return hass.callWS<ShareResult<{ job: ShareJob }>>({
+    type: "powerguesser/share/build",
+  });
+}
+
+/** Give the separate upload consent (Phase 17, D-04, D-07; UI-SPEC S44).
+ *
+ *  Sends exactly the five keys the server's schema takes: ``occupants`` is always
+ *  ``true`` (the panel only calls this after the declaration tick), and the three
+ *  echoed facts are what the panel rendered: its own consent-text version, the
+ *  schema version and the host from the read model. ``host`` is null when the
+ *  server's endpoint override is invalid; it is sent as null so the server
+ *  refuses ``consent_mismatch`` itself. A typed refusal comes back as
+ *  ``{ok: false, refused}`` (like ``startShareBuild``), not as a rejection. */
+export function uploadConsent(
+  hass: HomeAssistant,
+  facts: {
+    consent_text_version: number;
+    schema_version: number;
+    host: string | null;
+  },
+): Promise<ShareResult<{ upload: ShareUpload }>> {
+  return hass.callWS<ShareResult<{ upload: ShareUpload }>>({
+    type: "powerguesser/share/upload_consent",
+    occupants: true,
+    consent_text_version: facts.consent_text_version,
+    schema_version: facts.schema_version,
+    host: facts.host,
+  });
+}
+
+/** Withdraw the upload consent (Phase 17, UPL-03, D-04, D-10; UI-SPEC S48).
+ *
+ *  Sends only the type key: there is nothing to echo and nothing to mismatch, so
+ *  the server never refuses it for a stale panel. It answers the empty upload
+ *  state (no consent, no sharing ID, no status). A typed refusal comes back as
+ *  ``{ok: false, refused}`` like the other upload commands. */
+export function uploadRevoke(
+  hass: HomeAssistant,
+): Promise<ShareResult<{ upload: ShareUpload }>> {
+  return hass.callWS<ShareResult<{ upload: ShareUpload }>>({
+    type: "powerguesser/share/upload_revoke",
+  });
+}
+
+/** Upload the shown build now (Phase 17, UPL-01, T-17-28; UI-SPEC S45).
+ *
+ *  Sends exactly ``type`` and ``build_id``: the SHA-256 of the stored file the
+ *  preview shows, so the server uploads that file unchanged and refuses
+ *  ``stale_build`` when it is no longer the current build. The key is
+ *  ``build_id``, never ``id`` (the reserved websocket message id). The answer is
+ *  the running job; the outcome arrives through ``share/state``. A typed refusal
+ *  (``stale_build``, ``consent_required``, ``upload_busy``) comes back as
+ *  ``{ok: false, refused}`` like the other upload commands. The browser never
+ *  contacts the collection server: the Home Assistant backend does. */
+export function uploadNow(
+  hass: HomeAssistant,
+  buildId: string,
+): Promise<ShareResult<{ job: { state: "running" } }>> {
+  return hass.callWS<ShareResult<{ job: { state: "running" } }>>({
+    type: "powerguesser/share/upload_now",
+    build_id: buildId,
+  });
+}
+
+/** Turn the weekly upload on or off (Phase 17, UPL-02, D-07; UI-SPEC S46).
+ *
+ *  Sends exactly ``type`` and the boolean ``enabled``. It answers the new upload
+ *  state, or ``consent_required`` as a typed refusal outside state C. */
+export function uploadSchedule(
+  hass: HomeAssistant,
+  enabled: boolean,
+): Promise<ShareResult<{ upload: ShareUpload }>> {
+  return hass.callWS<ShareResult<{ upload: ShareUpload }>>({
+    type: "powerguesser/share/upload_schedule",
+    enabled,
+  });
+}
+
+/** Save the power-window consent at once (D-14). Answers null; errors reject. */
+export function setShareConsent(
+  hass: HomeAssistant,
+  window: boolean,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/share/set_consent",
+    window,
+  });
+}
+
+/** Override or confirm one row's category (D-12). ``expect`` is the row token.
+ *  The row id travels as ``target_id``: ``id`` is the reserved websocket message
+ *  id, and ``callWS`` overwrites it with its own counter (owner decision A). */
+export function setShareCategory(
+  hass: HomeAssistant,
+  target: { kind: ShareRow["kind"]; id: string; category: string; expect: string },
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/share/set_category",
+    kind: target.kind,
+    target_id: target.id,
+    category: target.category,
+    expect: target.expect,
+  });
+}
+
+/** A download's outcome: the status, the file on 200 only, the server's code on
+ *  404 and 409 only (null when the body is not the expected JSON). */
+export interface ShareFile {
+  status: number;
+  blob: Blob | null;
+  code: string | null;
+}
+
+/** The shape of a build id: the bundle's SHA-256 as 64 lowercase hex digits. */
+const SHARE_BUILD_ID_RE = /^[0-9a-f]{64}$/;
+
+/** Download the built file with the user's own session (D-09).
+ *
+ *  The build id is checked against the 64-hex shape before the path is
+ *  composed; anything else is refused locally as the server's own 404
+ *  (`not_found`) and no request is made. The path is composed from fixed
+ *  segments plus the 64-hex build id, so the literal never sits in the bundle;
+ *  it carries no query and no token, which `fetchWithAuth` adds as a header.
+ *  The 404 and 409 bodies are parsed inside a
+ *  try/catch: a plain-text or HTML body from a reverse proxy gives code null
+ *  rather than a rejected promise. */
+export async function fetchShareFile(
+  hass: HomeAssistant,
+  buildId: string,
+): Promise<ShareFile> {
+  if (!SHARE_BUILD_ID_RE.test(buildId)) {
+    return { status: 404, blob: null, code: "not_found" };
+  }
+  const path = "/" + ["api", "powerguesser", "export", buildId].join("/");
+  const response = await hass.fetchWithAuth(path);
+  if (response.status === 200) {
+    return { status: 200, blob: await response.blob(), code: null };
+  }
+  let code: string | null = null;
+  if (response.status === 404 || response.status === 409) {
+    try {
+      const body: unknown = await response.json();
+      const value =
+        body !== null && typeof body === "object"
+          ? (body as { code?: unknown }).code
+          : undefined;
+      code = typeof value === "string" ? value : null;
+    } catch {
+      code = null;
+    }
+  }
+  return { status: response.status, blob: null, code };
 }

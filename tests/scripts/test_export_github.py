@@ -220,10 +220,33 @@ def test_dry_run_succeeds_and_keeps_private_trees_out(tmp_path: Path) -> None:
     for path in listed:
         for forbidden in (".planning", ".claude", ".memdb", ".memtrace", "spike-out"):
             assert not path.startswith(f"{forbidden}/"), f"{forbidden} leaked into {path}"
+        # Phase 17: the receiver (its own deployment tree) never rides the public export.
+        assert not path.startswith("receiver/"), f"receiver/ leaked into {path}"
+    allowlist_line = next(
+        line for line in _SCRIPT.read_text(encoding="utf-8").splitlines()
+        if line.startswith("ALLOWLIST=")
+    )
+    assert "receiver" not in allowlist_line
     assert ".gitlab-ci.yml" not in listed
     assert "ci/export_github.sh" not in listed
     assert "ci/release_check.sh" in listed
     assert "custom_components/powerguesser/manifest.json" in listed
+
+
+def test_dry_run_lists_the_privacy_documents(tmp_path: Path) -> None:
+    """Phase 17 (SHARE-05): both privacy documents ride the public export.
+
+    The panel's privacy card links to them on the public repository, so a donor must
+    be able to open them there. ``docs/`` is exported wholesale; only the internal
+    release runbook is excluded, so the checklist that names the owner's private
+    files stays private.
+    """
+    proc = _dry_run(tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    listed = [line for line in proc.stdout.splitlines() if line]
+    assert "docs/PRIVACY.md" in listed
+    assert "docs/PRIVACY.de.md" in listed
+    assert "docs/releases/RELEASING.md" not in listed
 
 
 def test_planted_token_makes_the_export_refuse_without_printing_it(tmp_path: Path) -> None:
@@ -260,6 +283,135 @@ def test_planted_private_key_header_makes_the_export_refuse(tmp_path: Path) -> N
     assert "tests/key_probe.txt" in proc.stderr
     assert _PEM_HEADER not in proc.stdout
     assert _PEM_HEADER not in proc.stderr
+
+
+# --- the two exempt strings of the private-domain scan (Phase 17, OQ-7) -----
+#
+# The collection host and the controller mailbox are the only two strings that may
+# appear in the public tree, exactly and only when not embedded in a longer host or
+# address token. Every spelling here is assembled at run time, like the planted
+# strings above: this file ships in the public tree and is itself scanned, so a
+# contiguous non-exempt spelling in its source would fail the HEAD dry run (and the
+# export-dry-run CI job) on every commit after it is committed.
+
+_DOM = "rabbit-" + "systems" + ".com"
+_COLLECT = "collect." + "powerguesser." + _DOM
+_MAIL = "info" + "@" + _DOM
+
+_PROBE_DIR = "tests/exempt_probe"
+
+
+def _plant(tmp_path: Path, cases: list[tuple[str, str]]) -> str:
+    """A tree equal to HEAD plus one planted file per ``(name, line)`` case."""
+    tree = "HEAD"
+    for name, line in cases:
+        tree = _tree_with(tmp_path, f"{_PROBE_DIR}/{name}.txt", line + "\n", base=tree)
+    return tree
+
+
+def _flagged(proc: subprocess.CompletedProcess[str]) -> set[str]:
+    """The planted probe names the scan reported as a private host domain."""
+    prefix = "ERROR: leak scan: private host domain in "
+    return {
+        line[len(prefix) :]
+        for line in proc.stderr.splitlines()
+        if line.startswith(prefix)
+    }
+
+
+def _assert_all_pass(tmp_path: Path, cases: list[tuple[str, str]]) -> None:
+    proc = _dry_run(tmp_path, export_ref=_plant(tmp_path, cases))
+    assert proc.returncode == 0, proc.stderr
+    assert _flagged(proc) == set()
+    listed = proc.stdout.splitlines()
+    for name, _line in cases:
+        assert f"{_PROBE_DIR}/{name}.txt" in listed
+
+
+def _assert_all_refuse(tmp_path: Path, cases: list[tuple[str, str]]) -> None:
+    proc = _dry_run(tmp_path, export_ref=_plant(tmp_path, cases))
+    assert proc.returncode != 0
+    assert "private host domain" in proc.stderr
+    assert _flagged(proc) == {f"{_PROBE_DIR}/{name}.txt" for name, _line in cases}
+    # The matched text is never printed, in any case.
+    for stream in (proc.stdout, proc.stderr):
+        assert _DOM not in stream.lower()
+
+
+def test_exempt_strings_alone_pass(tmp_path: Path) -> None:
+    """The collect host and the controller mailbox each export green, alone and in prose."""
+    _assert_all_pass(
+        tmp_path,
+        [
+            ("collect_only", _COLLECT),
+            ("mail_only", _MAIL),
+            ("both", f"{_COLLECT} and {_MAIL}"),
+            ("url", f"POST https://{_COLLECT}/v1/bundles"),
+            ("backtick", f"`{_MAIL}` or `{_COLLECT}`"),
+            ("paren", f"({_MAIL}) and ({_COLLECT})"),
+        ],
+    )
+
+
+def test_exempt_strings_with_sentence_punctuation_pass(tmp_path: Path) -> None:
+    """Sentence-final, quoted and parenthesised mentions pass (OQ-7 amendment)."""
+    _assert_all_pass(
+        tmp_path,
+        [
+            ("end_period", f"Write to {_MAIL}."),
+            ("period_then_text", f"Write to {_MAIL}. Then wait"),
+            ("paren", f"({_MAIL})"),
+            ("paren_period", f"({_MAIL}.)"),
+            ("quoted_period", f'He wrote "{_MAIL}." and left'),
+            ("comma", f"{_MAIL}, quoting"),
+            ("semicolon", f"{_MAIL}; or"),
+            ("collect_colon", f"host {_COLLECT}: done"),
+            ("collect_period", f"at {_COLLECT}."),
+            ("ellipsis", f"{_MAIL}.."),
+        ],
+    )
+
+
+def test_adjacent_exempt_strings_pass(tmp_path: Path) -> None:
+    """Two exempt strings separated by a single delimiter both pass."""
+    _assert_all_pass(
+        tmp_path,
+        [
+            ("comma", f"{_MAIL},{_COLLECT}"),
+            ("slash", f"({_COLLECT}/{_MAIL})"),
+            ("space", f"{_COLLECT} {_MAIL}"),
+            ("three", f"{_MAIL},{_COLLECT},{_MAIL}"),
+        ],
+    )
+
+
+def test_other_private_occurrences_still_refuse(tmp_path: Path) -> None:
+    """Every other spelling of the private domain still stops the export."""
+    _assert_all_refuse(
+        tmp_path,
+        [
+            ("llmproxy", "llmproxy." + _DOM),
+            ("bare", "host " + _DOM),
+            ("privacy_mail", "privacy@" + _DOM),
+            ("prefixed_mail", "x" + _MAIL),
+            ("mail_longer_host", _MAIL + ".example"),
+            ("mail_dot_x_eol", "Write to " + _MAIL + ".x"),
+            ("collect_longer_host", _COLLECT + ".evil"),
+            ("collect_subdomain", "sub." + _COLLECT),
+            ("collect_mixed_case", "COLLECT.PowerGuesser." + _DOM),
+            ("mail_upper", "INFO@" + _DOM),
+            ("mail_trailing_hyphen", _MAIL + "-x"),
+            ("mail_trailing_underscore_dot", _MAIL + "._x"),
+        ],
+    )
+
+
+def test_mixed_line_still_refuses(tmp_path: Path) -> None:
+    """One line holding both exempt strings and a private host refuses."""
+    _assert_all_refuse(
+        tmp_path,
+        [("mixed", f"{_MAIL} {_COLLECT} llmproxy.{_DOM}")],
+    )
 
 
 # --- publish (stable vs beta) against a local bare repository --------------

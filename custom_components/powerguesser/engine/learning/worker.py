@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -92,6 +93,13 @@ STAGES: tuple[str, ...] = (
     # supervisor's single-flight hook (Plan 07-04). main() uses STAGES as its
     # argparse choices, so the entry here is what makes the CLI accept it.
     "evidence",
+    # Phase 15 (Plan 15-01, D-04/D-08/D-12): the history back-fill replay. LAST
+    # entry so the documented stage sequence in docs/ARCHITECTURE.md ends with it.
+    "backfill",
+    # Phase 16 (Plan 16-01, D-05): the profile bundle build. LAST entry (after
+    # backfill): the only producer of bundle bytes, run niced in the worker so
+    # the gzip + trace reads never touch the HA event loop.
+    "bundle",
 )
 
 # Plan 06-09 (REV-04): synthetic plug-line keys start at this base so they can
@@ -112,6 +120,19 @@ def _write_atomic(target_path: Path, data: bytes) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp_path, target_path)
+
+
+def _file_matches(path: Path, size: int, sha256: str) -> bool:
+    """True when ``path`` holds exactly ``size`` bytes hashing to ``sha256``.
+
+    Size first (cheap), then the hash; any ``OSError`` reads as a mismatch.
+    """
+    try:
+        if path.stat().st_size != size:
+            return False
+        return hashlib.sha256(path.read_bytes()).hexdigest() == sha256
+    except OSError:
+        return False
 
 
 def _write_atomic_npz(target_path: Path, arrays: Mapping[str, np.ndarray]) -> None:
@@ -3434,6 +3455,185 @@ def shadow_link(job: Mapping) -> dict:
     }
 
 
+def backfill(job: Mapping) -> dict:
+    """Execute the backfill stage: replay the live detector over the buffer window.
+
+    Replays every active in the job (the live compile set, D-04 amended) over the
+    gridded residual through one ``OnlineDetector`` (live parity), bins the
+    target's per-step energy into UTC hours with the D-12 coverage rule and writes
+    ``preview.json`` (atomic, canonical JSON, so identical jobs give identical
+    bytes). Reads only the job keys listed in the Phase 15 contract; a tombstones
+    key, if present, is never read (BKF-05: the replay ignores dismissals). The
+    residual is ``series.residual`` (metered plugs subtracted), never ``.gross``,
+    and the job's session windows (D-20) are grouped by channel and passed to
+    ``load_residual``.
+    """
+    from ..backfill import (
+        covered_mask,
+        day_table,
+        hour_bins,
+        local_day_slices,
+        replay_target_energy,
+        zero_based_rows,
+    )
+    from ..validation.constants import BACKFILL_MIN_HOUR_COVERAGE
+
+    buffer_path = job["buffer_path"]
+    stage_dir = Path(job.get("stage_dir", "."))
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    preview_path = stage_dir / "preview.json"
+
+    grid_s = int(job.get("grid_s", 30))
+    step_ms = grid_s * 1000
+    start_ms = int(job["start_ms"])
+    end_ms = int(job["end_ms"])
+    tz_name = str(job.get("tz_name") or "UTC")
+    target = str(job["target"])
+    threshold_w = float(job["threshold_w"])
+    enabled_event_types = job.get(
+        "enabled_event_types", ["step", "cycle_shape", "continuous"]
+    )
+    suppress = "short_event" not in enabled_event_types
+    metered_channels = [int(c) for c in (job.get("metered_channels") or [])]
+    phase_channels = job.get("phase_channels", {})
+
+    session_windows: dict[int, list[tuple[int, int]]] = {}
+    for entry in job.get("session_windows") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        ch = int(entry["channel"])
+        session_windows.setdefault(ch, []).append(
+            (int(entry["start_ms"]), int(entry["end_ms"]))
+        )
+
+    actives: list[tuple[str, Mapping]] = []
+    for entry in job.get("actives") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        artefact = entry.get("artefact")
+        if isinstance(artefact, Mapping):
+            actives.append((str(entry.get("key")), artefact))
+
+    series = load_residual(
+        buffer_path,
+        start_ms,
+        end_ms,
+        step_ms,
+        metered_channels,
+        phase_channels,
+        session_windows=session_windows or None,
+    )
+    residual = series.residual
+    phases = series.phases if series.phases else None
+    num = len(residual)
+    grid_ts = start_ms + np.arange(num, dtype=np.int64) * step_ms
+
+    day_slices = local_day_slices(grid_ts, tz_name)
+
+    def _on_day(day_i: int, total_days: int) -> None:
+        print(
+            json.dumps(
+                {
+                    "event": "progress",
+                    "stage": "backfill",
+                    "step": "day",
+                    "i": day_i,
+                    "n": total_days,
+                }
+            ),
+            flush=True,
+        )
+
+    step_energy = replay_target_energy(
+        actives,
+        residual,
+        grid_ts,
+        target=target,
+        grid_s=grid_s,
+        threshold_w=threshold_w,
+        suppress_alignment=suppress,
+        phases=phases,
+        day_slices=day_slices,
+        on_day=_on_day,
+    )
+
+    covered = covered_mask(residual, phases)
+    bins = hour_bins(
+        grid_ts, step_energy, covered, coverage_min=BACKFILL_MIN_HOUR_COVERAGE
+    )
+    rows, shift_kwh = zero_based_rows(bins)
+    days = day_table(bins, tz_name)
+    skipped_hours = sum(1 for b in bins if not b.kept)
+
+    preview = {
+        "target": target,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "grid_s": grid_s,
+        "threshold_w": threshold_w,
+        "coverage_min": float(BACKFILL_MIN_HOUR_COVERAGE),
+        "rows": [[int(s), float(k), float(c)] for s, k, c in rows],
+        "shift_kwh": float(shift_kwh),
+        "row_count": len(rows),
+        "skipped_hours": skipped_hours,
+        "days": days,
+    }
+    _write_atomic(preview_path, canonical_json(preview))
+    return {
+        "stage_dir": str(stage_dir),
+        "preview": str(preview_path),
+        "row_count": len(rows),
+    }
+
+
+def bundle(job: Mapping) -> dict:
+    """Execute the bundle stage: build, gzip and write the profile bundle (Phase 16).
+
+    ``build_bundle`` (HA-free, allow-list) produces the canonical bytes from the
+    name-free job; ``pack`` gzips them (``mtime=0``) and hashes both forms. The
+    file ``stage_dir/<sha256>.json.gz`` is written atomically (tmp + rename).
+    An existing file is kept only when its bytes hash to its name (an intact
+    file keeps its mtime); a damaged one is rewritten. The refusals
+    ``empty_profile`` (no target) and ``too_large`` (gzip over ``limit_bytes``)
+    are RETURNED, never raised, and write nothing.
+    """
+    from ..export.bundle import build_bundle, pack
+
+    stage_dir = Path(job["stage_dir"])
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    limit_bytes = int(job["limit_bytes"])
+
+    def _refused(code: str, total_bytes: int = 0, sections: list | None = None) -> dict:
+        return {
+            "stage_dir": str(stage_dir),
+            "sha256": "",
+            "content_sha256": "",
+            "total_bytes": total_bytes,
+            "sections": sections or [],
+            "refused": code,
+            "limit_bytes": limit_bytes,
+        }
+
+    raw, sections, refused = build_bundle(job)
+    if refused is not None:
+        return _refused(refused)
+    gz, sha256, content_sha256 = pack(raw)
+    if len(gz) > limit_bytes:
+        return _refused("too_large", len(gz), sections)
+    target_path = stage_dir / f"{sha256}.json.gz"
+    if not _file_matches(target_path, len(gz), sha256):
+        _write_atomic(target_path, gz)
+    return {
+        "stage_dir": str(stage_dir),
+        "sha256": sha256,
+        "content_sha256": content_sha256,
+        "total_bytes": len(gz),
+        "sections": sections,
+        "refused": None,
+        "limit_bytes": limit_bytes,
+    }
+
+
 def run_stage(stage: str, job: Mapping) -> dict:
     """Dispatch stage execution."""
     if stage == "extract":
@@ -3454,6 +3654,10 @@ def run_stage(stage: str, job: Mapping) -> dict:
         return shadow_link(job)
     if stage == "evidence":
         return evidence(job)
+    if stage == "backfill":
+        return backfill(job)
+    if stage == "bundle":
+        return bundle(job)
     raise ValueError(f"Unknown stage: {stage}")
 
 
@@ -3566,6 +3770,23 @@ def stage_outputs(stage: str, result: Mapping) -> dict:
         return {
             "result": str(result["result"]),
             "n": int(result["n"]),
+        }
+    if stage == "backfill":
+        return {
+            "stage_dir": str(stage_dir),
+            "preview": str(result["preview"]),
+            "row_count": int(result.get("row_count", 0)),
+        }
+    if stage == "bundle":
+        # Phase 16: a small manifest only; the bytes stay in the file the stage wrote.
+        return {
+            "stage_dir": str(stage_dir),
+            "sha256": str(result["sha256"]),
+            "content_sha256": str(result["content_sha256"]),
+            "total_bytes": int(result["total_bytes"]),
+            "sections": [dict(s) for s in result["sections"]],
+            "refused": None if result.get("refused") is None else str(result["refused"]),
+            "limit_bytes": int(result["limit_bytes"]),
         }
     raise ValueError(f"Unknown stage: {stage}")
 

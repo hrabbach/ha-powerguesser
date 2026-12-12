@@ -16,6 +16,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.service import async_register_admin_service
@@ -23,7 +24,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
-from . import panel_api
+from . import panel_api, review_actions, share
+from .backfill import BackfillConflict, BackfillManager, async_remove_backfill_data
 from .buffer_writer import BufferWriter
 from .capture import CaptureManager, async_remove_capture_data
 from .const import (
@@ -33,6 +35,8 @@ from .const import (
     CONF_PHASE_L1,
     CONF_PHASE_L2,
     CONF_PHASE_L3,
+    CONF_SHARE_ENDPOINT,
+    CONF_SHARE_WINDOW,
     DOMAIN,
     PLATFORMS,
     PROFILE_STORE_KEY,
@@ -45,6 +49,7 @@ from .const import (
     SERVICE_CAPTURE_STOP,
     SERVICE_CAPTURE_WINDOW,
     SERVICE_LEARN,
+    SERVICE_BACKFILL_DEVICE,
     SERVICE_PREVIEW,
     SERVICE_RUN_VALIDATION,
     SIGNAL_PREFS_UPDATED,
@@ -55,6 +60,8 @@ from .energy_prefs import async_ensure_prefs_listener
 from .engine.buffer import BufferDB, remove_buffer_files
 from .hub import PowerGuesserHub
 from .learning import LearningSupervisor, async_remove_learning_data
+from .share import ShareManager
+from .share_upload import ShareUploadManager, async_remove_share_upload_data
 from .validation import ValidationManager, async_remove_validation_data
 
 _LOGGER = logging.getLogger(__name__)
@@ -62,6 +69,42 @@ _LOGGER = logging.getLogger(__name__)
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 type PowerGuesserConfigEntry = ConfigEntry[PowerGuesserHub]
+
+
+def _backfill_iso(ms: Any) -> str:
+    """An ISO-8601 UTC time for a stored epoch-millisecond boundary."""
+    return dt_util.utc_from_timestamp(int(ms) / 1000.0).isoformat()
+
+
+def _backfill_preview_response(view: Mapping[str, Any]) -> dict[str, Any]:
+    """The service dry-run response (D-07): summary first, the per-day table below."""
+    return {
+        "status": "preview",
+        "expect": view["expect"],
+        "range_start": _backfill_iso(view["range_start_ms"]),
+        "range_end": _backfill_iso(view["range_end_ms"]),
+        "total_kwh": view["total_kwh"],
+        "row_count": view["row_count"],
+        "days_covered": view["days_covered"],
+        "skipped_hours": view["skipped_hours"],
+        "coverage_min_pct": view["coverage_min_pct"],
+        "unvalidated": view["unvalidated"],
+        "plug_warning": view["plug_warning"],
+        "replaces_existing": view["replaces_existing"],
+        "days": view["days"],
+    }
+
+
+def _backfill_write_response(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The service write response (D-07): exactly what the write recorded."""
+    return {
+        "status": "written",
+        "range_start": _backfill_iso(record["range_start_ms"]),
+        "range_end": _backfill_iso(record["range_end_ms"]),
+        "total_kwh": record["total_kwh"],
+        "row_count": record["row_count"],
+        "written_at": record["written_at"],
+    }
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -309,9 +352,88 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         supports_response=SupportsResponse.OPTIONAL,
     )
 
+    async def _async_backfill_device_service(call: ServiceCall) -> ServiceResponse:
+        """The headless back-fill entry point (D-07): dry run first, write a cached preview.
+
+        ``dry_run`` (default true) starts the worker preview under the slot, awaits it
+        and returns the summary plus the per-day table. ``dry_run: false`` imports only
+        the cached preview the dry run produced (D-17): no cached preview refuses
+        ``backfill_preview_required``, a mismatching ``expect`` refuses
+        ``backfill_conflict``, and it never re-runs the replay. ``device_id`` resolves
+        through the device registry identifier ``(DOMAIN, uuid)``; an unknown or
+        non-confirmed device refuses ``backfill_not_confirmed`` (T-15-20/T-15-21).
+        """
+        entries = hass.config_entries.async_loaded_entries(DOMAIN)
+        if not entries:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="not_loaded",
+            )
+        hub = entries[0].runtime_data
+        dev_entry = dr.async_get(hass).async_get(call.data["device_id"])
+        uuid: str | None = None
+        if dev_entry is not None:
+            for domain, ident in dev_entry.identifiers:
+                if domain == DOMAIN:
+                    uuid = ident
+                    break
+        record = hub.devices.record(uuid) if uuid is not None else None
+        if record is None or record.get("status") != "confirmed":
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="backfill_not_confirmed"
+            )
+        if call.data.get("dry_run", True):
+            try:
+                view = await hub.backfill.async_preview_and_wait(uuid)
+            except BackfillConflict as err:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN, translation_key="backfill_conflict"
+                ) from err
+            return _backfill_preview_response(view)
+        # A blank expect (the Developer Tools form after a cleared field) is omitted.
+        expect = call.data.get("expect") or None
+        try:
+            written = await hub.backfill.async_write(
+                uuid,
+                expect=expect,
+                acknowledge_estimate=bool(call.data.get("acknowledge_estimate", False)),
+            )
+        except BackfillConflict as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="backfill_conflict"
+            ) from err
+        return _backfill_write_response(written)
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_BACKFILL_DEVICE,
+        _async_backfill_device_service,
+        schema=vol.Schema(
+            {
+                vol.Required("device_id"): cv.string,
+                vol.Optional("dry_run", default=True): cv.boolean,
+                vol.Optional("acknowledge_estimate", default=False): cv.boolean,
+                vol.Optional("expect"): vol.Any(
+                    "",
+                    vol.All(
+                        cv.string,
+                        vol.Length(
+                            min=review_actions.TOKEN_LEN, max=review_actions.TOKEN_LEN
+                        ),
+                    ),
+                ),
+            }
+        ),
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
     # Register the powerguesser/* websocket commands once per process (not once
     # per entry reload): a static route/command cannot be unregistered.
     panel_api.async_register_commands(hass)
+    # The admin-only bundle download view, once per process (a view cannot be
+    # unregistered), next to the websocket commands (Phase 16, D-08).
+    share.async_register_export_view(hass)
     return True
 
 def _phase_subset(options: Mapping[str, Any]) -> tuple[Any, Any, Any, bool]:
@@ -376,6 +498,17 @@ async def async_setup_entry(
         hub.async_request_rebuild()
     hub.validation = ValidationManager(hass, entry, hub)
     await hub.validation.async_load()
+    # Phase 15: the back-fill manager loads after validation (its record cache key
+    # reads the latest validation report stamp) and before runtime_data is set.
+    hub.backfill = BackfillManager(hass, entry, hub)
+    await hub.backfill.async_load()
+    # Phase 16: the profile bundle manager loads after the back-fill manager.
+    hub.share = ShareManager(hass, entry, hub)
+    await hub.share.async_load()
+    # Phase 17: the upload manager loads after the share manager it reads (latest
+    # build, stale state) and unloads before it.
+    hub.share_upload = ShareUploadManager(hass, entry, hub)
+    await hub.share_upload.async_load()
     entry.runtime_data = hub
 
     entry.async_on_unload(
@@ -399,8 +532,24 @@ async def async_setup_entry(
         new_data = dict(updated_entry.data)
         if new_options == last_options and new_data == last_data:
             return
+        # Phase 16 D-14: a share-window-only change skips the learning re-evaluation,
+        # whose side effect clears a per-run-capped status and its Repairs issue.
+        # Phase 17 OQ-3: the same holds for the share_endpoint override; the upload
+        # renewal state is computed at read time, so no listener work is needed.
+        unset = object()
+        changed = {
+            key
+            for key in last_options.keys() | new_options.keys()
+            if last_options.get(key, unset) != new_options.get(key, unset)
+        }
+        share_only = new_data == last_data and changed <= {
+            CONF_SHARE_WINDOW,
+            CONF_SHARE_ENDPOINT,
+        }
         last_options = new_options
         last_data = new_data
+        if share_only:
+            return
         new_phase_subset = _phase_subset(updated_entry.options)
         if new_phase_subset != last_phase_subset:
             last_phase_subset = new_phase_subset
@@ -432,6 +581,15 @@ async def async_unload_entry(
         captures = getattr(entry.runtime_data, "captures", None)
         if captures is not None:
             await captures.async_unload()
+        backfill = getattr(entry.runtime_data, "backfill", None)
+        if backfill is not None:
+            await backfill.async_unload()
+        share_upload = getattr(entry.runtime_data, "share_upload", None)
+        if share_upload is not None:
+            await share_upload.async_unload()
+        share_manager = getattr(entry.runtime_data, "share", None)
+        if share_manager is not None:
+            await share_manager.async_unload()
         if getattr(entry.runtime_data, "learning", None) is not None:
             await entry.runtime_data.learning.async_stop()
         await entry.runtime_data.async_stop()
@@ -448,6 +606,13 @@ async def async_remove_entry(
     await async_remove_capture_data(hass)
     await async_remove_validation_data(hass)
     await async_remove_device_data(hass)
+    # Phase 15: the back-fill Store and its preview cache (a sibling of the
+    # learning root, so async_remove_learning_data does not cover it).
+    await async_remove_backfill_data(hass)
+    # Phase 16 D-07: every stored profile bundle goes with the entry.
+    await share.async_remove_export_data(hass)
+    # Phase 17 D-10: the upload consent, the sharing ID and the status go with the entry.
+    await async_remove_share_upload_data(hass)
     path = hass.config.path(BUFFER_DIR, BUFFER_FILE)
     deleted = await hass.async_add_executor_job(remove_buffer_files, path)
     _LOGGER.info("Removed PowerGuesser buffer files: %s", deleted)

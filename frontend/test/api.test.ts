@@ -1,6 +1,7 @@
 // node:test suite for the typed API error mapping and the mutation wrappers (D-08, D-10).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   compareTargets,
@@ -39,7 +40,15 @@ import {
   type MergeUndo,
   type PendingMerge,
 } from "../src/lib/api.ts";
+import {
+  cancelBackfill,
+  getBackfillState,
+  removeBackfill,
+  startBackfillPreview,
+  writeBackfill,
+} from "../src/lib/api.ts";
 import type { Draft } from "../src/lib/window-select.ts";
+import * as shareApi from "../src/lib/api.ts";
 
 /** A stub `hass` whose `callWS` records every message it is handed. */
 function recordingHass(): {
@@ -439,4 +448,380 @@ test("undoMerge sends exactly the type, uuid and expect_v (MRG-07, D-15)", async
     uuid: "dev-1",
     expect_v: 4,
   });
+});
+
+// --- Phase 15 back-fill contract (BKF-01..05) -------------------------------
+
+test("writeBackfill sends exactly the type, uuid, expect and acknowledge_estimate", async () => {
+  const { hass, messages } = recordingHass();
+  await writeBackfill(hass, "dev-1", TOKEN, true);
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/backfill/write",
+    uuid: "dev-1",
+    expect: TOKEN,
+    acknowledge_estimate: true,
+  });
+});
+
+test("removeBackfill sends the type, uuid and the written_at token (D-11)", async () => {
+  const { hass, messages } = recordingHass();
+  await removeBackfill(hass, "dev-1", "2026-01-01T00:00:00+00:00");
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/backfill/remove",
+    uuid: "dev-1",
+    expect: "2026-01-01T00:00:00+00:00",
+  });
+});
+
+test("getBackfillState, startBackfillPreview and cancelBackfill send only type and uuid", async () => {
+  const { hass, messages } = recordingHass();
+  await getBackfillState(hass, "dev-1");
+  await startBackfillPreview(hass, "dev-1");
+  await cancelBackfill(hass, "dev-1");
+  assert.deepEqual(messages[0], {
+    type: "powerguesser/backfill/state",
+    uuid: "dev-1",
+  });
+  assert.deepEqual(messages[1], {
+    type: "powerguesser/backfill/preview",
+    uuid: "dev-1",
+  });
+  assert.deepEqual(messages[2], {
+    type: "powerguesser/backfill/cancel",
+    uuid: "dev-1",
+  });
+});
+// --- Phase 16 Share contract (SHARE-01, SHARE-04; D-09, D-17) ---------------
+
+const SHARE_ID = "0123456789abcdef".repeat(4);
+
+/** The api.ts source, for the pins that no runtime call can show. */
+function apiSource(): string {
+  return readFileSync(new URL("../src/lib/api.ts", import.meta.url), "utf8");
+}
+
+/** The body of `export interface <name> { ... }` (brace counted). */
+function interfaceBlock(source: string, name: string): string {
+  const start = source.indexOf(`export interface ${name} {`);
+  assert.ok(start >= 0, `${name} is declared`);
+  let depth = 0;
+  for (let i = source.indexOf("{", start); i < source.length; i += 1) {
+    if (source[i] === "{") {
+      depth += 1;
+    } else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(start, i + 1);
+      }
+    }
+  }
+  return assert.fail(`${name} is not closed`);
+}
+
+/** A stub `hass` whose `fetchWithAuth` records its arguments and answers `answer`. */
+function fetchingHass(answer: () => Response): {
+  hass: HomeAssistant;
+  calls: unknown[][];
+} {
+  const calls: unknown[][] = [];
+  const hass = {
+    language: "en",
+    connected: true,
+    config: { time_zone: "UTC" },
+    callWS: async <T>(): Promise<T> => null as T,
+    fetchWithAuth: async (...args: unknown[]): Promise<Response> => {
+      calls.push(args);
+      return answer();
+    },
+  } as unknown as HomeAssistant;
+  return { hass, calls };
+}
+
+test("SHARE_CATEGORIES equals the prompts.py CATEGORIES tuple, in order", () => {
+  const source = readFileSync(
+    new URL(
+      "../../custom_components/powerguesser/engine/learning/prompts.py",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const block = source.match(/^CATEGORIES:[^=]*=\s*\(([\s\S]*?)\)/m);
+  assert.ok(block, "CATEGORIES not found in prompts.py");
+  const python = [...block[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+  assert.equal(python.length, 15);
+  assert.deepEqual([...shareApi.SHARE_CATEGORIES], python);
+});
+
+test("the Share websocket wrappers send exactly their documented messages", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.getShareState(hass);
+  await shareApi.startShareBuild(hass);
+  await shareApi.setShareConsent(hass, true);
+  await shareApi.setShareCategory(hass, {
+    kind: "candidate",
+    id: "sig-1",
+    category: "kettle",
+    expect: TOKEN,
+  });
+  assert.deepEqual(messages, [
+    { type: "powerguesser/share/state" },
+    { type: "powerguesser/share/build" },
+    { type: "powerguesser/share/set_consent", window: true },
+    {
+      type: "powerguesser/share/set_category",
+      kind: "candidate",
+      target_id: "sig-1",
+      category: "kettle",
+      expect: TOKEN,
+    },
+  ]);
+});
+
+test("uploadConsent sends exactly the five documented keys, with a null host sent as null (UPL-01, D-07)", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.uploadConsent(hass, {
+    consent_text_version: 1,
+    schema_version: 1,
+    host: "collect.example.test",
+  });
+  // A null host (an invalid server-side override) typechecks and is sent as null,
+  // so the server refuses it as consent_mismatch itself.
+  await shareApi.uploadConsent(hass, {
+    consent_text_version: 1,
+    schema_version: 1,
+    host: null,
+  });
+  assert.deepEqual(messages, [
+    {
+      type: "powerguesser/share/upload_consent",
+      occupants: true,
+      consent_text_version: 1,
+      schema_version: 1,
+      host: "collect.example.test",
+    },
+    {
+      type: "powerguesser/share/upload_consent",
+      occupants: true,
+      consent_text_version: 1,
+      schema_version: 1,
+      host: null,
+    },
+  ]);
+  for (const message of messages) {
+    assert.deepEqual(
+      Object.keys(message).sort(),
+      ["consent_text_version", "host", "occupants", "schema_version", "type"],
+      "no key beyond the five; never the reserved id key",
+    );
+  }
+});
+
+test("uploadConsent answers a typed refusal as a value, not a rejection (like startShareBuild)", async () => {
+  const refused = {
+    ok: false,
+    refused: { code: "consent_mismatch", details: {} },
+  };
+  const hass = {
+    language: "en",
+    connected: true,
+    config: { time_zone: "UTC" },
+    callWS: async <T>(): Promise<T> => refused as T,
+  } as unknown as HomeAssistant;
+  const result = await shareApi.uploadConsent(hass, {
+    consent_text_version: 1,
+    schema_version: 1,
+    host: null,
+  });
+  assert.deepEqual(result, refused);
+  assert.equal(result.ok, false);
+  assert.ok(
+    apiSource().includes("host: string | null;"),
+    "the host fact is string | null (an invalid override has no host)",
+  );
+});
+
+test("uploadRevoke sends only the type key and answers a typed refusal as a value (UPL-03, D-04)", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.uploadRevoke(hass);
+  assert.deepEqual(messages, [{ type: "powerguesser/share/upload_revoke" }]);
+  assert.deepEqual(
+    Object.keys(messages[0]!),
+    ["type"],
+    "the revoke carries no fact: nothing to echo, nothing to mismatch",
+  );
+  const refused = {
+    ok: false,
+    refused: { code: "invalid_request", details: {} },
+  };
+  const refusing = {
+    language: "en",
+    connected: true,
+    config: { time_zone: "UTC" },
+    callWS: async <T>(): Promise<T> => refused as T,
+  } as unknown as HomeAssistant;
+  const result = await shareApi.uploadRevoke(refusing);
+  assert.deepEqual(result, refused);
+  assert.equal(result.ok, false);
+});
+
+test("uploadNow sends exactly {type, build_id}, never a key named id, and answers a typed refusal as a value (UPL-01, T-17-28)", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.uploadNow(hass, SHARE_ID);
+  assert.deepEqual(messages, [
+    { type: "powerguesser/share/upload_now", build_id: SHARE_ID },
+  ]);
+  assert.deepEqual(
+    Object.keys(messages[0]!).sort(),
+    ["build_id", "type"],
+    "the shown build id is the only fact; `id` is the reserved websocket message id",
+  );
+  const refused = {
+    ok: false,
+    refused: { code: "stale_build", details: {} },
+  };
+  const refusing = {
+    language: "en",
+    connected: true,
+    config: { time_zone: "UTC" },
+    callWS: async <T>(): Promise<T> => refused as T,
+  } as unknown as HomeAssistant;
+  const result = await shareApi.uploadNow(refusing, SHARE_ID);
+  assert.deepEqual(result, refused);
+  assert.equal(result.ok, false);
+});
+
+test("uploadSchedule sends exactly {type, enabled} as a boolean and answers a typed refusal as a value (UPL-02)", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.uploadSchedule(hass, true);
+  await shareApi.uploadSchedule(hass, false);
+  assert.deepEqual(messages, [
+    { type: "powerguesser/share/upload_schedule", enabled: true },
+    { type: "powerguesser/share/upload_schedule", enabled: false },
+  ]);
+  for (const message of messages) {
+    assert.deepEqual(Object.keys(message).sort(), ["enabled", "type"]);
+  }
+  const refused = {
+    ok: false,
+    refused: { code: "consent_required", details: {} },
+  };
+  const refusing = {
+    language: "en",
+    connected: true,
+    config: { time_zone: "UTC" },
+    callWS: async <T>(): Promise<T> => refused as T,
+  } as unknown as HomeAssistant;
+  const result = await shareApi.uploadSchedule(refusing, true);
+  assert.deepEqual(result, refused);
+});
+
+test("fetchShareFile composes the path from segments and passes the path alone (D-09, T-16-10)", async () => {
+  const source = apiSource();
+  // The path is composed from fixed segments plus the build id (RESEARCH Pattern 9);
+  // the whole literal never appears in the source.
+  assert.ok(
+    source.includes('"api", "powerguesser", "export"'),
+    "the export path is composed from segments",
+  );
+  assert.ok(
+    !source.includes("/api/powerguesser/export"),
+    "no literal export path in api.ts",
+  );
+  const { hass, calls } = fetchingHass(
+    () => new Response(new Blob([new Uint8Array([31, 139])]), { status: 200 }),
+  );
+  await shareApi.fetchShareFile(hass, SHARE_ID);
+  // Exactly one argument: the path. No query string, no token, no init.
+  assert.deepEqual(calls, [[`/api/powerguesser/export/${SHARE_ID}`]]);
+});
+
+test("fetchShareFile refuses a build id that is not 64 lowercase hex without a request (MR !39 round 2 #11)", async () => {
+  const bad = [
+    "",
+    SHARE_ID.toUpperCase(),
+    SHARE_ID.slice(1),
+    SHARE_ID + "0",
+    `../${SHARE_ID.slice(3)}`,
+    `${SHARE_ID.slice(0, 62)}/x`,
+    `${SHARE_ID}?a=1`,
+  ];
+  for (const id of bad) {
+    const { hass, calls } = fetchingHass(
+      () => new Response(new Blob([new Uint8Array([1])]), { status: 200 }),
+    );
+    const result = await shareApi.fetchShareFile(hass, id);
+    assert.deepEqual(result, { status: 404, blob: null, code: "not_found" }, id);
+    assert.deepEqual(calls, [], `no request for ${id}`);
+  }
+});
+
+test("fetchShareFile returns the blob on 200 and no code", async () => {
+  const bytes = new Uint8Array([31, 139, 8, 0]);
+  const { hass } = fetchingHass(
+    () => new Response(new Blob([bytes]), { status: 200 }),
+  );
+  const result = await shareApi.fetchShareFile(hass, SHARE_ID);
+  assert.equal(result.status, 200);
+  assert.equal(result.code, null);
+  assert.ok(result.blob instanceof Blob);
+  assert.equal(result.blob?.size, 4);
+});
+
+test("fetchShareFile returns the parsed code on 404 and 409, never a blob", async () => {
+  for (const [status, code] of [
+    [404, "not_found"],
+    [409, "export_corrupt"],
+  ] as const) {
+    const { hass } = fetchingHass(
+      () =>
+        new Response(JSON.stringify({ code }), {
+          status,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const result = await shareApi.fetchShareFile(hass, SHARE_ID);
+    assert.deepEqual(result, { status, blob: null, code });
+  }
+});
+
+test("fetchShareFile resolves a plain-text or HTML error body to code null and never rejects", async () => {
+  for (const [status, body] of [
+    [404, "Not Found"],
+    [409, "<html><body>conflict</body></html>"],
+    [404, ""],
+    [404, JSON.stringify({ code: 7 })],
+    [404, JSON.stringify(["not_found"])],
+  ] as const) {
+    const { hass } = fetchingHass(() => new Response(body, { status }));
+    const result = await shareApi.fetchShareFile(hass, SHARE_ID);
+    assert.deepEqual(result, { status, blob: null, code: null });
+  }
+  // 401 (not admin) and 500 carry a status, no blob and no code.
+  for (const status of [401, 500]) {
+    const { hass } = fetchingHass(
+      () => new Response(JSON.stringify({ code: "x" }), { status }),
+    );
+    const result = await shareApi.fetchShareFile(hass, SHARE_ID);
+    assert.deepEqual(result, { status, blob: null, code: null });
+  }
+});
+
+test("ShareJob.code is a required nullable member and ShareSection.counts is inline", () => {
+  const source = apiSource();
+  const job = interfaceBlock(source, "ShareJob");
+  assert.ok(/\bcode:\s*string \| null;/.test(job), "ShareJob.code: string | null");
+  assert.ok(!/\bcode\?\s*:/.test(job), "ShareJob.code is not optional");
+  const section = interfaceBlock(source, "ShareSection");
+  assert.ok(/\bcounts:\s*\{/.test(section), "ShareSection.counts is an inline type");
+  assert.ok(
+    !/export interface Share\w*Counts\b/.test(source),
+    "no separate exported counts interface",
+  );
+  // The HomeAssistant interface requires fetchWithAuth (HA frontend src/types.ts).
+  assert.ok(
+    /fetchWithAuth\(\s*path: string,\s*init\?: Record<string, unknown>\s*\): Promise<Response>/.test(
+      interfaceBlock(source, "HomeAssistant"),
+    ),
+    "HomeAssistant.fetchWithAuth is a required member",
+  );
 });

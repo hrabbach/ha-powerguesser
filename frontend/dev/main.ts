@@ -7,8 +7,22 @@
 // `window.__pgSurfaces`, `window.__pgAudit(cells?)` and `window.__pgRunAll(name)`,
 // which runs every scenario of a surface in this one page load and returns one
 // `__pgAudit` line per scenario.
-import { HELD, surfaces, type CellProbe, type ClickSpec } from "./fixtures.ts";
-import { allElements, nodeText, rowCheckReasons, runAudit } from "./audit.ts";
+import {
+  HELD,
+  surfaces,
+  type CellProbe,
+  type ClickSpec,
+  type ProbeParam,
+} from "./fixtures.ts";
+import { measureBackstops } from "./measure.ts";
+import {
+  allElements,
+  nodeText,
+  rowCheckReasons,
+  runAudit,
+  shareLayoutSnapshot,
+  type ShareLayoutSnapshot,
+} from "./audit.ts";
 import { clearCapture, clearDevices, clearResidual, clearTraces, session } from "../src/lib/store.ts";
 import { t, type Lang } from "../src/lib/i18n.ts";
 import type { HomeAssistant } from "../src/lib/api.ts";
@@ -74,6 +88,14 @@ const delayMs = Number(params.get("delay") ?? 25);
 const narrow = cfg[4] === "1" || params.get("narrow") === "1";
 const grey = cfg[5] === "1" || params.get("grey") === "1";
 const surfaceParam = cfg[6] ?? params.get("surface") ?? "";
+// Two optional parameters for looking at one state by eye (the audit never sets
+// them): `only` runs just the named scenario, so the page ends in its state, and
+// `scrollto` scrolls the first element with that tag name to the top afterwards.
+const onlyScenario = cfg[7] || params.get("only") || null;
+const scrollToTag = cfg[8] || params.get("scrollto") || null;
+// `measure` (cfg field 10) adds the numbers behind the Phase 17 backstop statements
+// to the report (dev/measure.ts); the audit never sets it.
+const measureFlag = cfg[9] === "measure";
 
 function applyTheme(vars: ThemeVars): void {
   const style = document.documentElement.style;
@@ -129,9 +151,97 @@ const hass: HomeAssistant = {
   language: lang,
   connected: true,
   config: { time_zone: tz },
-  callWS: <T,>(msg: Record<string, unknown>): Promise<T> =>
-    resolveAnswer(msg) as Promise<T>,
+  callWS: <T,>(msg: Record<string, unknown>): Promise<T> => {
+    // The evidence record keeps every message the panel sent (Plan 17-11: the
+    // upload audit checks the exact keys and values of each write).
+    pgState().calls.push({ ...msg });
+    return resolveAnswer(msg) as Promise<T>;
+  },
+  // The authenticated download answers from the active scenario's
+  // `fetchWithAuth` entry (a 200 with a Blob, a 404 {code: not_found}, a 409
+  // {code: export_corrupt}); a scenario with no entry gets the typed 404. The
+  // requested path is recorded so the audit can check it carries no query.
+  fetchWithAuth: (path: string): Promise<Response> => {
+    const handler = activeAnswers["fetchWithAuth"];
+    pgState().fetches.push(path);
+    return new Promise((resolve, reject) => {
+      window.setTimeout(() => {
+        try {
+          resolve(
+            typeof handler === "function"
+              ? (handler as (p: string) => Response)(path)
+              : new Response(JSON.stringify({ code: "not_found" }), {
+                  status: 404,
+                  headers: { "content-type": "application/json" },
+                }),
+          );
+        } catch (err) {
+          reject(err);
+        }
+      }, delayMs);
+    });
+  },
 };
+
+/** The audit's per-scenario evidence of what the page did (Share surface): the
+ *  paths fetched, the blob anchors clicked, the text a clipboard stub received,
+ *  the tab selected after each key press and the active scenario's name. */
+interface PgState {
+  scenario: string;
+  fetches: string[];
+  downloads: { download: string; href: string }[];
+  clipboardText: string | null;
+  keyLog: string[];
+  /** Every websocket message the panel sent in this scenario, in order. */
+  calls: Record<string, unknown>[];
+  /** The layout before and after each click of the scenario's steps. */
+  presses: { pressed: string | null; before: ShareLayoutSnapshot; after: ShareLayoutSnapshot }[];
+}
+
+function pgState(): PgState {
+  const holder = window as unknown as { __pgState?: PgState };
+  if (holder.__pgState === undefined) {
+    holder.__pgState = {
+      scenario: "",
+      fetches: [],
+      downloads: [],
+      clipboardText: null,
+      keyLog: [],
+      calls: [],
+      presses: [],
+    };
+  }
+  return holder.__pgState;
+}
+
+// A programmatic `a[download]` click (the panel's one blob save) is recorded and
+// cancelled, so the headless browser never writes a file while the audit still
+// sees the file name and the `blob:` href the panel chose.
+document.addEventListener(
+  "click",
+  (event) => {
+    const target = event.target;
+    if (target instanceof HTMLAnchorElement && target.hasAttribute("download")) {
+      pgState().downloads.push({
+        download: target.getAttribute("download") ?? "",
+        href: target.href,
+      });
+      event.preventDefault();
+    }
+  },
+  true,
+);
+
+/** A probe's parameters, with the language-formatted ones resolved. */
+function resolveParams(
+  params: Record<string, ProbeParam>,
+): Record<string, string | number> {
+  const out: Record<string, string | number> = {};
+  for (const [name, value] of Object.entries(params)) {
+    out[name] = typeof value === "function" ? value(lang) : value;
+  }
+  return out;
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
@@ -186,8 +296,67 @@ async function clickSpec(spec: ClickSpec): Promise<void> {
   if (!target) {
     throw new Error(`click target not found: <${spec.tag}> ${label ?? ""}`);
   }
-  clickable(target).click();
+  if (spec.inner !== undefined) {
+    // A control the default pick cannot reach (a native checkbox or select).
+    const inner = target.shadowRoot?.querySelector(spec.inner) as HTMLElement | null | undefined;
+    if (!inner) {
+      throw new Error(`inner target not found: <${spec.tag}> ${spec.inner}`);
+    }
+    if (spec.value !== undefined) {
+      (inner as HTMLSelectElement).value = spec.value;
+      inner.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    } else {
+      inner.click();
+    }
+  } else if (spec.press !== undefined) {
+    const key = spec.press;
+    const el = clickable(target);
+    for (const type of ["keydown", "keyup"]) {
+      el.dispatchEvent(
+        new KeyboardEvent(type, { key, bubbles: true, composed: true, cancelable: true }),
+      );
+    }
+  } else {
+    clickable(target).click();
+  }
   await delay(delayMs + 60);
+  if (spec.press !== undefined) {
+    // Which tab the strip selected after the key (roving tabindex, UI-SPEC 60).
+    const selected = allElements().find(
+      (el) => el.getAttribute("role") === "tab" && el.getAttribute("aria-selected") === "true",
+    );
+    pgState().keyLog.push((selected?.id ?? "").replace(/^tab-/, ""));
+  }
+}
+
+/** The card 6 control a step presses, by the name `shareLayoutSnapshot` uses. */
+function pressedKey(spec: ClickSpec): string | null {
+  if (spec.inner === "input.tick") {
+    return "tick";
+  }
+  if (spec.inner === "input.schedule") {
+    return "schedule";
+  }
+  if (spec.tag === "pg-button") {
+    if (spec.key === "share.upload.now.cta") {
+      return "now";
+    }
+    if (spec.key === "share.upload.withdraw.cta") {
+      return "withdraw";
+    }
+    if (spec.key === "share.upload.consent.cta" || spec.key === "share.upload.reconsent.cta") {
+      return "give";
+    }
+  }
+  return null;
+}
+
+/** A scenario step: the click, with the Share layout recorded just before and
+ *  after it, so the audit can tell what moved at the press. */
+async function pressStep(spec: ClickSpec): Promise<void> {
+  const before = shareLayoutSnapshot();
+  await clickSpec(spec);
+  pgState().presses.push({ pressed: pressedKey(spec), before, after: shareLayoutSnapshot() });
 }
 
 declare global {
@@ -286,7 +455,9 @@ window.__pgAudit = (cells?: Record<string, CellProbe>): string => {
   const resolved: Record<string, string> = {};
   for (const [cell, spec] of Object.entries(cells ?? activeCells)) {
     resolved[cell] =
-      typeof spec === "string" ? t(lang, spec) : t(lang, spec.key, spec.params);
+      typeof spec === "string"
+        ? t(lang, spec)
+        : t(lang, spec.key, resolveParams(spec.params));
   }
   const outcome = runAudit(resolved);
   // The plan 11-08 row checks (UI-SPEC Verification Matrix rows 15, 19, 20, 21, 25).
@@ -305,9 +476,23 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
   }
   const lines: string[] = [];
   for (const scenario of surface.scenarios) {
+    if (onlyScenario !== null && scenario.name !== onlyScenario) {
+      continue;
+    }
     activeAnswers = scenario.answers();
     activeCells = scenario.cells;
     scenarioName = scenario.name;
+    // A fresh evidence record per scenario; a clipboard stub of an earlier
+    // scenario is removed so the platform's own `navigator.clipboard` is back.
+    const state = pgState();
+    state.scenario = scenario.name;
+    state.fetches = [];
+    state.downloads = [];
+    state.clipboardText = null;
+    state.keyLog = [];
+    state.calls = [];
+    state.presses = [];
+    Reflect.deleteProperty(navigator, "clipboard");
     // An offline scenario mounts with hass.connected false, so the panel's write
     // controls render aria-disabled (UI-SPEC Banners Offline).
     hass.connected = scenario.offline !== true;
@@ -322,9 +507,9 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
     }
     await delay(delayMs + 60);
     for (const click of scenario.steps ?? []) {
-      await clickSpec(click);
+      await pressStep(click);
     }
-    await delay(delayMs + 120);
+    await delay(delayMs + 120 + (scenario.settle ?? 0));
     lines.push(window.__pgAudit());
   }
   return lines;
@@ -344,10 +529,19 @@ if (surfaceParam && surfaceParam in surfaces) {
       await fetch("/report", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ surface: surfaceParam, lines }),
+        body: JSON.stringify({
+        surface: surfaceParam,
+        lines,
+        measure: measureFlag ? measureBackstops() : undefined,
+      }),
       });
     } catch {
       /* the driver falls back to the node-side timeout */
+    }
+    if (scrollToTag !== null) {
+      allElements()
+        .find((el) => el.tagName === scrollToTag.toUpperCase())
+        ?.scrollIntoView({ block: "start" });
     }
     document.title = "pg-audit-done";
   })();

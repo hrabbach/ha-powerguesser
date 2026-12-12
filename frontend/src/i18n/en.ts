@@ -265,6 +265,7 @@ export const en = {
   "tab.review": "Review",
   "tab.capture": "Capture",
   "tab.devices": "Devices",
+  "tab.share": "Share",
   "nav.refresh_tab": "Refresh this view",
   "nav.back_devices": "Back to devices",
   "nav.back_compare": "Back to {name}",
@@ -738,6 +739,409 @@ export const en = {
     "There was not enough data before and during the held-out days to check the refit. The device was not changed. Try again when more days are recorded.",
   "mrg.out.reason.unknown":
     "Merge not applied ({code}). The device was not changed.",
+
+  // --- Phase 15: history back-fill (BKF-01..05; D-08, D-10, D-11) ----------
+
+  "bkf.open": "Back-fill history\u2026",
+
+  "bkf.card.heading": "Back-filled history",
+  "bkf.card.heading_job": "History back-fill",
+  "bkf.card.range": "Range",
+  "bkf.card.written": "Written",
+  "bkf.card.total": "Energy added",
+  "bkf.kwh": "{kwh} kWh",
+  "bkf.chip.stale": "Stale",
+  "bkf.chip.unverified": "Not verified",
+  "bkf.card.stale_note":
+    "The device's parameters changed after this back-fill. Run it again to replace the range with what the current version would have counted.",
+  "bkf.card.unverified_note":
+    "Writing this back-fill was interrupted. Remove it, then run it again.",
+  "bkf.card.entity_missing":
+    "The device's energy sensor is missing, so this back-fill cannot be changed now. It stays recorded until the sensor returns.",
+  "bkf.card.rerun": "Run again\u2026",
+  "bkf.card.remove": "Remove back-filled history\u2026",
+  "bkf.card.ready": "A back-fill preview is ready: {kwh} kWh over {days} days.",
+  "bkf.card.review": "Review back-fill\u2026",
+  "bkf.card.failed":
+    "The back-fill preview failed. Try again; if it keeps failing, check the Home Assistant log.",
+  "bkf.card.cancelled": "The back-fill preview was cancelled.",
+  "bkf.card.retry": "Try again",
+
+  "bkf.progress.label": "Replaying detection over the buffer",
+  "bkf.progress.day": "Day {i} of {n}",
+  "bkf.progress.starting": "Starting\u2026",
+  "bkf.job.cancel": "Cancel back-fill",
+  "bkf.job.cancelling": "Cancelling\u2026",
+
+  "bkf.dlg.title": "Back-fill history for \u201C{name}\u201D",
+  "bkf.dlg.running_body":
+    "PowerGuesser replays live detection over the buffered history, one day at a time. You can close this dialog; the preview keeps running and appears on the device.",
+  "bkf.dlg.total": "Energy to add",
+  "bkf.dlg.days": "Days covered",
+  "bkf.dlg.skipped": "Hours skipped (gaps)",
+  "bkf.dlg.range": "Range",
+  "bkf.dlg.coverage":
+    "An hour gets a value only when at least {pct} % of its samples are present; other hours get no value, never zero.",
+  "bkf.dlg.validation": "Validation",
+  "bkf.dlg.estimate":
+    "This device is not validated by a plug measurement. The back-filled energy is an estimate.",
+  "bkf.dlg.ack": "I understand that the back-filled energy is an estimate.",
+  "bkf.dlg.plug":
+    "A plug already meters this load ({plugs}). Its power is subtracted before detection, so the back-fill can count less than the device used.",
+  "bkf.dlg.plug_parent":
+    "The plug sits under a parent meter in the Energy dashboard. Check that the parent does not count this energy a second time.",
+  "bkf.dlg.dismissals":
+    "Dismissals do not change this; it reflects what live detection would have counted.",
+  "bkf.dlg.replace":
+    "Running back-fill again replaces this range. The live sensor and its energy counter do not change.",
+  "bkf.dlg.replace_existing": "Writing replaces the back-fill written on {when}.",
+  "bkf.dlg.days_show": "Show values per day ({n})",
+  "bkf.dlg.days_hide": "Hide values per day",
+  "bkf.dlg.col_date": "Day",
+  "bkf.dlg.col_kwh": "Energy (kWh)",
+  "bkf.dlg.col_coverage": "Coverage",
+  "bkf.dlg.col_gaps": "Gaps",
+  "bkf.dlg.no_data": "No data",
+  "bkf.dlg.gap_hours": "{n} h skipped",
+  "bkf.dlg.no_gaps": "None",
+  "bkf.dlg.empty":
+    "No hour in the buffer has enough samples, so there is nothing to write.",
+  "bkf.dlg.close": "Close",
+  "bkf.dlg.write": "Write back-filled history",
+  "bkf.dlg.writing": "Writing\u2026",
+
+  "bkf.rm.title": "Remove the back-filled history of \u201C{name}\u201D?",
+  "bkf.rm.body":
+    "This removes {kwh} kWh of back-filled history from {from} to {to}. Live history, the sensor and its energy counter stay as they are.",
+  "bkf.rm.cancel": "Keep history",
+  "bkf.rm.cta": "Remove history",
+  "bkf.rm.pending": "Removing\u2026",
+
+  "toast.bkf_written": "Back-filled history written for \u201C{name}\u201D.",
+  "toast.bkf_removed": "Back-filled history removed for \u201C{name}\u201D.",
+  "toast.bkf_cancelled": "Back-fill preview cancelled.",
+  "banner.bkf_stale":
+    "The back-fill preview no longer matches the device. Run the back-fill again.",
+  "banner.bkf_remove_stale":
+    "This back-fill changed. Reload the device to see its current state.",
+  "banner.bkf_reload": "Reload device",
+
+  "bkf.refused.busy":
+    "Another PowerGuesser job is running. Try again when it has finished.",
+  "bkf.refused.not_confirmed": "Only a confirmed device can be back-filled.",
+  "bkf.refused.model_unavailable":
+    "Live detection does not use this device's model right now (for example after a sample-interval change), so there is nothing to replay.",
+  "bkf.refused.entity_missing": "The device's energy sensor is missing.",
+  "bkf.refused.not_recorded":
+    "The recorder does not record this device's energy sensor, so its history cannot be written.",
+  "bkf.refused.no_live_history":
+    "The device has no recorded live hour of energy statistics yet. Wait until its first live hour is recorded, then try again.",
+  "bkf.refused.already_covered":
+    "Live history already reaches back to the start of the buffered data, so there is nothing to back-fill.",
+  "bkf.refused.acknowledge_required":
+    "Confirm that the back-filled energy is an estimate.",
+  "bkf.refused.preview_required":
+    "Run the preview first; only a previewed result is written.",
+  "bkf.refused.nothing_to_write":
+    "There is nothing to write: no hour has enough samples.",
+  "bkf.refused.unit_unsupported":
+    "The energy sensor uses a unit PowerGuesser cannot convert.",
+  "bkf.refused.verify_failed":
+    "The recorder did not confirm the change. Nothing more was written; check the Home Assistant log.",
+  "bkf.refused.worker_failed":
+    "The replay failed. Try again; if it keeps failing, check the Home Assistant log.",
+  "bkf.refused.invalid_request": "The request was not valid.",
+
+  // Phase 16: Share tab (UI-SPEC Copywriting Contract, full string table).
+  // No string here describes the file with the word the copy rule bans
+  // (test/i18n.test.ts pins it).
+  "share.heading": "Share a profile",
+  "share.intro":
+    "This page shows exactly what a shareable profile file contains. You can save it on this device or, if you choose, upload it to the PowerGuesser project. Nothing is sent unless you turn on uploading further down this page.",
+  "share.included.heading": "What the file contains",
+  "share.included.sig":
+    "Signatures and fingerprints of devices and candidates, with one category each",
+  "share.included.traces":
+    "Power traces and captures, with times relative to the start of each run",
+  "share.included.validation": "Validation results",
+  "share.included.hour":
+    "The local hour of day (0 to 23) at which each run started",
+  "share.included.phase":
+    "For each device and candidate, the electrical phase (L1, L2 or L3) its load mostly sits on and how each of its power states splits across the three phases, when per-phase power is configured",
+  "share.included.window":
+    "Only if you turn it on below: a window of whole-house and unexplained power",
+  "share.excluded":
+    "Never in the file: names, entity IDs, location, time zone, dates, and your solar, grid or battery series.",
+
+  "share.consent.heading": "Power window",
+  "share.consent.label":
+    "Include a window of whole-house and unexplained power, as means of at least 5 minutes",
+  "share.consent.body":
+    "Off by default. When on, the file also contains one stretch of your whole-house power and the part PowerGuesser cannot explain, as means of at least 5 minutes with times relative to the start of the stretch. Daily patterns, such as when the house is empty or when the sun rises, can still be seen in the values. This setting is saved at once and makes the preview out of date.",
+  "share.consent.saving": "Saving…",
+  "toast.share_consent_on":
+    "Power window turned on. Rebuild the preview to include it.",
+  "toast.share_consent_off":
+    "Power window turned off. Rebuild the preview to update it.",
+
+  "share.cat.heading": "Categories",
+  "share.cat.body":
+    "Each device and candidate in the file carries one category and nothing else that identifies it. Names are shown on this page only and are never in the file.",
+  "share.cat.summary": "{auto} suggested automatically, {user} set by you",
+  "share.cat.unknown.one":
+    "1 entry has no category yet. Choose one below, or leave it as Unknown.",
+  "share.cat.unknown.other":
+    "{n} entries have no category yet. Choose one below, or leave them as Unknown.",
+  "share.kind.device": "Device",
+  "share.kind.candidate": "Candidate",
+  "share.catsrc.llm": "Suggested automatically",
+  "share.catsrc.user": "Set by you",
+  "share.cat.select_aria": "Category for {name}",
+  "share.cat.confirm": "Confirm",
+  "share.cat.confirm_aria": "Confirm category {category} for {name}",
+  "share.cat.saving": "Saving…",
+  "toast.share_category":
+    "Category for “{name}” set to {category}. Rebuild the preview to include it.",
+
+  // The 15 category codes, in the order of engine/learning/prompts.py CATEGORIES.
+  "share.category.oven": "Oven",
+  "share.category.hob": "Hob",
+  "share.category.kettle": "Kettle",
+  "share.category.dryer": "Dryer",
+  "share.category.water_heater": "Water heater",
+  "share.category.dishwasher": "Dishwasher",
+  "share.category.washer": "Washing machine",
+  "share.category.ev_charger": "EV charger",
+  "share.category.heat_pump": "Heat pump",
+  "share.category.aircon": "Air conditioner",
+  "share.category.heater": "Heater",
+  "share.category.other_resistive": "Other resistive load",
+  "share.category.other_motor": "Other motor load",
+  "share.category.other": "Other",
+  "share.category.unknown": "Unknown",
+  "share.category.unrecognised": "Unrecognised ({code})",
+
+  "share.preview.heading": "File preview",
+  "share.preview.body":
+    "Build the preview to see what the file contains, how large each part is and its SHA-256. It is built in the background at low priority.",
+  "share.build.cta": "Build preview",
+  "share.build.rebuild": "Rebuild preview",
+  "share.build.pending": "Building preview…",
+  "share.build.status":
+    "Building the preview. This can take a while on small hardware.",
+  "share.build.done": "Preview ready.",
+  "toast.share_built": "Preview ready: {size}.",
+
+  "share.table.heading": "Contents",
+  "share.col.section": "Section",
+  "share.col.count": "Entries",
+  "share.col.size": "Size",
+  "share.sec.signatures": "Signatures and fingerprints",
+  "share.sec.traces": "Traces and captures",
+  "share.sec.validation": "Validation results",
+  "share.sec.window": "Power window",
+  "share.sec.unknown": "Other section ({id})",
+  "share.count.devices.one": "1 device",
+  "share.count.devices.other": "{n} devices",
+  "share.count.candidates.one": "1 candidate",
+  "share.count.candidates.other": "{n} candidates",
+  "share.count.runs.one": "1 run",
+  "share.count.runs.other": "{n} runs",
+  "share.count.results.one": "1 result",
+  "share.count.results.other": "{n} results",
+  "share.count.values.one": "1 value",
+  "share.count.values.other": "{n} values",
+  "share.size_note": "Section sizes are before compression.",
+  "share.hour_notice":
+    "Each run in the file carries the local hour of day (0 to 23) at which it started, and each device and candidate carries how its runs spread over the 24 hours and the 7 weekdays. There are no dates, no weekday per run and no time zone. This time pattern helps the model learn when devices are used, and it makes the file easier to link to a household.",
+  "share.window_note":
+    "The power window uses times relative to its own start. Daily patterns can still be read from the values.",
+  "share.total": "File size (compressed)",
+  "share.total_value": "{size} (limit {limit})",
+  "share.sha": "SHA-256",
+  "share.sha.copy": "Copy SHA-256",
+  "toast.share_sha_copied": "SHA-256 copied.",
+  "toast.share_sha_copy_failed":
+    "Could not copy. The SHA-256 is selected; copy it manually.",
+
+  "share.stale.title": "Preview out of date",
+  "share.stale.consent":
+    "The power window setting changed since this preview was built. Rebuild to see the file it would produce.",
+  "share.stale.category":
+    "A category changed since this preview was built. Rebuild to see the file it would produce.",
+  "share.stale.data":
+    "The profile changed since this preview was built. Rebuild to see the current file.",
+  "share.stale.expired":
+    "This preview is no longer stored on this device. Rebuild to create it again.",
+  "share.stale.unknown": "This preview is out of date ({code}). Rebuild it.",
+  "share.stale.figures": "The figures above are from the last build.",
+
+  "share.dl.cta": "Download file",
+  "share.dl.pending": "Preparing download…",
+  "share.dl.note": "Saves {file} on this device. Downloading sends nothing.",
+  "share.dl.reason.none": "Build a preview first.",
+  "share.dl.reason.building": "Wait until the preview is built.",
+  "share.dl.reason.stale": "Rebuild the preview first.",
+  "toast.share_downloaded": "Download started: {file}",
+
+  "share.empty.heading": "Nothing to share yet",
+  "share.empty.body":
+    "A profile needs at least one learned candidate or confirmed device. Run learning or confirm a candidate, then come back.",
+  "share.error.heading": "Could not load the share page",
+  "share.error.body":
+    "The page could not be read from Home Assistant. Check the connection and try again.",
+  "share.forbidden.body": "Only administrators can share a profile.",
+
+  "banner.share_already_running":
+    "Another PowerGuesser job is running. Try again when it has finished.",
+  "banner.share_too_large":
+    "The profile is larger than the {limit} limit, so no file was built. Nothing was cut to make it fit.",
+  "banner.share_empty": "There is nothing to share yet.",
+  "banner.share_failed":
+    "Building the preview failed ({code}). Try again; the Home Assistant log has details.",
+  "banner.share_corrupt":
+    "The file did not match the preview and was not saved. Rebuild the preview.",
+  "banner.share_conflict":
+    "A device or candidate changed while you were editing. Reload, then try again.",
+  "banner.share_reload": "Reload",
+
+  // Phase 17: consent-gated upload (UI-SPEC Copywriting Contract, both string
+  // tables). The legal-facing wording (the share.priv.* values, the occupants
+  // tick, the withdraw note, the consent toasts) is a research draft for the
+  // owner's self-review; a change of substance bumps CONSENT_TEXT_VERSION in
+  // lib/privacy-facts.ts and in const.py together (D-06). Placeholders: {host},
+  // {name}, {address}, {mailbox}, {country}, {sha}, {size}, {when}, {code} are
+  // text-bound values; no string calls the file anonymous.
+  "share.priv.heading": "How your data is used",
+  "share.priv.lead":
+    "Read this before you upload anything. It summarises what happens to the file; the full privacy document is linked below.",
+  "share.priv.controller.term": "Controller",
+  "share.priv.controller": "{name}, {address}. Contact: {mailbox}",
+  "share.priv.purpose.term": "Purpose",
+  "share.priv.purpose":
+    "Improving how PowerGuesser detects household devices, including training models. Nothing else.",
+  "share.priv.data.term": "What is sent",
+  "share.priv.data":
+    "The file shown in the preview above: signatures, traces and validation results, the local hour of day of each run, and how runs spread over the 24 hours and the 7 weekdays. It contains no names, dates or time zone. The time pattern makes the file easier to link to a household. If the power window is on, the file also contains that window. Each upload also carries, outside the file, a random sharing ID, the file's SHA-256 and the file format version.",
+  "share.priv.recipient.term": "Recipient",
+  "share.priv.recipient":
+    "The PowerGuesser collection server at {host}, run by the controller. Files are stored privately and are never published raw.",
+  "share.priv.country.term": "Hosted in",
+  "share.priv.country": "{country} (European Union)",
+  "share.priv.conn.term": "Connection data",
+  "share.priv.conn":
+    "The collection server application logs no IP addresses. The reverse proxy in front of it keeps IP addresses for at most 5 days to prevent abuse, then deletes them automatically.",
+  "share.priv.retention.term": "Retention",
+  "share.priv.retention":
+    "Each file is deleted automatically 24 months after it was received. Models already trained from it are not affected.",
+  "share.priv.rights.term": "Your rights",
+  "share.priv.rights":
+    "You can withdraw consent at any time on this page. You may ask the controller for information, and you may complain to a data protection authority.",
+  "share.priv.deletion.term": "Removal on request",
+  "share.priv.deletion":
+    "Files cannot be deleted from this panel. You can ask for their removal by email to {mailbox}, quoting the first 8 characters of your sharing ID. Once consent is withdrawn this device no longer shows the ID, so note it before you withdraw if you may want that. Without a request, files are kept until they expire.",
+  "share.priv.basis.term": "Legal basis",
+  "share.priv.basis": "Your consent (Art. 6(1)(a) GDPR).",
+  "share.priv.link":
+    "Read the full privacy document (opens in a new tab)",
+  "share.upload.heading": "Upload to the PowerGuesser project",
+  "share.upload.off.body":
+    "Uploading is off. Nothing leaves this device unless you give consent below.",
+  "share.upload.dest": "Files are sent to {host} over HTTPS and nowhere else.",
+  "share.upload.scope.on":
+    "The file includes the power window (turned on above).",
+  "share.upload.scope.off":
+    "The file does not include the power window (turned off above).",
+  "share.upload.tick":
+    "I am entitled to share this household's data, and other occupants are informed.",
+  "share.upload.consent.cta": "Give consent",
+  "share.upload.reconsent.cta": "Give consent again",
+  "share.upload.consent.reason": "Tick the box above first.",
+  "share.upload.saving": "Saving…",
+  "share.upload.withdraw.cta": "Withdraw consent",
+  "share.upload.withdraw.note":
+    "Stops all uploads and removes your sharing ID from this device. Files already received are kept until they expire, unless you ask for their removal by email; note the first 8 characters of your sharing ID first if you may want that.",
+  "share.upload.renew.title": "Uploads are paused",
+  "share.upload.renew.body":
+    "What you agreed to no longer matches what would be sent. Nothing is sent until you consent again.",
+  "share.upload.renew.endpoint":
+    "The collection server address changed. It is now {host}.",
+  "share.upload.renew.schema": "The file format changed.",
+  "share.upload.renew.text": "The data-use text changed. Read it above.",
+  "share.upload.renew.scope_on":
+    "The power window setting changed. Files would now include the power window.",
+  "share.upload.renew.scope_off":
+    "The power window setting changed. Files would no longer include the power window.",
+  "share.upload.renew.unknown":
+    "Something about the upload changed ({code}).",
+  "share.consent.upload_note":
+    "If uploading is on, changing this setting pauses uploads until you give consent again.",
+  "toast.share_consent_on_paused":
+    "Power window turned on. Uploads are paused until you give consent again.",
+  "toast.share_consent_off_paused":
+    "Power window turned off. Uploads are paused until you give consent again.",
+  "toast.upload_consented":
+    "Consent saved. Uploading is on. Nothing has been sent yet.",
+  "toast.upload_withdrawn":
+    "Consent withdrawn. No further uploads will be made. Files already received stay stored until they expire.",
+  "banner.upload_consent_mismatch":
+    "The consent text on this page is out of date, so no consent was saved. Reload the panel, read the text and give consent again.",
+  "share.upload.now.cta": "Upload profile now",
+  "share.upload.now.pending": "Uploading…",
+  "share.upload.now.note":
+    "Sends the file from the preview above to {host}. Its SHA-256 starts with {sha}.",
+  "share.upload.now.status": "Sending the file to {host}.",
+  "share.upload.reason.empty": "There is nothing to upload yet.",
+  "share.upload.reason.same":
+    "This exact file is already uploaded. Upload again after the profile changes.",
+  "share.upload.schedule.label": "Upload automatically every week",
+  "share.upload.schedule.body":
+    "Off by default. When on, PowerGuesser builds the file in the background once a week, at a fixed time that was chosen at random when you gave consent, and uploads it only if it changed since the last upload. A failed upload is tried again after 24 hours. After three failed attempts in a row, Home Assistant shows a message under Repairs. You can turn this off at any time.",
+  "toast.upload_schedule_on":
+    "Weekly upload turned on. The next upload is planned for {when}.",
+  "toast.upload_schedule_off":
+    "Weekly upload turned off. No upload is planned.",
+  "share.upload.status.heading": "Status",
+  "share.upload.status.state.term": "Uploading",
+  "share.upload.status.state.on": "On",
+  "share.upload.status.state.paused": "Paused until you give consent again",
+  "share.upload.status.attempt.term": "Last attempt",
+  "share.upload.status.attempt": "{when}: {outcome}",
+  "share.upload.status.never": "No upload yet",
+  "share.upload.status.last.term": "Last upload",
+  "share.upload.status.next.term": "Next upload",
+  "share.upload.status.next.none": "Not scheduled",
+  "share.upload.status.next.paused": "Paused",
+  "share.upload.status.failures.term": "Failed attempts in a row",
+  "share.upload.status.given.term": "Consent given",
+  "share.upload.status.scope.term": "Scope",
+  "share.upload.status.scope.on": "With the power window",
+  "share.upload.status.scope.off": "Without the power window",
+  "share.upload.status.host.term": "Collection server",
+  "share.upload.status.id.term": "Sharing ID (first 8 characters)",
+  "share.upload.status.id.hint":
+    "Quote these 8 characters to ask for removal of your files by email.",
+  "share.upload.outcome.ok": "Uploaded",
+  "share.upload.outcome.skipped_unchanged":
+    "Skipped, nothing changed since the last upload",
+  "share.upload.outcome.failed": "Failed ({code})",
+  "share.upload.outcome.deferred": "Collection server busy, will retry",
+  "share.upload.outcome.deferred_manual":
+    "Collection server busy, try again later",
+  "share.upload.outcome.unknown": "Unknown result ({code})",
+  "toast.upload_done": "Uploaded {size} to {host}.",
+  "toast.upload_deferred":
+    "The collection server is busy. Nothing was uploaded. Try again later.",
+  "banner.upload_failed":
+    "The upload failed ({code}). Nothing was changed on this device. Try again; the Home Assistant log has details.",
+  "banner.upload_rejected":
+    "The collection server did not accept the file ({code}). Nothing was stored. The Home Assistant log has details.",
+  "banner.upload_stale":
+    "The preview changed before it could be uploaded, so nothing was sent. Rebuild the preview and try again.",
+  "banner.upload_not_allowed":
+    "Nothing was sent: your upload consent changed. See the upload card for what to do.",
+  "banner.upload_busy":
+    "An upload is already running. Try again when it has finished.",
 } as const;
 
 export type StringKey = keyof typeof en;

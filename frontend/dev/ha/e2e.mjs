@@ -6,14 +6,25 @@
 //     node frontend/dev/ha/e2e.mjs check   # assert over the websocket (exits 1 on any failure)
 //     node frontend/dev/ha/e2e.mjs stale   # D-07 row 12: a tab open across a restart with a
 //                                          # second bundle hash (asserts the reload banner)
+//     node frontend/dev/ha/e2e.mjs reload  # plan 16-03: the update-banner reload on a bundle
+//                                          # change, recorded for the shipped Reload and for
+//                                          # location.replace with ha_cache_bust (records, does
+//                                          # not assert; exits 1 only on a harness fault)
+//     node frontend/dev/ha/e2e.mjs share   # plan 16-12: build a profile bundle, then prove the
+//                                          # authenticated download in the real frontend (hash,
+//                                          # headers, same-origin log, expired path); exits 1 on
+//                                          # any FAIL
 //     node frontend/dev/ha/e2e.mjs down    # remove the container and the config dir
 //
 // `stale` runs after `up`: it copies the integration into the git-ignored config
 // dir, restarts the container on the copy, opens the panel in gsd-browser and
 // rebuilds a second bundle hash into the copy while the tab stays open.
+// `reload` runs after `up` the same way, with three bundle hashes.
 //
 // Safety (T-11-32): the harness refuses every base URL except
-// http://127.0.0.1:8124 and only ever manages the container it named. No Home
+// http://127.0.0.1:8124 and only ever manages the container it named. The `reload`
+// verb alone opens its browser on http://localhost:8124 (loopback, owner-approved,
+// plan 16-03) because HA registers its service worker only there or on https. No Home
 // Assistant MCP tool is used. Node built-ins only: fetch, WebSocket, child_process.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -32,6 +43,13 @@ const IMAGE = "ghcr.io/home-assistant/home-assistant:2026.11.1";
 const HOST = "127.0.0.1";
 const PORT = 8124;
 const BASE = `http://${HOST}:${PORT}`;
+// The browser origin of the `reload` verb only (plan 16-03, owner-approved loopback
+// extension): HA's frontend registers its service worker only on https or on the
+// hostname "localhost", so the `reload` browser must open http://localhost:8124 to
+// exercise the service-worker path. Still loopback-only (the container port stays
+// bound to 127.0.0.1) and used for nothing but browser navigation and the token's
+// hassUrl; every harness HTTP/WebSocket call and the base-URL assertion keep BASE.
+const BROWSER_BASE = `http://localhost:${PORT}`;
 const WS_URL = `ws://${HOST}:${PORT}/api/websocket`;
 const STORAGE = resolve(CONFIG_DIR, ".storage");
 // The two stores a preview must never touch (T-11-28, SC3).
@@ -299,20 +317,35 @@ const PANEL_STATE_EXPR = `(function () {
     while (i !== nodes.length) {
       var el = nodes[i];
       if (el.tagName === 'POWERGUESSER-PANEL') { acc.panels = acc.panels + 1; }
+      if (el.tagName === 'BUTTON' && el.id === 'tab-share') { acc.shareTab = true; }
       if (el.shadowRoot) { walk(el.shadowRoot, acc); }
       i = i + 1;
     }
     if (root.textContent) { acc.text = acc.text + ' ' + root.textContent; }
   }
-  var acc = { panels: 0, text: '' };
+  var acc = { panels: 0, text: '', shareTab: false };
   walk(document.documentElement, acc);
   var modules = [];
+  var moduleEntries = [];
   var entries = performance.getEntriesByType('resource');
   var j = 0;
   while (j !== entries.length) {
-    if (entries[j].name.indexOf('powerguesser-panel.js') !== -1) { modules.push(entries[j].name); }
+    if (entries[j].name.indexOf('powerguesser-panel.js') !== -1) {
+      modules.push(entries[j].name);
+      moduleEntries.push({
+        name: entries[j].name,
+        transferSize: typeof entries[j].transferSize === 'number' ? entries[j].transferSize : null,
+        deliveryType: typeof entries[j].deliveryType === 'string' ? entries[j].deliveryType : null
+      });
+    }
     j = j + 1;
   }
+  var sw = null;
+  try {
+    sw = 'serviceWorker' in navigator
+      ? (navigator.serviceWorker.controller ? navigator.serviceWorker.controller.scriptURL : null)
+      : 'unsupported';
+  } catch (e) { sw = 'error'; }
   return {
     href: location.href,
     path: location.pathname,
@@ -321,8 +354,11 @@ const PANEL_STATE_EXPR = `(function () {
     panels: acc.panels,
     banner: acc.text.indexOf('Reload page') !== -1 && acc.text.indexOf('was updated') !== -1,
     content: acc.panels !== 0 && acc.text.indexOf('Review') !== -1,
+    shareTab: acc.shareTab,
     textLen: acc.text.length,
-    modules: modules
+    modules: modules,
+    moduleEntries: moduleEntries,
+    controller: sw
   };
 })()`;
 
@@ -898,6 +934,22 @@ function fileHash12(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex").slice(0, 12);
 }
 
+/** Build the panel bundle into the stale copy and append `comment`, so every
+ *  call with a different comment yields a different hash from the same code.
+ *  Returns the new 12-hex hash; `label` only names the build in the error. */
+function buildBundleInto(label, comment) {
+  const build = spawnSync(
+    "node",
+    [resolve(REPO, "frontend/build.mjs"), `--outfile=${STALE_BUNDLE}`],
+    { cwd: resolve(REPO, "frontend"), encoding: "utf8" },
+  );
+  if (build.status !== 0) {
+    throw new Error(`build ${label} failed (${build.status}): ${build.stderr || build.stdout}`);
+  }
+  appendFileSync(STALE_BUNDLE, comment);
+  return fileHash12(STALE_BUNDLE);
+}
+
 /** The `?v=` of a module URL, or null when it carries none. */
 function moduleHash(url) {
   const i = url.indexOf("?v=");
@@ -916,14 +968,35 @@ function moduleHashes(state) {
   return out.sort();
 }
 
+/** Per panel module entry of a document: the URL, its `?v=`, the transfer size
+ *  and the delivery type the browser reports (`cache` for a cache hit, `""`
+ *  for the network, null where the browser does not report it). A transfer size
+ *  of 0 with a body is a cache hit too. 16-12 reuses this for its post-fix
+ *  evidence. */
+function moduleEvidence(state) {
+  return (state?.moduleEntries ?? []).map((entry) => ({
+    url: entry.name,
+    v: moduleHash(entry.name),
+    transferSize: entry.transferSize,
+    deliveryType: entry.deliveryType,
+  }));
+}
+
+/** True when any panel module entry of the document was served from a cache. */
+function servedFromCache(state) {
+  return moduleEvidence(state).some(
+    (entry) => entry.transferSize === 0 || entry.deliveryType === "cache",
+  );
+}
+
 /** The `hassTokens` shape home-assistant-js-websocket stores (interfaces):
  *  the frontend uses it when `hassUrl` equals protocol//host and refreshes only
  *  once `Date.now()` is past `expires`. */
-function hassTokensExpr(token) {
+function hassTokensExpr(token, base = BASE) {
   return `(function () {
     var tokens = {
-      hassUrl: '${BASE}',
-      clientId: '${BASE}/',
+      hassUrl: '${base}',
+      clientId: '${base}/',
       expires: Date.now() + 1e11,
       refresh_token: '',
       access_token: ${JSON.stringify(token)},
@@ -1110,16 +1183,10 @@ async function runStale(token) {
 
   // ---- build B: a different hash, the same code -----------------------------
   console.log("stale: building B into the copy");
-  const build = spawnSync(
-    "node",
-    [resolve(REPO, "frontend/build.mjs"), `--outfile=${STALE_BUNDLE}`],
-    { cwd: resolve(REPO, "frontend"), encoding: "utf8" },
+  const hashB = buildBundleInto(
+    "B",
+    "\n// build B for the stale-bundle check (plan 12-03 Task 2)\n",
   );
-  if (build.status !== 0) {
-    throw new Error(`build B failed (${build.status}): ${build.stderr || build.stdout}`);
-  }
-  appendFileSync(STALE_BUNDLE, "\n// build B for the stale-bundle check (plan 12-03 Task 2)\n");
-  const hashB = fileHash12(STALE_BUNDLE);
   if (hashB === hashA) {
     throw new Error("build B is byte-identical to build A: the check would pass vacuously");
   }
@@ -1164,6 +1231,8 @@ async function runStale(token) {
     `stale: module entries before the click (information only, HA imports B by itself): ` +
       `${(beforeClick.modules ?? []).join(", ") || "none"}`,
   );
+  // Plan 16-12: the post-fix counterpart of 16-03's pre-fix EVIDENCE lines.
+  evidenceLine("stale before Reload (banner shown)", beforeClick, moduleEvidence(beforeClick));
 
   // ---- assertion 5: the button reloads into a fresh document on build B ----
   if (ok4) {
@@ -1180,6 +1249,11 @@ async function runStale(token) {
         120000,
       );
       const hashes = moduleHashes(after.state);
+      evidenceLine(
+        "stale after Reload (location.replace with ha_cache_bust)",
+        after.state,
+        moduleEvidence(after.state),
+      );
       const ok5 =
         after.state.marker === null &&
         hashes.length !== 0 &&
@@ -1216,8 +1290,735 @@ async function stale() {
 }
 
 // --------------------------------------------------------------------------
+// plan 16-03: the update-banner reload on a bundle change (pre-fix repro)
+// --------------------------------------------------------------------------
+/** Start a bounded wait for `navigator.serviceWorker.ready` inside the page. */
+const SW_WARM_START_EXPR = `(function () {
+  window.__pgSwWarm = 'pending';
+  if (!('serviceWorker' in navigator)) {
+    window.__pgSwWarm = 'unsupported';
+    return { started: false };
+  }
+  var timer = setTimeout(function () {
+    if (window.__pgSwWarm === 'pending') { window.__pgSwWarm = 'timeout'; }
+  }, 20000);
+  navigator.serviceWorker.ready.then(
+    function (reg) {
+      clearTimeout(timer);
+      window.__pgSwScope = reg.scope;
+      window.__pgSwScript = reg.active ? reg.active.scriptURL : null;
+      if (window.__pgSwWarm === 'pending') { window.__pgSwWarm = 'ready'; }
+    },
+    function () { clearTimeout(timer); window.__pgSwWarm = 'rejected'; }
+  );
+  return { started: true };
+})()`;
+
+const SW_WARM_READ_EXPR = `(function () {
+  return {
+    state: window.__pgSwWarm === undefined ? null : window.__pgSwWarm,
+    scope: window.__pgSwScope === undefined ? null : window.__pgSwScope,
+    script: window.__pgSwScript === undefined ? null : window.__pgSwScript
+  };
+})()`;
+
+/** arm (b): the CONTEXT fix shape tried from the harness. A navigation of the
+ *  current URL with `ha_cache_bust=<Date.now()>`; no panel change. */
+const REPLACE_BUST_EXPR = `(function () {
+  var url = new URL(location.href);
+  url.searchParams.set('ha_cache_bust', String(Date.now()));
+  location.replace(url.toString());
+  return { replaced: url.toString() };
+})()`;
+
+/** One EVIDENCE line: the module entries, the banner state and the controller. */
+function evidenceLine(label, state, modules) {
+  const record = {
+    marker: state.marker ?? null,
+    path: state.path ?? null,
+    panels: state.panels ?? null,
+    banner: state.banner ?? null,
+    content: state.content ?? null,
+    shareTab: state.shareTab ?? null,
+    controller: state.controller ?? null,
+    modules,
+  };
+  console.log(`EVIDENCE ${label}: ${JSON.stringify(record)}`);
+}
+
+/** After a navigation: wait for a new document with a rendered panel, then give
+ *  the panel a few seconds to load `powerguesser/info` so the banner state it
+ *  reports is the settled one. Never throws; the state read last is returned. */
+async function settledPanelState(timeoutMs = 120000) {
+  const after = await pollPanelState(
+    (s) => s.marker === null && s.panels !== 0 && (s.modules ?? []).length !== 0 && s.content === true,
+    timeoutMs,
+  );
+  if (!after.ok) {
+    return after.state;
+  }
+  await sleep(5000);
+  try {
+    return await panelState();
+  } catch {
+    return after.state;
+  }
+}
+
+/** Rebuild the bundle into the copy under a new hash and restart on it. */
+async function rebuildAndRestart(token, label, comment, seenHashes) {
+  console.log(`reload: building ${label} into the copy`);
+  const hash = buildBundleInto(label, comment);
+  if (seenHashes.includes(hash)) {
+    throw new Error(`build ${label} is byte-identical to an earlier build: the repro would be vacuous`);
+  }
+  console.log(`reload: build ${label} ${hash}; restarting while the tab stays open`);
+  stopContainer();
+  removeContainer();
+  startContainer(STALE_INTEGRATION_DIR);
+  if (!(await waitRestarted(token))) {
+    throw new Error(`the PowerGuesser entry did not load with build ${label}`);
+  }
+  const info = await readInfo(token);
+  if (info.bundle_hash !== hash) {
+    throw new Error(`the server reports ${info.bundle_hash} after build ${label}, not ${hash}`);
+  }
+  return hash;
+}
+
+/** The body of `reload`; returns 0 when every EVIDENCE line and the VERDICT line
+ *  were printed, throws on a harness fault (container, login, navigation). */
+async function runReload(token) {
+  const t0 = Date.now();
+
+  console.log("reload: copying the integration into the git-ignored config dir");
+  rmSync(STALE_COPY_DIR, { recursive: true, force: true });
+  mkdirSync(STALE_COPY_DIR, { recursive: true });
+  cpSync(resolve(REPO, "custom_components/powerguesser"), STALE_INTEGRATION_DIR, {
+    recursive: true,
+  });
+
+  console.log("reload: restarting on the copy (the bind mount is fixed at creation)");
+  stopContainer();
+  removeContainer();
+  startContainer(STALE_INTEGRATION_DIR);
+  if (!(await waitRestarted(token))) {
+    throw new Error("the PowerGuesser entry did not load on the copy");
+  }
+  const hashA = fileHash12(STALE_BUNDLE);
+  console.log(`reload: build A ${hashA} (the committed bundle in the copy)`);
+
+  // ---- the tab on build A, warmed up -----------------------------------------
+  await runBrowser(["navigate", `${BROWSER_BASE}/`, "--json"]);
+  await browserEval(hassTokensExpr(token, BROWSER_BASE));
+  await runBrowser(["navigate", `${BROWSER_BASE}${PANEL_PATH}`, "--json"]);
+  const first = await pollPanelState(
+    (s) => s.panels !== 0 && (s.modules ?? []).length !== 0,
+    120000,
+  );
+  if (!first.ok || !String(first.state.path ?? "").startsWith(PANEL_PATH)) {
+    throw new Error(
+      `harness: the tab is not on ${PANEL_PATH} (path ${first.state.path ?? first.state.error}, ` +
+        `panels ${first.state.panels ?? "?"}); the token login did not take`,
+    );
+  }
+  // Wait (bounded, 20 s, in the page) for an activated service worker, then do a
+  // full navigation away and back so the reloaded document is controlled.
+  await browserEval(SW_WARM_START_EXPR);
+  let warm = { state: "pending", scope: null, script: null };
+  const warmDeadline = Date.now() + 25000;
+  while (Date.now() < warmDeadline) {
+    warm = await browserEval(SW_WARM_READ_EXPR);
+    if (warm.state !== "pending") {
+      break;
+    }
+    await sleep(1000);
+  }
+  console.log(`reload: service worker warm-up ${JSON.stringify(warm)}`);
+  await runBrowser(["navigate", `${BROWSER_BASE}/`, "--json"]);
+  await runBrowser(["navigate", `${BROWSER_BASE}${PANEL_PATH}`, "--json"]);
+  const warmed = await pollPanelState(
+    (s) => s.panels !== 0 && (s.modules ?? []).length !== 0 && s.content === true,
+    120000,
+  );
+  if (!warmed.ok || !String(warmed.state.path ?? "").startsWith(PANEL_PATH)) {
+    throw new Error(
+      `harness: the tab did not come back to ${PANEL_PATH} after the warm-up navigation ` +
+        `(path ${warmed.state.path ?? warmed.state.error})`,
+    );
+  }
+  await browserEval(SET_MARKER_EXPR);
+  let stateA = await panelState();
+  if (stateA.controller === null && warm.state === "ready") {
+    // A service worker that registered on this visit controls only the next full
+    // navigation: reload once more so the tab is controlled (the long-lived condition).
+    console.log("reload: the service worker is active but not yet controlling; one more full navigation");
+    await runBrowser(["navigate", `${BROWSER_BASE}/`, "--json"]);
+    await runBrowser(["navigate", `${BROWSER_BASE}${PANEL_PATH}`, "--json"]);
+    const again = await pollPanelState(
+      (s) => s.panels !== 0 && (s.modules ?? []).length !== 0 && s.content === true,
+      120000,
+    );
+    if (!again.ok) {
+      throw new Error("harness: the tab did not come back after the second warm-up navigation");
+    }
+    await browserEval(SET_MARKER_EXPR);
+    stateA = await panelState();
+  }
+  const controlled = typeof stateA.controller === "string" && stateA.controller.includes("/");
+  console.log(
+    `reload: navigator.serviceWorker.controller after the warm-up: ${stateA.controller === null ? "null (the service-worker path is not exercised by this run)" : stateA.controller}`,
+  );
+  evidenceLine("A (bundle A, warmed)", stateA, moduleEvidence(stateA));
+
+  // ---- arm (a): the shipped Reload -------------------------------------------
+  const seen = [hashA];
+  const hashB = await rebuildAndRestart(
+    token,
+    "B",
+    "\n// build B for the reload repro (plan 16-03)\n",
+    seen,
+  );
+  seen.push(hashB);
+  const bannerB = await pollPanelState(
+    (s) => s.marker === "A" && String(s.path ?? "").startsWith(PANEL_PATH) && s.banner === true,
+    60000,
+  );
+  console.log(`reload: banner on the same document after build B: ${bannerB.ok}`);
+  evidenceLine("a before (banner shown, before the click)", bannerB.state, moduleEvidence(bannerB.state));
+  const clickedA = await browserEval(CLICK_RELOAD_EXPR);
+  console.log(`reload: arm (a) pressed Reload page: ${clickedA.clicked}`);
+  const afterA = await settledPanelState();
+  evidenceLine("a after (the shipped Reload)", afterA, moduleEvidence(afterA));
+
+  // ---- arm (b): location.replace with ha_cache_bust ---------------------------
+  await browserEval(SET_MARKER_EXPR);
+  const hashC = await rebuildAndRestart(
+    token,
+    "C",
+    "\n// build C for the reload repro (plan 16-03)\n",
+    seen,
+  );
+  seen.push(hashC);
+  const bannerC = await pollPanelState(
+    (s) => s.marker === "A" && String(s.path ?? "").startsWith(PANEL_PATH) && s.banner === true,
+    60000,
+  );
+  console.log(`reload: banner on the same document after build C: ${bannerC.ok}`);
+  evidenceLine("b before (banner shown, before the replace)", bannerC.state, moduleEvidence(bannerC.state));
+  const replaced = await browserEval(REPLACE_BUST_EXPR);
+  console.log(`reload: arm (b) navigated to ${replaced.replaced}`);
+  const afterB = await settledPanelState();
+  evidenceLine("b after (location.replace with ha_cache_bust)", afterB, moduleEvidence(afterB));
+
+  // ---- verdict ---------------------------------------------------------------
+  const hashesA = moduleHashes(afterA);
+  const hashesB = moduleHashes(afterB);
+  const reproduced =
+    hashesA.length === 0 || hashesA.some((h) => h !== hashB) || afterA.banner === true;
+  const replaceOk =
+    hashesB.length !== 0 &&
+    hashesB.every((h) => h === hashC) &&
+    afterB.banner === false &&
+    afterB.marker === null;
+  console.log(
+    `VERDICT reproduced=${reproduced} replace_mechanism_ok=${replaceOk} ` +
+      `a_after_from_cache=${servedFromCache(afterA)} b_after_from_cache=${servedFromCache(afterB)} ` +
+      `a_after_executes=${hashesA.join(",") || "none"} (server ${hashB}) ` +
+      `b_after_executes=${hashesB.join(",") || "none"} (server ${hashC}) ` +
+      `service_worker_controlled=${controlled} warmup=${warm.state}`,
+  );
+  console.log(`reload: wall time ${Math.round((Date.now() - t0) / 1000)} s`);
+  return 0;
+}
+
+async function reload() {
+  assertBaseUrl();
+  const token = readFileSync(TOKEN_FILE, "utf8").trim();
+  let failed = 1;
+  try {
+    failed = await runReload(token);
+  } finally {
+    await closeBrowserSession();
+  }
+  if (failed) {
+    process.exit(1);
+  }
+}
+
+// --------------------------------------------------------------------------
+// plan 16-12: the Share download in the real Home Assistant frontend
+// (UI-SPEC matrix 64, 73)
+// --------------------------------------------------------------------------
+/** The export path, composed from segments so the committed file carries no
+ *  path literal (ci/export_github.sh scans the exported tree). */
+function exportPath(buildId) {
+  return "/" + ["api", "powerguesser", "export", buildId].join("/");
+}
+
+/** A file of the container's export directory (the named volume at /config/powerguesser). */
+function containerExportFile(buildId, suffix) {
+  return "/" + ["config", "powerguesser", "export", `${buildId}${suffix}`].join("/");
+}
+
+/** The saved file's name (frontend/src/lib/share-view.ts exportFileName). */
+function exportFileName(buildId) {
+  return `powerguesser-profile-v1-${buildId.slice(0, 8)}.json.gz`;
+}
+
+/** Page-side helpers shared by the Share expressions. Plain ES5 text without
+ *  angle brackets, pipes or arrow functions: an expression travels on a command
+ *  line (see PANEL_STATE_EXPR). Everything pierces open shadow roots. */
+const SHARE_PAGE_HELPERS = `
+  function deepAll(root, out) {
+    var nodes = root.querySelectorAll('*');
+    var i = 0;
+    while (i !== nodes.length) {
+      out.push(nodes[i]);
+      if (nodes[i].shadowRoot) { deepAll(nodes[i].shadowRoot, out); }
+      i = i + 1;
+    }
+    return out;
+  }
+  function deepFind(test) {
+    var all = deepAll(document.documentElement, []);
+    var j = 0;
+    while (j !== all.length) {
+      if (test(all[j])) { return all[j]; }
+      j = j + 1;
+    }
+    return null;
+  }
+  function panelHost() {
+    return deepFind(function (el) { return el.tagName === 'POWERGUESSER-PANEL'; });
+  }
+  function buttonWithText(text) {
+    return deepFind(function (el) {
+      return el.tagName === 'BUTTON' && (el.textContent ? el.textContent : '').indexOf(text) !== -1;
+    });
+  }
+  function inShadow(el, selector) {
+    if (el === null) { return null; }
+    if (el.shadowRoot === null) { return null; }
+    return el.shadowRoot.querySelector(selector);
+  }
+  function deepActive() {
+    var a = document.activeElement;
+    var chain = [];
+    var text = null;
+    while (a) {
+      var label = a.tagName.toLowerCase();
+      if (a.id) { label = label + '#' + a.id; }
+      if (typeof a.className === 'string' && a.className !== '') {
+        label = label + '.' + a.className.split(' ').join('.');
+      }
+      chain.push(label);
+      text = (a.textContent ? a.textContent : '').trim().slice(0, 80);
+      if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; } else { a = null; }
+    }
+    return { chain: chain, text: text };
+  }
+`;
+
+/** What the Share tab shows: the SHA, the stale notice, the toast, the focus. */
+const SHARE_READ_EXPR = `(function () {
+  ${SHARE_PAGE_HELPERS}
+  var host = panelHost();
+  var card = deepFind(function (el) { return el.tagName === 'PG-SHARE-PREVIEW-CARD'; });
+  var shaEl = inShadow(card, '.sha');
+  var staleEl = inShadow(card, '#stale-notice');
+  var toastHost = deepFind(function (el) { return el.tagName === 'PG-TOAST'; });
+  var toastEl = inShadow(toastHost, '.text');
+  var download = buttonWithText('Download file');
+  return {
+    path: location.pathname,
+    origin: location.origin,
+    hostFound: host !== null,
+    hasFetchWithAuth: host !== null && !!host.hass && typeof host.hass.fetchWithAuth === 'function',
+    card: card !== null,
+    sha: shaEl === null ? null : (shaEl.textContent ? shaEl.textContent : '').replace(/[^0-9a-f]/g, ''),
+    staleNotice: staleEl === null ? null : (staleEl.textContent ? staleEl.textContent : ''),
+    toast: toastEl === null ? null : (toastEl.textContent ? toastEl.textContent : ''),
+    downloadFound: download !== null,
+    downloadDisabled: download !== null && download.getAttribute('aria-disabled') === 'true',
+    active: deepActive()
+  };
+})()`;
+
+const CLICK_SHARE_TAB_EXPR = `(function () {
+  ${SHARE_PAGE_HELPERS}
+  var tab = deepFind(function (el) { return el.tagName === 'BUTTON' && el.id === 'tab-share'; });
+  if (tab === null) { return { clicked: false }; }
+  tab.click();
+  return { clicked: true };
+})()`;
+
+/** Press the button whose label contains `label` (pg-button swallows a click
+ *  while aria-disabled, so a disabled press is reported, not hidden). */
+function clickButtonExpr(label) {
+  return `(function () {
+  ${SHARE_PAGE_HELPERS}
+  var button = buttonWithText(${JSON.stringify(label)});
+  if (button === null) { return { clicked: false, disabled: null }; }
+  var disabled = button.getAttribute('aria-disabled') === 'true';
+  button.click();
+  return { clicked: true, disabled: disabled };
+})()`;
+}
+
+const CLEAR_RESOURCES_EXPR = `(function () {
+  performance.clearResourceTimings();
+  return { cleared: performance.getEntriesByType('resource').length === 0 };
+})()`;
+
+const SHARE_RESOURCES_EXPR = `(function () {
+  var entries = performance.getEntriesByType('resource');
+  var names = [];
+  var i = 0;
+  while (i !== entries.length) {
+    names.push(entries[i].name);
+    i = i + 1;
+  }
+  return { origin: location.origin, names: names };
+})()`;
+
+/** Start the panel's own `hass.fetchWithAuth` on `path` and keep the outcome on
+ *  `window.__pgShareFetch` (read it with SHARE_FETCH_READ_EXPR): headers, the
+ *  Blob size and its SHA-256 from crypto.subtle (127.0.0.1 is a secure context). */
+function shareFetchStartExpr(path) {
+  return `(function () {
+  ${SHARE_PAGE_HELPERS}
+  var host = panelHost();
+  window.__pgShareFetch = { state: 'pending' };
+  if (host === null || !host.hass || typeof host.hass.fetchWithAuth !== 'function') {
+    window.__pgShareFetch = { state: 'error', message: 'no panel host with fetchWithAuth' };
+    return { started: false };
+  }
+  host.hass.fetchWithAuth(${JSON.stringify(path)}).then(function (res) {
+    var info = {
+      state: 'done',
+      status: res.status,
+      url: res.url,
+      contentType: res.headers.get('content-type'),
+      contentEncoding: res.headers.get('content-encoding'),
+      disposition: res.headers.get('content-disposition')
+    };
+    return res.blob().then(function (blob) {
+      info.size = blob.size;
+      return blob.arrayBuffer().then(function (buf) {
+        return crypto.subtle.digest('SHA-256', buf).then(function (digest) {
+          var bytes = new Uint8Array(digest);
+          var hex = '';
+          var i = 0;
+          while (i !== bytes.length) {
+            hex = hex + ('0' + bytes[i].toString(16)).slice(-2);
+            i = i + 1;
+          }
+          info.sha256 = hex;
+          window.__pgShareFetch = info;
+        });
+      });
+    });
+  }).catch(function (err) {
+    window.__pgShareFetch = { state: 'error', message: String(err && err.message ? err.message : err) };
+  });
+  return { started: true };
+})()`;
+}
+
+const SHARE_FETCH_READ_EXPR = `(function () {
+  return window.__pgShareFetch === undefined ? { state: 'none' } : window.__pgShareFetch;
+})()`;
+
+/** Poll the Share tab until `predicate(state)` holds; never throws (a read that
+ *  fails mid-render is another "not yet"). */
+async function pollShare(predicate, timeoutMs, intervalMs = 400) {
+  const deadline = Date.now() + timeoutMs;
+  let last = { error: "no read yet" };
+  for (;;) {
+    try {
+      const state = await browserEval(SHARE_READ_EXPR);
+      last = state;
+      if (predicate(state)) {
+        return { ok: true, state };
+      }
+    } catch (err) {
+      last = { error: String(err.message || err) };
+    }
+    if (Date.now() >= deadline) {
+      return { ok: false, state: last };
+    }
+    await sleep(intervalMs);
+  }
+}
+
+/** One `powerguesser/share/state` read on its own short-lived connection. */
+async function readShareState(token) {
+  const sock = await connectAuthed(token, 60000);
+  try {
+    const r = await cmd(sock, { type: "powerguesser/share/state" });
+    return r.success && r.result && r.result.ok === true ? r.result.state : null;
+  } finally {
+    sock.close();
+  }
+}
+
+/** Poll share/state until a build exists and no job runs; prints progress every
+ *  15 s. A failed job or the timeout ends the wait with a reason. */
+async function waitShareBuilt(token, timeoutMs = 600000) {
+  const t0 = Date.now();
+  let lastPrint = t0;
+  for (;;) {
+    const state = await readShareState(token);
+    if (state !== null) {
+      if (state.job && state.job.state === "failed") {
+        return { ok: false, reason: `the build job failed (code ${state.job.code})`, ms: Date.now() - t0 };
+      }
+      if (!state.job && state.build) {
+        return { ok: true, state, ms: Date.now() - t0 };
+      }
+    }
+    if (Date.now() - t0 >= timeoutMs) {
+      return { ok: false, reason: `no build after ${Math.round(timeoutMs / 1000)} s`, ms: Date.now() - t0 };
+    }
+    if (Date.now() - lastPrint >= 15000) {
+      console.log(
+        `share: building... ${Math.round((Date.now() - t0) / 1000)} s ` +
+          `(job ${state && state.job ? state.job.state : "none"})`,
+      );
+      lastPrint = Date.now();
+    }
+    await sleep(3000);
+  }
+}
+
+/** The body of `share`; returns 0 when every assertion passed, 1 otherwise. */
+async function runShare(token) {
+  const t0 = Date.now();
+  const results = [];
+  const line = (ok, text) => {
+    results.push(ok);
+    console.log(`${ok ? "PASS" : "FAIL"} ${text}`);
+  };
+
+  console.log("share: starting the bundle build (a low-priority worker stage; a few minutes on slow hosts)");
+  {
+    const sock = await connectAuthed(token, 120000);
+    let started;
+    try {
+      started = await cmd(sock, { type: "powerguesser/share/build" });
+    } finally {
+      sock.close();
+    }
+    const ok = started.success === true && started.result?.ok === true && started.result.job?.state === "running";
+    line(
+      ok,
+      `powerguesser/share/build answers a running job (${JSON.stringify(started.success ? started.result : started.error)})`,
+    );
+    if (!ok) {
+      return 1;
+    }
+  }
+  const built = await waitShareBuilt(token);
+  line(
+    built.ok,
+    built.ok
+      ? `the build finished after ${Math.round(built.ms / 1000)} s (build ${built.state.build.build_id}, ` +
+          `${built.state.build.total_bytes} bytes, sections ${built.state.build.sections.map((s) => s.id).join(",")})`
+      : `the build did not finish: ${built.reason} (after ${Math.round(built.ms / 1000)} s)`,
+  );
+  if (!built.ok) {
+    return 1;
+  }
+  const buildId = built.state.build.build_id;
+  line(
+    /^[0-9a-f]{64}$/.test(buildId) && built.state.stale === null,
+    `share/state reports a fresh build (stale ${built.state.stale})`,
+  );
+
+  await checkShareExport(token, buildId, line);
+
+  const failures = results.filter((x) => !x).length;
+  console.log(`share: wall time ${Math.round((Date.now() - t0) / 1000)} s`);
+  console.log(`share summary: ${results.length} assertions, ${failures} failures`);
+  return failures > 0 || results.length === 0 ? 1 : 0;
+}
+
+/** The checks over a finished build, in four parts: (a) the export view with the
+ *  bearer header, (b) the same path without credentials, (c) the panel's own
+ *  hass.fetchWithAuth in the real frontend with the resource log, (d) the
+ *  expired path after the built file is deleted inside the container. Every
+ *  assertion prints PASS or FAIL through `line`. */
+async function checkShareExport(token, buildId, line) {
+  // ---- (a) the export view over HTTP with the bearer header ------------------
+  const auth = { Authorization: `Bearer ${token}` };
+  const res = await fetchT(BASE + exportPath(buildId), { headers: auth });
+  const body = Buffer.from(await res.arrayBuffer());
+  const digest = createHash("sha256").update(body).digest("hex");
+  const type = res.headers.get("content-type") ?? "";
+  const encoding = res.headers.get("content-encoding");
+  const disposition = res.headers.get("content-disposition") ?? "";
+  line(res.status === 200, `authenticated GET of the export path answers 200 (got ${res.status}, ${body.length} bytes)`);
+  line(
+    type.startsWith("application/gzip") && encoding === null,
+    `Content-Type is application/gzip and there is no Content-Encoding (type ${type}, encoding ${encoding})`,
+  );
+  line(
+    disposition.includes(exportFileName(buildId)),
+    `Content-Disposition names the file (${disposition})`,
+  );
+  line(
+    body.length > 2 && body[0] === 0x1f && body[1] === 0x8b && digest === buildId,
+    `the body is gzip and its sha256 ${digest.slice(0, 16)}... equals build_id`,
+  );
+
+  // ---- (b) the same path without credentials ---------------------------------
+  const anon = await fetchT(BASE + exportPath(buildId));
+  line(anon.status === 401, `an unauthenticated GET answers 401 (got ${anon.status})`);
+
+  // ---- (c) the panel's own hass.fetchWithAuth in the real frontend ------------
+  await runBrowser(["navigate", `${BASE}/`, "--json"]);
+  await browserEval(hassTokensExpr(token));
+  await runBrowser(["navigate", `${BASE}${PANEL_PATH}`, "--json"]);
+  const opened = await pollPanelState((s) => s.panels !== 0 && s.content === true, 120000);
+  if (!opened.ok || !String(opened.state.path ?? "").startsWith(PANEL_PATH)) {
+    throw new Error(
+      `harness: the tab is not on ${PANEL_PATH} (path ${opened.state.path ?? opened.state.error}); ` +
+        "the token login did not take",
+    );
+  }
+  const tab = await browserEval(CLICK_SHARE_TAB_EXPR);
+  if (!tab.clicked) {
+    throw new Error("harness: the Share tab button (tab-share) was not found to click");
+  }
+  const shown = await pollShare((s) => typeof s.sha === "string" && s.sha.length === 64, 60000);
+  line(
+    shown.ok && shown.state.sha === buildId,
+    `the Share tab shows the SHA-256 of the build (${shown.ok ? shown.state.sha.slice(0, 16) + "..." : JSON.stringify(shown.state).slice(0, 200)})`,
+  );
+  line(
+    shown.ok && shown.state.hostFound && shown.state.hasFetchWithAuth,
+    "the panel host element has hass.fetchWithAuth",
+  );
+  const shownSha = shown.ok ? shown.state.sha : "";
+
+  const started = await browserEval(shareFetchStartExpr(exportPath(buildId)));
+  let fetched = { state: "pending" };
+  const fetchDeadline = Date.now() + 60000;
+  while (started.started && Date.now() < fetchDeadline) {
+    fetched = await browserEval(SHARE_FETCH_READ_EXPR);
+    if (fetched.state !== "pending" && fetched.state !== "none") {
+      break;
+    }
+    await sleep(500);
+  }
+  line(
+    fetched.state === "done" && fetched.status === 200,
+    `the panel's hass.fetchWithAuth answers 200 (state ${fetched.state}, status ${fetched.status ?? fetched.message})`,
+  );
+  line(
+    fetched.state === "done" &&
+      String(fetched.contentType ?? "").startsWith("application/gzip") &&
+      fetched.contentEncoding === null,
+    `in the browser: Content-Type application/gzip and no Content-Encoding (type ${fetched.contentType}, encoding ${fetched.contentEncoding})`,
+  );
+  line(
+    fetched.state === "done" && fetched.sha256 === shownSha && fetched.sha256 === buildId,
+    `the Blob's SHA-256 from crypto.subtle (${String(fetched.sha256).slice(0, 16)}..., ${fetched.size} bytes) equals the SHA shown and build_id`,
+  );
+  line(
+    fetched.state === "done" &&
+      fetched.url === BASE + exportPath(buildId) &&
+      !fetched.url.includes("?") &&
+      !fetched.url.toLowerCase().includes("token"),
+    `the request URL carries no token and no query (${fetched.url})`,
+  );
+
+  // The whole session so far, for the record (matrix 73): informational.
+  const session = await browserEval(SHARE_RESOURCES_EXPR);
+  const foreign = session.names.filter((name) => new URL(name).origin !== session.origin);
+  console.log(
+    `INFO the session so far holds ${session.names.length} resource entries, ${foreign.length} not from ${session.origin}` +
+      (foreign.length ? `: ${foreign.slice(0, 5).join(", ")}` : ""),
+  );
+
+  // Press Download file with an empty resource buffer, so the export GET is the
+  // only thing the entries can hold and the check cannot pass on a full buffer.
+  const cleared = await browserEval(CLEAR_RESOURCES_EXPR);
+  const pressed = await browserEval(clickButtonExpr("Download file"));
+  const expectedToast = `Download started: ${exportFileName(buildId)}`;
+  const toast = await pollShare((s) => String(s.toast ?? "").includes("Download started"), 30000, 250);
+  line(
+    cleared.cleared && pressed.clicked && pressed.disabled === false && toast.ok && toast.state.toast === expectedToast,
+    `Download file saves the blob and shows the toast (cleared ${cleared.cleared}, pressed ${JSON.stringify(pressed)}, toast "${toast.state.toast ?? toast.state.error}")`,
+  );
+  const log = await browserEval(SHARE_RESOURCES_EXPR);
+  const exports = log.names.filter((name) => name.endsWith("/" + buildId));
+  const others = log.names.filter((name) => !name.endsWith("/" + buildId));
+  line(
+    exports.length >= 1,
+    `the resource log holds the export GET (${exports.length} entries ending with the build id; ${others.length} other entries)`,
+  );
+  line(
+    log.names.every((name) => new URL(name).origin === log.origin),
+    `every resource entry is same-origin (${log.names.length} entries${others.length ? ", others: " + others.slice(0, 5).join(", ") : ""})`,
+  );
+  line(
+    exports.every((name) => !name.toLowerCase().includes("token") && !name.includes("?")),
+    "no export entry carries a token or a query",
+  );
+
+  // ---- (d) the expired path: the file goes, the sidecar stays -----------------
+  const gz = containerExportFile(buildId, ".json.gz");
+  const sidecar = containerExportFile(buildId, ".manifest.json");
+  const removed = docker(["exec", CONTAINER, "rm", gz]);
+  const sidecarKept = docker(["exec", CONTAINER, "test", "-f", sidecar]);
+  const gzGone = docker(["exec", CONTAINER, "test", "-f", gz]);
+  line(
+    removed.status === 0 && sidecarKept.status === 0 && gzGone.status !== 0,
+    `the built file is deleted inside the container and its manifest sidecar stays (rm ${removed.status}, sidecar test ${sidecarKept.status}, file test ${gzGone.status})`,
+  );
+  const pressed2 = await browserEval(clickButtonExpr("Download file"));
+  const expired = await pollShare(
+    (s) =>
+      typeof s.staleNotice === "string" &&
+      s.staleNotice.includes("no longer stored") &&
+      String(s.active?.text ?? "").includes("Rebuild preview"),
+    30000,
+    250,
+  );
+  line(
+    pressed2.clicked && pressed2.disabled === false && expired.ok,
+    `Download after the file is gone leads to the expired notice (pressed ${JSON.stringify(pressed2)}, notice "${String(expired.state.staleNotice ?? "").slice(0, 120)}")`,
+  );
+  line(
+    expired.ok && String(expired.state.active?.text ?? "").includes("Rebuild preview"),
+    `focus is on Rebuild preview (active ${(expired.state.active?.chain ?? []).join(" > ")}, text "${expired.state.active?.text}")`,
+  );
+  const after = await readShareState(token);
+  line(
+    after !== null && after.stale === "expired" && after.build !== null,
+    `share/state reports the build expired (stale ${after && after.stale})`,
+  );
+}
+
+async function share() {
+  assertBaseUrl();
+  const token = readFileSync(TOKEN_FILE, "utf8").trim();
+  let failed = 1;
+  try {
+    failed = await runShare(token);
+  } finally {
+    await closeBrowserSession();
+  }
+  if (failed) {
+    process.exit(1);
+  }
+}
+
+// --------------------------------------------------------------------------
 const verb = process.argv[2];
-const verbs = { up, check, down, stale };
+const verbs = { up, check, down, stale, reload, share };
 if (!(verb in verbs)) {
   console.error(`usage: node frontend/dev/ha/e2e.mjs <${Object.keys(verbs).join("|")}>`);
   process.exit(2);

@@ -11,6 +11,11 @@
 // A reply that is the `HELD` marker never resolves: the card stays in the state
 // it entered while the probe runs, with no timer.
 import type {
+  BackfillDay,
+  BackfillJob,
+  BackfillPreview,
+  BackfillRecord,
+  BackfillState,
   BelowMin,
   CandidateRow,
   CaptureOpen,
@@ -20,6 +25,7 @@ import type {
   CompareAnswer,
   CompareSide,
   CompareTrace,
+  DeviceBackfill,
   DeviceDetail,
   DeviceDrift,
   DeviceProposal,
@@ -33,11 +39,23 @@ import type {
   ReportView,
   ResidualAnswer,
   RunTrace,
+  ShareBuild,
+  ShareRow,
+  ShareSection,
+  ShareState,
+  ShareUpload,
+  ShareUploadConsent,
+  ShareUploadStatus,
   Trace,
   TracesAnswer,
 } from "../src/lib/api.ts";
+import { SHARE_CATEGORIES } from "../src/lib/api.ts";
 import type { StringKey } from "../src/i18n/en.ts";
 import { previewKey } from "../src/lib/capture-view.ts";
+import { formatBytes, formatWhen } from "../src/lib/format.ts";
+import { t, type Lang } from "../src/lib/i18n.ts";
+import { PRIVACY_FACTS } from "../src/lib/privacy-facts.ts";
+import { exportFileName } from "../src/lib/share-view.ts";
 import { session } from "../src/lib/store.ts";
 
 /** A promise that never resolves: keeps a loading state visible while probing. */
@@ -57,7 +75,21 @@ export interface ClickSpec {
   text?: string;
   /** Which match to click when several share the tag (default 0). */
   index?: number;
+  /** A CSS selector inside the matched element's shadow root: that inner element
+   *  is clicked instead of the first button (a native checkbox, a select). */
+  inner?: string;
+  /** With `inner` on a select: the option value to choose, then a `change`
+   *  event, as a pointer choice would fire it. */
+  value?: string;
+  /** A key to press on the matched element (its inner button, or the element):
+   *  a keydown then a keyup, so a roving-tab strip moves. The tab selected after
+   *  the press is appended to `window.__pgKeyLog`. */
+  press?: string;
 }
+
+/** A probe parameter: a literal, or a function of the page language for a figure
+ *  the language formats (a size, a category label). */
+export type ProbeParam = string | number | ((lang: Lang) => string);
 
 /** A UI-SPEC cell probe: an i18n key, or a key with the parameters that resolve
  *  its placeholders (`occ.section` with `{n}`). A bare key is resolved with no
@@ -65,7 +97,7 @@ export interface ClickSpec {
  *  values the DOM renders. */
 export type CellProbe =
   | StringKey
-  | { key: StringKey; params: Record<string, string | number> };
+  | { key: StringKey; params: Record<string, ProbeParam> };
 
 export interface Scenario {
   name: string;
@@ -78,6 +110,11 @@ export interface Scenario {
   /** When true the mount runs offline (`hass.connected` false), so the panel's
    *  write controls are `aria-disabled` and stay focusable (UI-SPEC Banners). */
   offline?: boolean;
+  /** Extra milliseconds to wait after the steps before the probes run. A write
+   *  scenario flips a button's fill (outlined to filled) and `pg-button` fades
+   *  its background over 120 ms; the contrast probe must not read a frame in the
+   *  middle of that fade, so such a scenario settles first. */
+  settle?: number;
   /** UI-SPEC cell ID -> an i18n key (or a key with its placeholder values)
    *  whose text must be visible. */
   cells: Record<string, CellProbe>;
@@ -118,6 +155,51 @@ const ROW: CandidateRow = {
 };
 
 const XSS_NAME = "<img src=x onerror=alert(1)> **bold**";
+
+/** The share surface's build id: 64 hex characters in eight distinct groups, so
+ *  the wrapping at group boundaries and an old SHA left on a stale page are both
+ *  visible to the probes. */
+const SHARE_SHA = [
+  "3f9c1a7e",
+  "5b2d8460",
+  "6a1be4f0",
+  "8c9d7253",
+  "ab41e6f0",
+  "c8d92b7e",
+  "5a3164f9",
+  "d0c7b2e8",
+].join("");
+
+const SHARE_LIMIT_BYTES = 4_000_000;
+/** A fixed instant for the upload consent fixtures (2026-12-09T12:00:00Z), so a
+ *  rendered time is the same on every run. */
+const SHARE_NOW_MS = 1_796_817_600_000;
+/** The collection host every upload fixture names, and the Home Assistant time
+ *  zone the dev page stamps times in (main.ts's `tz` default). */
+const SHARE_HOST = "collect.example.test";
+const SHARE_TZ = "Europe/Berlin";
+
+// Plan 17-11: constants of the upload scenarios. They sit here, with the other
+// constants, because the surface registry is built at import, before the
+// scenario functions below are reached.
+const UP_HOST: Record<string, ProbeParam> = { host: SHARE_HOST };
+
+/** The first 8 characters of the preview's build id (the Upload now note). */
+const UP_SHA8 = SHARE_SHA.slice(0, 8);
+const UP_DAY_MS = 86_400_000;
+const UP_NEXT_MS = SHARE_NOW_MS + 6 * UP_DAY_MS;
+
+/** The clicks a user makes on card 6 and on the window checkbox of card 2. */
+const UP_TICK: ClickSpec = { tag: "pg-share-upload-card", inner: "input.tick" };
+const UP_GIVE: ClickSpec = { tag: "pg-button", key: "share.upload.consent.cta" };
+const UP_REGIVE: ClickSpec = { tag: "pg-button", key: "share.upload.reconsent.cta" };
+const UP_NOW: ClickSpec = { tag: "pg-button", key: "share.upload.now.cta" };
+const UP_WITHDRAW: ClickSpec = { tag: "pg-button", key: "share.upload.withdraw.cta" };
+const UP_SCHEDULE: ClickSpec = { tag: "pg-share-upload-card", inner: "input.schedule" };
+const UP_WINDOW: ClickSpec = { tag: "pg-share-consent-card", inner: "input[type=checkbox]" };
+/** The poll interval is 3 s: a flow that waits for the upload to finish settles
+ *  past it, and the toast (5 s) is still up when the probes read it. */
+const UP_POLL_SETTLE_MS = 3300;
 
 const BASE_MS = 1_764_000_000_000;
 const HOUR = 3_600_000;
@@ -1565,6 +1647,237 @@ export const surfaces: Record<string, Surface> = {
       ...outcomeScenarios(),
     ],
   },
+  // --- Plan 15-05: the Phase 15 back-fill surface (D-08, D-10, D-11) ----------
+  // The Back-filled history card and its two dialogs live on the device detail
+  // (the Devices tab). `open` only switches to Devices; each scenario then selects
+  // row 0 and opens the back-fill or remove dialog. The surface declares its own
+  // three widths (360 / 768 / 1280 px), so `audit.mjs` probes 4 themes x 2
+  // languages x 3 widths, like the merge surface.
+  backfill: {
+    open: [{ tag: "button", key: "tab.devices" }],
+    widths: [
+      [360, 740],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: [
+      {
+        // No job, no preview, no record: only the detail's Back-fill history… button.
+        name: "no-backfill",
+        answers: backfillAnswers({}),
+        steps: [{ tag: "pg-device-row", index: 0 }],
+        cells: { "BKF.open": "bkf.open" },
+      },
+      {
+        // A job runs: the card shows Day i of N, its progress bar and Cancel;
+        // Back-fill history… opens the same running job in the dialog.
+        name: "running",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({ running: true }),
+          state: bkfStateOf({ job: bkfJobOf() }),
+          preview: { ok: true, job: bkfJobOf() },
+        }),
+        steps: [
+          { tag: "pg-device-row", index: 0 },
+          { tag: "pg-button", key: "bkf.open" },
+        ],
+        cells: {
+          "BKF.run.heading": "bkf.card.heading_job",
+          "BKF.run.progress": { key: "bkf.progress.day", params: { i: 12, n: 91 } },
+          "BKF.run.cancel": "bkf.job.cancel",
+          "BKF.run.body": "bkf.dlg.running_body",
+          "BKF.run.close": "bkf.dlg.close",
+        },
+      },
+      {
+        // A validated device's ready preview: the card and the dialog summary, no
+        // estimate notice and no acknowledgement.
+        name: "ready-validated",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({}),
+          state: bkfStateOf({ preview: bkfPreviewOf() }),
+        }),
+        steps: [
+          { tag: "pg-device-row", index: 0 },
+          { tag: "pg-button", key: "bkf.open" },
+        ],
+        cells: {
+          "BKF.ready.heading": "bkf.card.heading",
+          "BKF.ready.review": "bkf.card.review",
+          "BKF.ready.total": "bkf.dlg.total",
+          "BKF.ready.days": "bkf.dlg.days",
+          "BKF.ready.skipped": "bkf.dlg.skipped",
+          "BKF.ready.range": "bkf.dlg.range",
+          "BKF.ready.coverage": { key: "bkf.dlg.coverage", params: { pct: "90" } },
+          "BKF.ready.validation": "bkf.dlg.validation",
+          "BKF.ready.replace": "bkf.dlg.replace",
+          "BKF.ready.dismissals": "bkf.dlg.dismissals",
+          "BKF.ready.write": "bkf.dlg.write",
+          "BKF.ready.close": "bkf.dlg.close",
+          "BKF.ready.show": { key: "bkf.dlg.days_show", params: { n: 3 } },
+        },
+      },
+      {
+        // An unvalidated device: the estimate notice, the acknowledgement, the plug
+        // warning with the parent line (the plug name is the XSS fixture), a gap day
+        // and a no-data day, with the per-day table expanded.
+        name: "ready-unvalidated",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({}),
+          state: bkfStateOf({
+            preview: bkfPreviewOf({
+              unvalidated: true,
+              plug_warning: { plugs: [XSS_NAME], parent: true },
+            }),
+          }),
+        }),
+        steps: [
+          { tag: "pg-device-row", index: 0 },
+          { tag: "pg-button", key: "bkf.open" },
+          { tag: "pg-button", key: "bkf.dlg.days_show", params: { n: 3 } },
+        ],
+        cells: {
+          "BKF.unval.estimate": "bkf.dlg.estimate",
+          "BKF.unval.ack": "bkf.dlg.ack",
+          "BKF.unval.plug": { key: "bkf.dlg.plug", params: { plugs: XSS_NAME } },
+          "BKF.unval.parent": "bkf.dlg.plug_parent",
+          "BKF.unval.hide": "bkf.dlg.days_hide",
+          "BKF.unval.col_date": "bkf.dlg.col_date",
+          "BKF.unval.col_kwh": "bkf.dlg.col_kwh",
+          "BKF.unval.col_coverage": "bkf.dlg.col_coverage",
+          "BKF.unval.col_gaps": "bkf.dlg.col_gaps",
+          "BKF.unval.gap": { key: "bkf.dlg.gap_hours", params: { n: 4 } },
+          "BKF.unval.nogaps": "bkf.dlg.no_gaps",
+          "BKF.unval.nodata": "bkf.dlg.no_data",
+        },
+      },
+      {
+        // row_count 0: the empty sentence, with Write disabled.
+        name: "empty",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({}),
+          state: bkfStateOf({
+            preview: bkfPreviewOf({ row_count: 0, days_covered: 0, days: [] }),
+          }),
+        }),
+        steps: [
+          { tag: "pg-device-row", index: 0 },
+          { tag: "pg-button", key: "bkf.open" },
+        ],
+        cells: {
+          "BKF.empty.sentence": "bkf.dlg.empty",
+          "BKF.empty.write": "bkf.dlg.write",
+        },
+      },
+      {
+        // A written record: the card's range, written date and energy, Run again…
+        // and Remove back-filled history….
+        name: "written",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({ record: bkfRecordOf() }),
+          state: bkfStateOf({ record: bkfRecordOf() }),
+        }),
+        steps: [{ tag: "pg-device-row", index: 0 }],
+        cells: {
+          "BKF.written.heading": "bkf.card.heading",
+          "BKF.written.range": "bkf.card.range",
+          "BKF.written.written": "bkf.card.written",
+          "BKF.written.total": "bkf.card.total",
+          "BKF.written.rerun": "bkf.card.rerun",
+          "BKF.written.remove": "bkf.card.remove",
+        },
+      },
+      {
+        // A stale record: the Stale chip and its note.
+        name: "stale",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({ record: bkfRecordOf({ stale: true }) }),
+          state: bkfStateOf({ record: bkfRecordOf({ stale: true }) }),
+        }),
+        steps: [{ tag: "pg-device-row", index: 0 }],
+        cells: {
+          "BKF.stale.chip": "bkf.chip.stale",
+          "BKF.stale.note": "bkf.card.stale_note",
+        },
+      },
+      {
+        // An interrupted write: the Not verified chip and its note.
+        name: "writing",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({ record: bkfRecordOf({ status: "writing" }) }),
+          state: bkfStateOf({ record: bkfRecordOf({ status: "writing" }) }),
+        }),
+        steps: [{ tag: "pg-device-row", index: 0 }],
+        cells: {
+          "BKF.writing.chip": "bkf.chip.unverified",
+          "BKF.writing.note": "bkf.card.unverified_note",
+        },
+      },
+      {
+        // A record whose energy sensor vanished: the note, and both actions disabled.
+        name: "entity-missing",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({ record: bkfRecordOf({ entity_missing: true }) }),
+          state: bkfStateOf({ record: bkfRecordOf({ entity_missing: true }) }),
+        }),
+        steps: [{ tag: "pg-device-row", index: 0 }],
+        cells: {
+          "BKF.missing.note": "bkf.card.entity_missing",
+        },
+      },
+      {
+        // Remove back-filled history… opens the remove confirmation.
+        name: "remove-dialog",
+        answers: backfillAnswers({
+          deviceDetail: backfillDetail({ record: bkfRecordOf() }),
+          state: bkfStateOf({ record: bkfRecordOf() }),
+        }),
+        steps: [
+          { tag: "pg-device-row", index: 0 },
+          { tag: "pg-button", key: "bkf.card.remove" },
+        ],
+        cells: {
+          "BKF.rm.title": { key: "bkf.rm.title", params: { name: "Kettle" } },
+          "BKF.rm.cancel": "bkf.rm.cancel",
+          "BKF.rm.cta": "bkf.rm.cta",
+        },
+      },
+      {
+        // A refused preview start (busy): a banner above the detail, no dialog opens.
+        name: "refused-busy",
+        answers: backfillAnswers({
+          state: bkfStateOf({}),
+          preview: () => {
+            throw { code: "busy", message: "busy" };
+          },
+        }),
+        steps: [
+          { tag: "pg-device-row", index: 0 },
+          { tag: "pg-button", key: "bkf.open" },
+        ],
+        cells: { "BKF.refused.busy": "bkf.refused.busy" },
+      },
+    ],
+  },
+  // --- Plan 16-11: the Share surface (UI-SPEC S32-S41, matrix items 58-75) ----
+  // `open` switches to the Share tab; every scenario then drives the wired panel
+  // exactly as 16-10 left it. The surface declares five widths: the 320 px floor
+  // (UI-SPEC items 59, 60, 69), the 360 px phone reference, a 640 px layout that
+  // stands for a 1280 px window at 200 % browser zoom (Chromium lays the page out
+  // at the window's CSS width over the zoom factor, so the viewport is the
+  // measurable equivalent), 768 and 1280 px. `audit.mjs` therefore probes 4
+  // themes x 2 languages x 5 widths = 40 page loads.
+  share: {
+    open: [{ tag: "button", key: "tab.share" }],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: shareScenarios(),
+  },
   // --- Plan 11-04: the Compare surface (UI-SPEC S4, S5) -----------------------
   // The `open` steps select the first candidate and press Compare with…, so the
   // picker is open. The S4 scenarios stop in the dialog; the S5 scenarios pick a
@@ -2729,6 +3042,1606 @@ function mergeAnswers(
     "powerguesser/devices/merge/undo": opts.merge ?? null,
     "powerguesser/devices/merge/start": null,
   });
+}
+
+// --- Plan 15-05: the back-fill surface fixture builders ---------------------
+
+/** A running/failed/cancelled back-fill preview job (BKF-01). */
+function bkfJobOf(over: Partial<BackfillJob> = {}): BackfillJob {
+  return {
+    uuid: "dev-1",
+    state: "running",
+    day: 12,
+    days: 91,
+    started_at_ms: BASE_MS,
+    error: null,
+    ...over,
+  };
+}
+
+/** One day of a preview's per-day table (D-10). A gap day carries no keepable
+ *  hour (kwh null) and a skipped-hour count; a normal day keeps a value. */
+function bkfDayOf(date: string, over: Partial<BackfillDay> = {}): BackfillDay {
+  return {
+    date,
+    kwh: 1.5,
+    coverage_pct: 98,
+    skipped_hours: 0,
+    gap: false,
+    ...over,
+  };
+}
+
+/** A cached dry-run preview (D-09, D-10). Three days by default: a normal day, a
+ *  gap day with no value, and a second normal day, so the per-day table exercises
+ *  every cell (a value, "No data", a gap count and "None"). */
+function bkfPreviewOf(over: Partial<BackfillPreview> = {}): BackfillPreview {
+  return {
+    expect: "e".repeat(16),
+    range_start_ms: BASE_MS - 3 * 24 * HOUR,
+    range_end_ms: BASE_MS,
+    total_kwh: 135.5,
+    row_count: 3,
+    days_covered: 3,
+    skipped_hours: 4,
+    coverage_min_pct: 90,
+    unvalidated: false,
+    plug_warning: null,
+    replaces_existing: false,
+    created_at_ms: BASE_MS,
+    days: [
+      bkfDayOf("2026-09-01"),
+      bkfDayOf("2026-09-02", { kwh: null, gap: true, skipped_hours: 4, coverage_pct: 62 }),
+      bkfDayOf("2026-09-03", { kwh: 2.25, coverage_pct: 100 }),
+    ],
+    ...over,
+  };
+}
+
+/** A stored back-fill record (D-11, D-19). */
+function bkfRecordOf(over: Partial<BackfillRecord> = {}): BackfillRecord {
+  return {
+    status: "written",
+    range_start_ms: BASE_MS - 3 * 24 * HOUR,
+    range_end_ms: BASE_MS,
+    total_kwh: 135.5,
+    row_count: 3,
+    written_at: "rec-1",
+    written_at_ms: BASE_MS,
+    stale: false,
+    entity_missing: false,
+    ...over,
+  };
+}
+
+/** The `powerguesser/backfill/state` answer (D-08, D-11). */
+function bkfStateOf(over: Partial<BackfillState> = {}): BackfillState {
+  return { uuid: "dev-1", job: null, preview: null, record: null, ...over };
+}
+
+/** A device detail carrying a back-fill block (D-11). */
+function backfillDetail(
+  over: { record?: BackfillRecord | null; running?: boolean } = {},
+): DeviceDetail {
+  return devDetail(devRow(), {
+    backfill: { record: over.record ?? null, running: over.running ?? false },
+  });
+}
+
+/** The standard answers for the back-fill surface (device + review flows and the
+ *  back-fill state). `preview` overrides `powerguesser/backfill/preview` (a reply
+ *  object, or a function that throws to refuse the start); `state` overrides
+ *  `powerguesser/backfill/state`. */
+function backfillAnswers(
+  opts: {
+    deviceRows?: DeviceRow[];
+    deviceDetail?: unknown;
+    state?: unknown;
+    preview?: unknown;
+  } = {},
+): () => Record<string, unknown> {
+  const rows = opts.deviceRows ?? [devRow()];
+  const answers: Record<string, unknown> = {
+    "powerguesser/info": { api_version: 1, bundle_hash: null },
+    "powerguesser/review/list": {
+      candidates: [ROW],
+      total: 1,
+      truncated: false,
+      orphan_count: 0,
+    },
+    "powerguesser/review/candidate": candidate(starts(3), "ready"),
+    "powerguesser/devices/list": { devices: rows, total: rows.length },
+    "powerguesser/devices/detail": opts.deviceDetail ?? devDetail(rows[0] ?? devRow()),
+    "powerguesser/devices/report": reportOf("passed"),
+    "powerguesser/traces": () => ({ state: "ready", traces: [] }),
+    "powerguesser/backfill/state": opts.state ?? bkfStateOf({}),
+  };
+  if (opts.preview !== undefined) {
+    answers["powerguesser/backfill/preview"] = opts.preview;
+  }
+  return () => answers;
+}
+
+// --- Plan 16-11: the share surface fixture builders -------------------------
+// (SHARE_SHA and SHARE_LIMIT_BYTES sit with the other constants at the top: the
+// surface registry below is built at import, before this block is evaluated.)
+
+/** One Categories row (D-12): a device by default. */
+function shareRowOf(over: Partial<ShareRow> = {}): ShareRow {
+  return {
+    kind: "device",
+    id: "dev-1",
+    name: "Kettle",
+    category: "kettle",
+    category_source: "llm",
+    n_runs: 25,
+    expect: "a".repeat(16),
+    ...over,
+  };
+}
+
+/** The standard three rows: a suggested device, a user-set device and a
+ *  suggested candidate still `unknown`. */
+function shareRows(): ShareRow[] {
+  return [
+    shareRowOf(),
+    shareRowOf({
+      id: "dev-2",
+      name: "Dishwasher",
+      category: "dishwasher",
+      category_source: "user",
+      n_runs: 12,
+      expect: "b".repeat(16),
+    }),
+    shareRowOf({
+      kind: "candidate",
+      id: "sig-9",
+      name: "Candidate nine",
+      category: "unknown",
+      n_runs: 7,
+      expect: "c".repeat(16),
+    }),
+  ];
+}
+
+/** `count` rows with 64-character names (every other one without a space) and
+ *  the categories in CATEGORIES order, the first being `other_resistive`, whose
+ *  German label is the longest in the select. */
+function shareLongRows(count: number): ShareRow[] {
+  const spaced = "Kitchen oven, upper unit, left of the second window facing the garden";
+  const unbroken = "Wasserkocherkueche".repeat(4);
+  const order = ["other_resistive", ...SHARE_CATEGORIES.filter((c) => c !== "other_resistive")];
+  return Array.from({ length: count }, (_, i) =>
+    shareRowOf({
+      kind: i % 3 === 2 ? "candidate" : "device",
+      id: `long-${i}`,
+      name: (i % 2 === 0 ? spaced : unbroken).slice(0, 64),
+      category: order[i % order.length],
+      category_source: i % 4 === 1 ? "user" : "llm",
+      n_runs: 1 + i * 37,
+      expect: String(i).padStart(16, "0"),
+    }),
+  );
+}
+
+/** The four sections of a built file; the window row only with the consent. */
+function shareSections(withWindow: boolean): ShareSection[] {
+  const sections: ShareSection[] = [
+    { id: "signatures", bytes: 48_210, counts: { devices: 3, candidates: 4 } },
+    { id: "traces", bytes: 312_880, counts: { n: 1_187 } },
+    { id: "validation", bytes: 9_440, counts: { n: 6 } },
+  ];
+  if (withWindow) {
+    sections.push({ id: "window", bytes: 41_000, counts: { n: 288 } });
+  }
+  return sections;
+}
+
+function shareBuildOf(over: Partial<ShareBuild> = {}): ShareBuild {
+  return {
+    build_id: SHARE_SHA,
+    total_bytes: 118_472,
+    sections: shareSections(false),
+    ...over,
+  };
+}
+
+/** The `powerguesser/share/state` read model (D-15, D-17): rows, consent off, no
+ *  build and no job unless the scenario says otherwise. */
+function shareStateOf(over: Partial<ShareState> = {}): ShareState {
+  return {
+    empty: false,
+    consent: { window: false },
+    limit_bytes: SHARE_LIMIT_BYTES,
+    rows: shareRows(),
+    build: null,
+    job: null,
+    stale: null,
+    upload: shareUploadOf(),
+    ...over,
+  };
+}
+
+/** The `upload` object of share/state (Phase 17): the server's no-consent answer
+ *  (no consent, no renewal, no status, no job) unless the scenario says otherwise. */
+function shareUploadOf(over: Partial<ShareUpload> = {}): ShareUpload {
+  return {
+    endpoint_host: "collect.example.test",
+    schema_version: 1,
+    consent: null,
+    renewal: [],
+    status: null,
+    preview_uploaded: false,
+    job: null,
+    ...over,
+  };
+}
+
+/** A recorded upload consent (state C unless the scenario adds a renewal). */
+function shareConsentOf(over: Partial<ShareUploadConsent> = {}): ShareUploadConsent {
+  return {
+    given_at_ms: SHARE_NOW_MS,
+    id8: "a1b2c3d4",
+    scope_window: false,
+    schedule: false,
+    ...over,
+  };
+}
+
+/** An upload status with every figure missing unless the scenario sets it. */
+function shareStatusOf(over: Partial<ShareUploadStatus> = {}): ShareUploadStatus {
+  return {
+    last_attempt_ms: null,
+    last_outcome: null,
+    last_code: null,
+    last_ok_bytes: null,
+    last_ok_sha8: null,
+    failures: 0,
+    next_at_ms: null,
+    ...over,
+  };
+}
+
+/** The renewal codes in their fixed order (UI-SPEC S43): the four known ones,
+ *  then any other in the order it came. */
+const SHARE_RENEWAL_ORDER = ["endpoint", "schema", "text", "scope"];
+
+/** What the server's renewal list holds after the power window setting is
+ *  `windowNow`: `scope` is added (in the fixed order) when a consent exists and
+ *  its scope differs from the new window, and removed when they match. Any other
+ *  code stays as it was. */
+function shareRenewalFor(upload: ShareUpload, windowNow: boolean): string[] {
+  const rest = upload.renewal.filter((code) => code !== "scope");
+  const codes =
+    upload.consent !== null && upload.consent.scope_window !== windowNow
+      ? [...rest, "scope"]
+      : rest;
+  return [
+    ...SHARE_RENEWAL_ORDER.filter((code) => codes.includes(code)),
+    ...codes.filter((code) => !SHARE_RENEWAL_ORDER.includes(code)),
+  ];
+}
+
+interface ShareFixtureOpts {
+  /** The state the first read answers (default: rows, no build). */
+  state?: ShareState;
+  /** How share/state answers: a state, held forever, or a typed error. */
+  read?: "ok" | "held" | "error" | "not_loaded" | "forbidden";
+  /** The reply of share/build (default: the running job). */
+  build?: unknown;
+  /** set_consent: written, or the server refuses. */
+  consent?: "ok" | "fail";
+  /** set_category: written, a conflict, or the server refuses. */
+  category?: "ok" | "conflict" | "fail";
+  /** upload_consent: recorded, refused `consent_mismatch`, an error, or held (a
+   *  write that never answers: the consent in flight). */
+  uploadConsent?: "ok" | "mismatch" | "fail" | "held";
+  /** upload_revoke: withdrawn (the server's empty upload state), an error, or
+   *  held (the withdrawal in flight). */
+  uploadRevoke?: "ok" | "fail" | "held";
+  /** upload_now: the running job (its outcome lands on the first poll read), or
+   *  refused `stale_build`, `consent_required` (`not_allowed`) or `upload_busy`
+   *  (`busy`), or an error. `outcome` is what the upload ends with (default ok). */
+  uploadNow?: "ok" | "stale" | "not_allowed" | "busy" | "fail";
+  uploadOutcome?: "ok" | "deferred" | "failed" | "rejected";
+  /** upload_schedule: written, refused `consent_required`, or an error. */
+  uploadSchedule?: "ok" | "refused" | "fail";
+  /** The download: the file, a pruned build (the state turns stale `expired`) or
+   *  a corrupt file. */
+  download?: "ok" | "not_found" | "corrupt";
+}
+
+/** The standard answers for the share surface. The write answers change the
+ *  state the next read serves, as the server does: a consent or category write
+ *  makes a built preview stale (`consent` / `category`), a category write flips
+ *  the row to `user`, a pruned download turns the preview stale `expired`. The
+ *  `fetchWithAuth` entry answers the dev page's fake download. */
+function shareAnswers(opts: ShareFixtureOpts = {}): () => Record<string, unknown> {
+  return () => {
+    let state = opts.state ?? shareStateOf();
+    const read = opts.read ?? "ok";
+    const base = backfillAnswers({})();
+    let uploadReads = 0;
+    return {
+      ...base,
+      "powerguesser/share/state":
+        read === "held"
+          ? HELD
+          : () => {
+              if (state.upload.job !== null) {
+                uploadReads += 1;
+                if (uploadReads >= 2) {
+                  // The running upload ends: the status block records its attempt.
+                  const outcome = opts.uploadOutcome ?? "ok";
+                  const prev = state.upload.status;
+                  state = {
+                    ...state,
+                    upload: {
+                      ...state.upload,
+                      job: null,
+                      preview_uploaded: outcome === "ok",
+                      status: {
+                        last_attempt_ms: SHARE_NOW_MS + 60_000 * uploadReads,
+                        last_outcome:
+                          outcome === "rejected" ? "failed" : outcome,
+                        last_code:
+                          outcome === "rejected"
+                            ? "http_413"
+                            : outcome === "failed"
+                              ? "timeout"
+                              : outcome === "deferred"
+                                ? "http_503"
+                                : null,
+                        last_ok_bytes: outcome === "ok" ? 118_472 : (prev?.last_ok_bytes ?? null),
+                        last_ok_sha8: outcome === "ok" ? "0123abcd" : (prev?.last_ok_sha8 ?? null),
+                        failures: outcome === "failed" || outcome === "rejected" ? (prev?.failures ?? 0) + 1 : 0,
+                        next_at_ms: prev?.next_at_ms ?? null,
+                      },
+                    },
+                  };
+                }
+              }
+              if (read === "error") {
+                throw { code: "unknown", message: "boom" };
+              }
+              if (read === "not_loaded") {
+                throw { code: "not_loaded", message: "not loaded" };
+              }
+              if (read === "forbidden") {
+                throw { code: "unauthorized", message: "administrators only" };
+              }
+              return { ok: true, state };
+            },
+      "powerguesser/share/build": () =>
+        opts.build ?? { ok: true, job: { state: "running", code: null } },
+      "powerguesser/share/set_consent": (msg: Record<string, unknown>) => {
+        if (opts.consent === "fail") {
+          throw { code: "unknown", message: "boom" };
+        }
+        const windowNow = msg.window === true;
+        state = {
+          ...state,
+          consent: { window: windowNow },
+          stale: state.build !== null ? "consent" : state.stale,
+          // The server's renewal list follows the setting (S49): `scope` joins
+          // it when a consent exists and its scope differs from the new window,
+          // and leaves it when they match again.
+          upload: { ...state.upload, renewal: shareRenewalFor(state.upload, windowNow) },
+        };
+        return null;
+      },
+      "powerguesser/share/upload_consent": () => {
+        if (opts.uploadConsent === "held") {
+          return HELD;
+        }
+        if (opts.uploadConsent === "mismatch") {
+          return { ok: false, refused: { code: "consent_mismatch", details: {} } };
+        }
+        if (opts.uploadConsent === "fail") {
+          throw { code: "unknown", message: "boom" };
+        }
+        // A consent binds to what is current, so the renewal list empties and the
+        // weekly schedule starts off (the server's re-consent).
+        const upload = shareUploadOf({
+          ...state.upload,
+          renewal: [],
+          consent: shareConsentOf({ scope_window: state.consent.window }),
+        });
+        state = { ...state, upload };
+        return { ok: true, upload };
+      },
+      "powerguesser/share/upload_revoke": () => {
+        if (opts.uploadRevoke === "held") {
+          return HELD;
+        }
+        if (opts.uploadRevoke === "fail") {
+          throw { code: "unknown", message: "boom" };
+        }
+        // The server's empty answer: no consent, no renewal, no status.
+        const upload = shareUploadOf({
+          endpoint_host: state.upload.endpoint_host,
+          schema_version: state.upload.schema_version,
+        });
+        state = { ...state, upload };
+        return { ok: true, upload };
+      },
+      "powerguesser/share/upload_now": () => {
+        if (opts.uploadNow === "fail") {
+          throw { code: "unknown", message: "boom" };
+        }
+        const refusals = {
+          stale: "stale_build",
+          not_allowed: "consent_required",
+          busy: "upload_busy",
+        } as const;
+        if (opts.uploadNow !== undefined && opts.uploadNow in refusals) {
+          const code = refusals[opts.uploadNow as keyof typeof refusals];
+          return { ok: false, refused: { code, details: {} } };
+        }
+        // The first poll read (3 s later) finds the upload finished.
+        uploadReads = 1;
+        const job = { state: "running" as const };
+        state = { ...state, upload: { ...state.upload, job } };
+        return { ok: true, job };
+      },
+      "powerguesser/share/upload_schedule": (msg: Record<string, unknown>) => {
+        if (opts.uploadSchedule === "fail") {
+          throw { code: "unknown", message: "boom" };
+        }
+        if (opts.uploadSchedule === "refused" || state.upload.consent === null) {
+          return { ok: false, refused: { code: "consent_required", details: {} } };
+        }
+        const enabled = msg.enabled === true;
+        const prev = state.upload.status;
+        const upload = shareUploadOf({
+          ...state.upload,
+          consent: { ...state.upload.consent, schedule: enabled },
+          status: {
+            last_attempt_ms: prev?.last_attempt_ms ?? null,
+            last_outcome: prev?.last_outcome ?? null,
+            last_code: prev?.last_code ?? null,
+            last_ok_bytes: prev?.last_ok_bytes ?? null,
+            last_ok_sha8: prev?.last_ok_sha8 ?? null,
+            failures: prev?.failures ?? 0,
+            next_at_ms: enabled ? SHARE_NOW_MS + 6 * 86_400_000 : null,
+          },
+        });
+        state = { ...state, upload };
+        return { ok: true, upload };
+      },
+      "powerguesser/share/set_category": (msg: Record<string, unknown>) => {
+        if (opts.category === "conflict") {
+          throw { code: "conflict", message: "the row changed" };
+        }
+        if (opts.category === "fail") {
+          throw { code: "unknown", message: "boom" };
+        }
+        state = {
+          ...state,
+          rows: state.rows.map((row) =>
+            row.kind === msg.kind && row.id === msg.target_id
+              ? { ...row, category: String(msg.category), category_source: "user" as const }
+              : row,
+          ),
+          stale: state.build !== null ? "category" : state.stale,
+        };
+        return null;
+      },
+      fetchWithAuth: (path: string): Response => {
+        const json = { "content-type": "application/json" };
+        if (opts.download === "not_found") {
+          state = { ...state, stale: "expired" };
+          return new Response(JSON.stringify({ code: "not_found" }), {
+            status: 404,
+            headers: json,
+          });
+        }
+        if (opts.download === "corrupt") {
+          return new Response(JSON.stringify({ code: "export_corrupt" }), {
+            status: 409,
+            headers: json,
+          });
+        }
+        void path;
+        return new Response(new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]), {
+          status: 200,
+          headers: { "content-type": "application/gzip" },
+        });
+      },
+    };
+  };
+}
+
+/** A category's label in the page language, for a toast probe. */
+function shareCategoryLabel(code: string): (lang: Lang) => string {
+  return (lang) => t(lang, `share.category.${code}` as StringKey);
+}
+
+/** The size limit as the banner prints it in the page language. */
+function shareLimitText(lang: Lang): string {
+  return formatBytes(lang, SHARE_LIMIT_BYTES);
+}
+
+/** A ready state: a built file and consent as given. */
+function shareReady(over: Partial<ShareState> = {}): ShareState {
+  return shareStateOf({ build: shareBuildOf(), ...over });
+}
+
+/** The cells of a ready file: contents, total, SHA, Download and both notices. */
+function shareReadyCells(): Record<string, CellProbe> {
+  return {
+    "SHR.ready.table": "share.table.heading",
+    "SHR.ready.size_note": "share.size_note",
+    "SHR.ready.hour": "share.hour_notice",
+    "SHR.ready.total": "share.total",
+    "SHR.ready.sha": "share.sha",
+    "SHR.ready.copy": "share.sha.copy",
+    "SHR.ready.rebuild": "share.build.rebuild",
+    "SHR.ready.dl": "share.dl.cta",
+    "SHR.ready.note": { key: "share.dl.note", params: { file: exportFileName(SHARE_SHA) } },
+  };
+}
+
+/** The Share scenarios: one per UI-SPEC fixture state, in the Verification
+ *  Matrix's order (loading and admin states, none, building, ready, stale,
+ *  category and manifest edge cases, refusals, download, copy, the XSS name, the
+ *  write flows, offline and the tab strip keys). A function, so the registry
+ *  above can call it at import. */
+function shareScenarios(): Scenario[] {
+  const buildClick: ClickSpec[] = [{ tag: "pg-button", key: "share.build.cta" }];
+  const downloadClick: ClickSpec[] = [{ tag: "pg-button", key: "share.dl.cta" }];
+  const confirmClick: ClickSpec[] = [{ tag: "pg-button", key: "share.cat.confirm" }];
+  const copyClick: ClickSpec[] = [{ tag: "pg-button", key: "share.sha.copy" }];
+  const consentClick: ClickSpec[] = [
+    { tag: "pg-share-consent-card", inner: "input[type=checkbox]" },
+  ];
+  const stale = (reason: string): ShareState => shareReady({ stale: reason });
+  const unknownRows = (count: number): ShareRow[] =>
+    shareRows().map((row, i) => {
+      // The first `count` rows are unknown; a stock unknown row beyond them becomes other.
+      let category = row.category;
+      if (i < count) {
+        category = "unknown";
+      } else if (row.category === "unknown") {
+        category = "other";
+      }
+      return { ...row, category };
+    });
+  const xssRows: ShareRow[] = [
+    shareRowOf({ name: XSS_NAME, expect: "d".repeat(16) }),
+    shareRowOf({
+      kind: "candidate",
+      id: "sig-x",
+      name: XSS_NAME,
+      category: "unknown",
+      category_source: "user",
+      expect: "e".repeat(16),
+    }),
+  ];
+  const refusal = (code: string, details: Record<string, number> = {}) => ({
+    ok: false,
+    refused: { code, details },
+  });
+
+  const scenarios: Scenario[] = [
+    {
+      // The first read is held: two static placeholders under aria-busy.
+      name: "loading",
+      answers: shareAnswers({ read: "held" }),
+      cells: { "SHR.loading": "common.loading" },
+    },
+    {
+      name: "read-error",
+      answers: shareAnswers({ read: "error" }),
+      cells: {
+        "SHR.err.heading": "share.error.heading",
+        "SHR.err.body": "share.error.body",
+        "SHR.err.retry": "error.retry",
+      },
+    },
+    {
+      name: "not-loaded",
+      answers: shareAnswers({ read: "not_loaded" }),
+      cells: { "SHR.notloaded": "error.not_loaded" },
+    },
+    {
+      name: "forbidden",
+      answers: shareAnswers({ read: "forbidden" }),
+      cells: {
+        "SHR.forbidden.heading": "forbidden.heading",
+        "SHR.forbidden.body": "share.forbidden.body",
+      },
+    },
+    {
+      // An empty profile: the intro and consent cards, then the state block.
+      name: "empty",
+      answers: shareAnswers({ state: shareStateOf({ empty: true, rows: [] }) }),
+      cells: {
+        "SHR.empty.intro": "share.heading",
+        "SHR.empty.consent": "share.consent.heading",
+        "SHR.empty.heading": "share.empty.heading",
+        "SHR.empty.body": "share.empty.body",
+      },
+    },
+    {
+      // Rows, consent off, no build: Download names why it is disabled.
+      name: "none",
+      answers: shareAnswers({}),
+      cells: {
+        "SHR.none.intro": "share.intro",
+        "SHR.none.never": "share.excluded",
+        "SHR.none.consent": "share.consent.label",
+        "SHR.none.consent_body": "share.consent.body",
+        "SHR.none.cat": "share.cat.heading",
+        "SHR.none.summary": { key: "share.cat.summary", params: { auto: 2, user: 1 } },
+        "SHR.none.build": "share.build.cta",
+        "SHR.none.dl": "share.dl.cta",
+        "SHR.none.reason": "share.dl.reason.none",
+      },
+    },
+    {
+      name: "building-first",
+      answers: shareAnswers({
+        state: shareStateOf({ job: { state: "running", code: null } }),
+      }),
+      cells: {
+        "SHR.building.button": "share.build.pending",
+        "SHR.building.status": "share.build.status",
+        "SHR.building.reason": "share.dl.reason.building",
+      },
+    },
+    {
+      // A rebuild over a ready build: the old table and SHA stay, nothing is stale.
+      name: "building-over-ready",
+      answers: shareAnswers({
+        state: shareReady({ job: { state: "running", code: null } }),
+      }),
+      cells: {
+        "SHR.rebuilding.button": "share.build.pending",
+        "SHR.rebuilding.status": "share.build.status",
+        "SHR.rebuilding.table": "share.table.heading",
+        "SHR.rebuilding.copy": "share.sha.copy",
+        "SHR.rebuilding.reason": "share.dl.reason.building",
+      },
+    },
+    {
+      // Window off: no window row and no window note.
+      name: "ready-window-off",
+      answers: shareAnswers({ state: shareReady() }),
+      cells: shareReadyCells(),
+    },
+    {
+      // Window on, 30 rows with 64-character names and the longest German label.
+      name: "ready-window-on",
+      answers: shareAnswers({
+        state: shareReady({
+          consent: { window: true },
+          rows: shareLongRows(30),
+          build: shareBuildOf({ sections: shareSections(true) }),
+        }),
+      }),
+      cells: {
+        ...shareReadyCells(),
+        "SHR.window.note": "share.window_note",
+        "SHR.window.row": "share.sec.window",
+        "SHR.window.other_resistive": "share.category.other_resistive",
+      },
+    },
+    {
+      name: "stale-consent",
+      answers: shareAnswers({ state: stale("consent") }),
+      cells: {
+        "SHR.stale.title": "share.stale.title",
+        "SHR.stale.reason": "share.stale.consent",
+        "SHR.stale.figures": "share.stale.figures",
+        "SHR.stale.rebuild": "share.build.rebuild",
+        "SHR.stale.dl_reason": "share.dl.reason.stale",
+        "SHR.stale.table": "share.table.heading",
+      },
+    },
+    {
+      name: "stale-category",
+      answers: shareAnswers({ state: stale("category") }),
+      cells: {
+        "SHR.stale.title": "share.stale.title",
+        "SHR.stale.reason": "share.stale.category",
+        "SHR.stale.dl_reason": "share.dl.reason.stale",
+      },
+    },
+    {
+      name: "stale-data",
+      answers: shareAnswers({ state: stale("data") }),
+      cells: {
+        "SHR.stale.title": "share.stale.title",
+        "SHR.stale.reason": "share.stale.data",
+        "SHR.stale.dl_reason": "share.dl.reason.stale",
+      },
+    },
+    {
+      name: "stale-expired",
+      answers: shareAnswers({ state: stale("expired") }),
+      cells: {
+        "SHR.stale.title": "share.stale.title",
+        "SHR.stale.reason": "share.stale.expired",
+        "SHR.stale.dl_reason": "share.dl.reason.stale",
+      },
+    },
+    {
+      // A code a newer server adds: the generic sentence names it.
+      name: "stale-unknown",
+      answers: shareAnswers({ state: stale("future_reason") }),
+      cells: {
+        "SHR.stale.title": "share.stale.title",
+        "SHR.stale.reason": { key: "share.stale.unknown", params: { code: "future_reason" } },
+        "SHR.stale.dl_reason": "share.dl.reason.stale",
+      },
+    },
+    {
+      // No `unknown` category: no notice.
+      name: "unknown-0",
+      answers: shareAnswers({ state: shareStateOf({ rows: unknownRows(0) }) }),
+      cells: { "SHR.unknown0.cat": "share.cat.heading" },
+    },
+    {
+      name: "unknown-1",
+      answers: shareAnswers({ state: shareStateOf({ rows: unknownRows(1) }) }),
+      cells: { "SHR.unknown1.notice": "share.cat.unknown.one" },
+    },
+    {
+      name: "unknown-3",
+      answers: shareAnswers({ state: shareStateOf({ rows: unknownRows(3) }) }),
+      cells: {
+        "SHR.unknown3.notice": { key: "share.cat.unknown.other", params: { n: 3 } },
+      },
+    },
+    {
+      // Suggested and user-set rows side by side: Confirm only on the suggested.
+      name: "mixed-sources",
+      answers: shareAnswers({}),
+      cells: {
+        "SHR.mixed.llm": "share.catsrc.llm",
+        "SHR.mixed.user": "share.catsrc.user",
+        "SHR.mixed.confirm": "share.cat.confirm",
+        "SHR.mixed.kind_device": "share.kind.device",
+        "SHR.mixed.kind_candidate": "share.kind.candidate",
+      },
+    },
+    {
+      // A category code outside the 15 adds one selected, disabled option.
+      name: "unrecognised-category",
+      answers: shareAnswers({
+        state: shareStateOf({
+          rows: [shareRowOf({ category: "future_cat" }), ...shareRows().slice(1)],
+        }),
+      }),
+      cells: {
+        "SHR.unrecognised": { key: "share.category.unrecognised", params: { code: "future_cat" } },
+      },
+    },
+    {
+      // A row with no name and no run count prints the placeholders, never 0.
+      name: "missing-name-and-runs",
+      answers: shareAnswers({
+        state: shareStateOf({
+          rows: [shareRowOf({ name: null, n_runs: null }), ...shareRows().slice(1)],
+        }),
+      }),
+      cells: {
+        "SHR.noname": "candidate.unnamed",
+        "SHR.noruns": "common.na",
+      },
+    },
+    {
+      // A manifest with figures missing: n/a, never 0.
+      name: "missing-figure",
+      answers: shareAnswers({
+        state: shareReady({
+          build: shareBuildOf({
+            total_bytes: null,
+            sections: [
+              { id: "signatures", bytes: null, counts: {} },
+              { id: "traces", bytes: 3_000, counts: {} },
+              { id: "validation", bytes: 9_440, counts: { n: 6 } },
+              { id: "window", bytes: null, counts: {} },
+            ],
+          }),
+        }),
+      }),
+      cells: {
+        "SHR.figure.na": "common.na",
+        "SHR.figure.sig": "share.sec.signatures",
+        "SHR.figure.window": "share.window_note",
+      },
+    },
+    {
+      // A section id this panel does not know prints the generic label.
+      name: "unknown-section",
+      answers: shareAnswers({
+        state: shareReady({
+          build: shareBuildOf({
+            sections: [
+              ...shareSections(false),
+              { id: "future-section", bytes: 1_200, counts: { n: 3 } },
+            ],
+          }),
+        }),
+      }),
+      cells: {
+        "SHR.section.unknown": { key: "share.sec.unknown", params: { id: "future-section" } },
+      },
+    },
+    {
+      name: "refusal-already-running",
+      answers: shareAnswers({ build: refusal("already_running") }),
+      steps: buildClick,
+      cells: { "SHR.refusal.running": "banner.share_already_running" },
+    },
+    {
+      name: "refusal-too-large",
+      answers: shareAnswers({ build: refusal("too_large", { limit_bytes: SHARE_LIMIT_BYTES }) }),
+      steps: buildClick,
+      cells: {
+        "SHR.refusal.large": {
+          key: "banner.share_too_large",
+          params: { limit: shareLimitText },
+        },
+      },
+    },
+    {
+      name: "refusal-empty-profile",
+      answers: shareAnswers({ build: refusal("empty_profile") }),
+      steps: buildClick,
+      cells: { "SHR.refusal.empty": "banner.share_empty" },
+    },
+    {
+      name: "refusal-build-failed",
+      answers: shareAnswers({ build: refusal("build_failed") }),
+      steps: buildClick,
+      cells: {
+        "SHR.refusal.failed": { key: "banner.share_failed", params: { code: "build_failed" } },
+      },
+    },
+    {
+      // Download 200: one anchor, the file name tied to the SHA, the toast.
+      name: "download-ok",
+      answers: shareAnswers({ state: shareReady(), download: "ok" }),
+      steps: downloadClick,
+      cells: {
+        "SHR.download.toast": {
+          key: "toast.share_downloaded",
+          params: { file: exportFileName(SHARE_SHA) },
+        },
+      },
+    },
+    {
+      // Download 404: the pruned build turns the page stale `expired`.
+      name: "download-404",
+      answers: shareAnswers({ state: shareReady(), download: "not_found" }),
+      steps: downloadClick,
+      cells: {
+        "SHR.download404.reason": "share.stale.expired",
+        "SHR.download404.rebuild": "share.build.rebuild",
+      },
+    },
+    {
+      // Download 409: nothing is saved, the corrupt banner shows.
+      name: "download-corrupt",
+      answers: shareAnswers({ state: shareReady(), download: "corrupt" }),
+      steps: downloadClick,
+      cells: { "SHR.download409.banner": "banner.share_corrupt" },
+    },
+    {
+      // Copy with a clipboard (a stub that records what it was given).
+      name: "copy-clipboard",
+      answers: shareAnswers({ state: shareReady() }),
+      before: () => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: (text: string): Promise<void> => {
+              // main.ts's evidence record (`__pgState`); the audit compares it
+              // with the 64 hex characters of the build id.
+              (window as unknown as { __pgState: { clipboardText: string | null } }).__pgState.clipboardText = text;
+              return Promise.resolve();
+            },
+          },
+        });
+      },
+      steps: copyClick,
+      cells: { "SHR.copy.toast": "toast.share_sha_copied" },
+    },
+    {
+      // Copy with `navigator.clipboard` undefined (plain http on the LAN): the
+      // Range selection fallback. The probe is the card itself; the toast is
+      // either outcome, so shareSurfaceReasons asserts the selected text.
+      name: "copy-no-clipboard",
+      answers: shareAnswers({ state: shareReady() }),
+      before: () => {
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      },
+      steps: copyClick,
+      cells: { "SHR.copy.sha": "share.sha" },
+    },
+    {
+      // The Phase 10 XSS name in the rows, both aria-labels and the category toast.
+      name: "xss-names",
+      answers: shareAnswers({ state: shareReady({ rows: xssRows }) }),
+      steps: confirmClick,
+      cells: {
+        "SHR.xss.toast": {
+          key: "toast.share_category",
+          params: { name: XSS_NAME, category: shareCategoryLabel("kettle") },
+        },
+        "SHR.xss.cat": "share.cat.heading",
+      },
+    },
+    {
+      // Consent on: one write, the toast, and the stale notice over the build.
+      name: "consent-write",
+      answers: shareAnswers({ state: shareReady() }),
+      steps: consentClick,
+      cells: {
+        "SHR.consent.toast": "toast.share_consent_on",
+        "SHR.consent.stale": "share.stale.consent",
+      },
+    },
+    {
+      // A refused write: the box reverts and the action-error banner shows.
+      name: "consent-write-fails",
+      answers: shareAnswers({ state: shareReady(), consent: "fail" }),
+      steps: consentClick,
+      cells: {
+        "SHR.consent.error": { key: "error.generic", params: { code: "unknown" } },
+      },
+    },
+    {
+      // A select change writes at once: the meta flips to Set by you.
+      name: "category-select",
+      answers: shareAnswers({ state: shareReady() }),
+      steps: [{ tag: "pg-share-categories-card", inner: "select", value: "oven" }],
+      cells: {
+        "SHR.catsel.toast": {
+          key: "toast.share_category",
+          params: { name: "Kettle", category: shareCategoryLabel("oven") },
+        },
+        "SHR.catsel.user": "share.catsrc.user",
+        "SHR.catsel.stale": "share.stale.category",
+      },
+    },
+    {
+      // Confirm accepts the suggestion unchanged and disappears with the write.
+      name: "category-confirm",
+      answers: shareAnswers({ state: shareReady() }),
+      steps: confirmClick,
+      cells: {
+        "SHR.catconf.toast": {
+          key: "toast.share_category",
+          params: { name: "Kettle", category: shareCategoryLabel("kettle") },
+        },
+        "SHR.catconf.stale": "share.stale.category",
+      },
+    },
+    {
+      name: "category-conflict",
+      answers: shareAnswers({ state: shareReady(), category: "conflict" }),
+      steps: confirmClick,
+      cells: {
+        "SHR.catconflict.banner": "banner.share_conflict",
+        "SHR.catconflict.reload": "banner.share_reload",
+      },
+    },
+    {
+      // Offline: every write control is aria-disabled or disabled and focusable.
+      name: "offline",
+      answers: shareAnswers({ state: shareReady() }),
+      offline: true,
+      cells: {
+        "SHR.offline.banner": "banner.offline",
+        "SHR.offline.rebuild": "share.build.rebuild",
+      },
+    },
+    {
+      // The four-tab strip by keyboard: ArrowRight wraps to Review, End reaches
+      // Share, Home reaches Review, ArrowLeft wraps back to Share.
+      name: "tab-keys",
+      answers: shareAnswers({ state: shareReady() }),
+      steps: [
+        { tag: "button", key: "tab.share", press: "ArrowRight" },
+        { tag: "button", key: "tab.review", press: "End" },
+        { tag: "button", key: "tab.share", press: "Home" },
+        { tag: "button", key: "tab.review", press: "ArrowLeft" },
+      ],
+      cells: { "SHR.tabs.share": "share.heading" },
+    },
+    ...shareUploadScenarios(),
+  ];
+  // A scenario that clicks changes a button's fill or a tab's state; it settles
+  // for 300 ms so no probe reads a frame inside the 120 ms background fade.
+  return scenarios.map((scenario) =>
+    scenario.steps !== undefined ? { ...scenario, settle: scenario.settle ?? 300 } : scenario,
+  );
+}
+
+// --- Plan 17-11: the upload surface fixtures (UI-SPEC Verification Matrix 76-92) --
+// Every state the matrix lead paragraph lists, as Share scenarios named `up-*`
+// (the planner's names; frontend/test/audit.test.ts pins them as
+// UPLOAD_MATRIX_FIXTURES, with the existing `forbidden` and `offline` scenarios).
+// A static state is a read model the first read serves; a flow scenario clicks
+// through the real panel and reads what the page shows afterwards.
+
+/** One probe of a scenario: an i18n key, or a key with its placeholder values. */
+type UpCell = StringKey | [StringKey, Record<string, ProbeParam>];
+
+/** The cell map of one `up-*` scenario: ids are `UP.<scenario>.<index>.<key>`, so
+ *  the same key may be probed twice with different values. */
+function upCells(name: string, items: UpCell[]): Record<string, CellProbe> {
+  const out: Record<string, CellProbe> = {};
+  items.forEach((item, index) => {
+    const [key, params] = typeof item === "string" ? [item, undefined] : item;
+    out[`UP.${name}.${index}.${key}`] = params === undefined ? key : { key, params };
+  });
+  return out;
+}
+
+
+/** A time in the Home Assistant zone, in the page language. */
+function upWhen(ms: number): ProbeParam {
+  return (lang) => formatWhen(ms, SHARE_TZ, lang) ?? "";
+}
+
+/** The `{when}: {outcome}` text of the Last attempt row. */
+function upAttempt(ms: number, outcome: StringKey, code: string): UpCell {
+  return [
+    "share.upload.status.attempt",
+    { when: upWhen(ms), outcome: (lang) => t(lang, outcome, { code }) },
+  ];
+}
+
+/** The ten values of the data-use card with the placeholders the card passes. */
+function upPrivacyCells(host: string): UpCell[] {
+  const na: ProbeParam = (lang) => t(lang, "common.na");
+  return [
+    "share.priv.heading",
+    "share.priv.lead",
+    ["share.priv.controller", { name: na, address: na, mailbox: PRIVACY_FACTS.mailbox }],
+    "share.priv.purpose",
+    "share.priv.data",
+    ["share.priv.recipient", { host }],
+    ["share.priv.country", { country: na }],
+    "share.priv.conn",
+    "share.priv.retention",
+    "share.priv.rights",
+    ["share.priv.deletion", { mailbox: PRIVACY_FACTS.mailbox }],
+    "share.priv.basis",
+    "share.priv.link",
+  ];
+}
+
+/** A finished, accepted upload some time ago (the status block's Last upload row). */
+function upOk(over: Partial<ShareUploadStatus> = {}): ShareUploadStatus {
+  return shareStatusOf({
+    last_attempt_ms: SHARE_NOW_MS - 3_600_000,
+    last_outcome: "ok",
+    last_ok_bytes: 118_472,
+    last_ok_sha8: "0123abcd",
+    ...over,
+  });
+}
+
+/** A consent over a built preview: state C, or B with `renewal`, as the scenario
+ *  says. `over` changes the rest of the read model (the preview, the window). */
+function upState(upload: Partial<ShareUpload> = {}, over: Partial<ShareState> = {}): ShareState {
+  return shareReady({
+    upload: shareUploadOf({ consent: shareConsentOf(), ...upload }),
+    ...over,
+  });
+}
+
+
+/** A renewal scenario (state B): the codes the server lists, the current window
+ *  setting the scope item follows, and the items the notice must print. */
+function upRenewal(
+  name: string,
+  codes: string[],
+  windowNow: boolean,
+  items: UpCell[],
+): Scenario {
+  return {
+    name,
+    answers: shareAnswers({
+      state: upState({ renewal: codes, status: upOk() }, { consent: { window: windowNow } }),
+    }),
+    cells: upCells(name, [
+      "share.upload.renew.title",
+      "share.upload.renew.body",
+      ...items,
+      "share.upload.reconsent.cta",
+      "share.upload.status.state.paused",
+      "share.upload.status.next.paused",
+      "share.upload.withdraw.cta",
+    ]),
+  };
+}
+
+/** A static status scenario in state C: one status, the schedule flag, the rows
+ *  the scenario names. */
+function upStatus(
+  name: string,
+  status: ShareUploadStatus | null,
+  schedule: boolean,
+  items: UpCell[],
+  over: Partial<ShareUpload> = {},
+): Scenario {
+  return {
+    name,
+    answers: shareAnswers({
+      state: upState({ consent: shareConsentOf({ schedule }), status, ...over }),
+    }),
+    cells: upCells(name, ["share.upload.status.heading", ...items]),
+  };
+}
+
+function shareUploadScenarios(): Scenario[] {
+  const failedAt = SHARE_NOW_MS - 600_000;
+  return [
+    {
+      // State A over a built preview: the data-use card and the consent form.
+      name: "up-off-profile",
+      answers: shareAnswers({ state: shareReady() }),
+      cells: upCells("off-profile", [
+        ...upPrivacyCells(SHARE_HOST),
+        "share.upload.heading",
+        "share.upload.off.body",
+        ["share.upload.dest", UP_HOST],
+        "share.upload.scope.off",
+        "share.upload.tick",
+        "share.upload.consent.cta",
+        "share.upload.consent.reason",
+        "share.consent.upload_note",
+      ]),
+    },
+    {
+      // State C, schedule off, no attempt yet: the status block, Upload now with
+      // its note, the weekly checkbox and Withdraw.
+      name: "up-on",
+      answers: shareAnswers({ state: upState() }),
+      cells: upCells("on", [
+        "share.upload.status.heading",
+        "share.upload.status.state.on",
+        "share.upload.status.never",
+        "share.upload.status.next.none",
+        "share.upload.status.scope.off",
+        "share.upload.status.id.hint",
+        ["share.upload.now.note", { ...UP_HOST, sha: UP_SHA8 }],
+        "share.upload.schedule.label",
+        "share.upload.schedule.body",
+        "share.upload.withdraw.cta",
+        "share.upload.withdraw.note",
+      ]),
+    },
+    {
+      // State C with the power window on and in the file.
+      name: "up-on-window",
+      answers: shareAnswers({
+        state: upState(
+          { consent: shareConsentOf({ scope_window: true }) },
+          { consent: { window: true }, build: shareBuildOf({ sections: shareSections(true) }) },
+        ),
+      }),
+      cells: upCells("on-window", [
+        "share.upload.status.scope.on",
+        "share.window_note",
+        "share.sec.window",
+        "share.consent.upload_note",
+      ]),
+    },
+    upRenewal("up-renewal-endpoint", ["endpoint"], false, [
+      ["share.upload.renew.endpoint", UP_HOST],
+    ]),
+    upRenewal("up-renewal-schema", ["schema"], false, ["share.upload.renew.schema"]),
+    upRenewal("up-renewal-text", ["text"], false, ["share.upload.renew.text"]),
+    upRenewal("up-renewal-scope", ["scope"], true, ["share.upload.renew.scope_on"]),
+    // All four, listed by the server out of order: the notice prints the fixed order.
+    upRenewal("up-renewal-all", ["scope", "text", "schema", "endpoint"], false, [
+      ["share.upload.renew.endpoint", UP_HOST],
+      "share.upload.renew.schema",
+      "share.upload.renew.text",
+      "share.upload.renew.scope_off",
+    ]),
+    upRenewal("up-renewal-unknown", ["future_code"], false, [
+      ["share.upload.renew.unknown", { code: "future_code" }],
+    ]),
+    {
+      // State D: an empty profile with a consent keeps status and Withdraw.
+      name: "up-empty-consent",
+      answers: shareAnswers({
+        state: shareStateOf({
+          empty: true,
+          rows: [],
+          upload: shareUploadOf({ consent: shareConsentOf(), status: upOk() }),
+        }),
+      }),
+      cells: upCells("empty-consent", [
+        "share.empty.heading",
+        "share.upload.heading",
+        "share.upload.status.heading",
+        "share.upload.now.cta",
+        "share.upload.reason.empty",
+        "share.upload.withdraw.cta",
+      ]),
+    },
+    {
+      // An empty profile without a consent shows no upload card at all.
+      name: "up-empty-no-consent",
+      answers: shareAnswers({ state: shareStateOf({ empty: true, rows: [] }) }),
+      cells: upCells("empty-no-consent", [
+        "share.empty.heading",
+        "share.consent.heading",
+        "share.consent.upload_note",
+      ]),
+    },
+    {
+      // Offline with a consent: every card 6 write control is aria-disabled.
+      name: "up-offline",
+      answers: shareAnswers({ state: upState() }),
+      offline: true,
+      cells: upCells("offline", [
+        "banner.offline",
+        "share.upload.now.cta",
+        "share.upload.schedule.label",
+        "share.upload.withdraw.cta",
+      ]),
+    },
+    {
+      // The consent write in flight: the tick and the button are aria-disabled
+      // with Saving… under the button.
+      name: "up-consent-pending",
+      answers: shareAnswers({ state: shareReady(), uploadConsent: "held" }),
+      steps: [UP_TICK, UP_GIVE],
+      cells: upCells("consent-pending", ["share.upload.saving", "share.upload.consent.cta"]),
+    },
+    {
+      // The withdrawal in flight.
+      name: "up-withdraw-pending",
+      answers: shareAnswers({ state: upState(), uploadRevoke: "held" }),
+      steps: [UP_WITHDRAW],
+      cells: upCells("withdraw-pending", ["share.upload.saving", "share.upload.withdraw.cta"]),
+    },
+    {
+      // The server refuses `consent_mismatch`: the banner with Reload, state A stays.
+      name: "up-consent-mismatch",
+      answers: shareAnswers({ state: shareReady(), uploadConsent: "mismatch" }),
+      steps: [UP_TICK, UP_GIVE],
+      cells: upCells("consent-mismatch", [
+        "banner.upload_consent_mismatch",
+        "banner.reload_action",
+        "share.upload.consent.cta",
+      ]),
+    },
+    {
+      // The Phase 10 XSS name as the host, a hostile sharing ID and a hostile code.
+      name: "up-xss",
+      answers: shareAnswers({
+        state: shareReady({
+          upload: shareUploadOf({
+            endpoint_host: XSS_NAME,
+            consent: shareConsentOf({ id8: "<b>a1</b>" }),
+            renewal: ["endpoint"],
+            status: shareStatusOf({
+              last_attempt_ms: failedAt,
+              last_outcome: "failed",
+              last_code: XSS_NAME,
+              failures: 1,
+            }),
+          }),
+        }),
+      }),
+      cells: upCells("xss", [
+        ["share.priv.recipient", { host: XSS_NAME }],
+        ["share.upload.dest", { host: XSS_NAME }],
+        ["share.upload.renew.endpoint", { host: XSS_NAME }],
+        upAttempt(failedAt, "share.upload.outcome.failed", XSS_NAME),
+      ]),
+    },
+    {
+      name: "up-preview-none",
+      answers: shareAnswers({
+        state: shareStateOf({ upload: shareUploadOf({ consent: shareConsentOf() }) }),
+      }),
+      cells: upCells("preview-none", ["share.upload.now.cta", "share.dl.reason.none"]),
+    },
+    {
+      name: "up-preview-building",
+      answers: shareAnswers({
+        state: shareStateOf({
+          job: { state: "running", code: null },
+          upload: shareUploadOf({ consent: shareConsentOf() }),
+        }),
+      }),
+      cells: upCells("preview-building", ["share.upload.now.cta", "share.dl.reason.building"]),
+    },
+    {
+      // Stale after an upload: card 6's Last upload row still shows its SHA.
+      name: "up-preview-stale",
+      answers: shareAnswers({
+        state: upState({ status: upOk({ last_ok_sha8: UP_SHA8 }) }, { stale: "category" }),
+      }),
+      cells: upCells("preview-stale", [
+        "share.upload.now.cta",
+        "share.dl.reason.stale",
+        "share.stale.title",
+        "share.upload.status.last.term",
+      ]),
+    },
+    {
+      // Ready and not uploaded: an older file was uploaded before.
+      name: "up-preview-ready",
+      answers: shareAnswers({ state: upState({ status: upOk() }) }),
+      cells: upCells("preview-ready", [
+        ["share.upload.now.note", { ...UP_HOST, sha: UP_SHA8 }],
+        "share.upload.status.last.term",
+        upAttempt(SHARE_NOW_MS - 3_600_000, "share.upload.outcome.ok", "ok"),
+      ]),
+    },
+    {
+      // Ready and already uploaded: Upload now is disabled with the same-file reason.
+      name: "up-preview-uploaded",
+      answers: shareAnswers({
+        state: upState({ preview_uploaded: true, status: upOk({ last_ok_sha8: UP_SHA8 }) }),
+      }),
+      cells: upCells("preview-uploaded", [
+        "share.upload.now.cta",
+        "share.upload.reason.same",
+        "share.upload.status.last.term",
+      ]),
+    },
+    {
+      // An upload running: Uploading…, aria-disabled, the sending line.
+      name: "up-in-flight",
+      answers: shareAnswers({ state: upState({ job: { state: "running" } }) }),
+      cells: upCells("in-flight", ["share.upload.now.pending", ["share.upload.now.status", UP_HOST]]),
+    },
+    upStatus(
+      "up-outcome-failed",
+      upOk({ last_attempt_ms: failedAt, last_outcome: "failed", last_code: "timeout", failures: 1 }),
+      false,
+      [
+        upAttempt(failedAt, "share.upload.outcome.failed", "timeout"),
+        "share.upload.status.failures.term",
+        "share.upload.status.last.term",
+      ],
+    ),
+    upStatus(
+      "up-outcome-rejected",
+      upOk({ last_attempt_ms: failedAt, last_outcome: "failed", last_code: "http_413", failures: 1 }),
+      false,
+      [
+        upAttempt(failedAt, "share.upload.outcome.failed", "http_413"),
+        "share.upload.status.failures.term",
+      ],
+    ),
+    upStatus(
+      "up-outcome-deferred-on",
+      upOk({
+        last_attempt_ms: failedAt,
+        last_outcome: "deferred",
+        last_code: "http_503",
+        next_at_ms: UP_NEXT_MS,
+      }),
+      true,
+      [
+        upAttempt(failedAt, "share.upload.outcome.deferred", "http_503"),
+        "share.upload.status.next.term",
+      ],
+    ),
+    upStatus(
+      "up-outcome-deferred-off",
+      upOk({ last_attempt_ms: failedAt, last_outcome: "deferred", last_code: "http_503" }),
+      false,
+      [upAttempt(failedAt, "share.upload.outcome.deferred_manual", "http_503")],
+    ),
+    upStatus(
+      "up-outcome-skipped",
+      upOk({ last_attempt_ms: failedAt, last_outcome: "skipped_unchanged" }),
+      true,
+      [upAttempt(failedAt, "share.upload.outcome.skipped_unchanged", "skipped_unchanged")],
+    ),
+    upStatus(
+      "up-outcome-unknown",
+      upOk({ last_attempt_ms: failedAt, last_outcome: "future_outcome", last_code: "x_42" }),
+      false,
+      [upAttempt(failedAt, "share.upload.outcome.unknown", "x_42")],
+    ),
+    upStatus(
+      "up-status-no-attempt",
+      shareStatusOf(),
+      false,
+      ["share.upload.status.never", "share.upload.status.next.none"],
+    ),
+    upStatus(
+      "up-status-3-failures",
+      upOk({ last_attempt_ms: failedAt, last_outcome: "failed", last_code: "http_500", failures: 3 }),
+      true,
+      [
+        upAttempt(failedAt, "share.upload.outcome.failed", "http_500"),
+        "share.upload.status.failures.term",
+      ],
+    ),
+    upStatus(
+      // Missing figures: no attempt time, no size; the SHA is known.
+      "up-status-missing",
+      shareStatusOf({ last_outcome: "ok", last_ok_sha8: "0123abcd" }),
+      false,
+      ["share.upload.status.never", "share.upload.status.last.term"],
+    ),
+    {
+      // Upload now, accepted: the toast with the size and the host, then the
+      // button disabled with the same-file reason.
+      name: "up-now-ok",
+      answers: shareAnswers({ state: upState(), uploadOutcome: "ok" }),
+      steps: [UP_NOW],
+      settle: UP_POLL_SETTLE_MS,
+      cells: upCells("now-ok", [
+        [
+          "toast.upload_done",
+          { size: (lang) => formatBytes(lang, 118_472), host: SHARE_HOST },
+        ],
+        "share.upload.reason.same",
+        upAttempt(SHARE_NOW_MS + 120_000, "share.upload.outcome.ok", "ok"),
+      ]),
+    },
+    {
+      // The upload failed: the focused danger banner with the server's code.
+      name: "up-now-failed",
+      answers: shareAnswers({ state: upState(), uploadOutcome: "failed" }),
+      steps: [UP_NOW],
+      settle: UP_POLL_SETTLE_MS,
+      cells: upCells("now-failed", [
+        ["banner.upload_failed", { code: "timeout" }],
+        upAttempt(SHARE_NOW_MS + 120_000, "share.upload.outcome.failed", "timeout"),
+      ]),
+    },
+    {
+      // The collection server rejected the file (413).
+      name: "up-now-rejected",
+      answers: shareAnswers({ state: upState(), uploadOutcome: "rejected" }),
+      steps: [UP_NOW],
+      settle: UP_POLL_SETTLE_MS,
+      cells: upCells("now-rejected", [
+        ["banner.upload_rejected", { code: "http_413" }],
+        "share.upload.status.failures.term",
+      ]),
+    },
+    {
+      // The collection server is busy: a neutral toast, no banner.
+      name: "up-now-deferred",
+      answers: shareAnswers({ state: upState(), uploadOutcome: "deferred" }),
+      steps: [UP_NOW],
+      settle: UP_POLL_SETTLE_MS,
+      cells: upCells("now-deferred", [
+        "toast.upload_deferred",
+        upAttempt(SHARE_NOW_MS + 120_000, "share.upload.outcome.deferred_manual", "http_503"),
+      ]),
+    },
+    {
+      name: "up-refused-stale",
+      answers: shareAnswers({ state: upState(), uploadNow: "stale" }),
+      steps: [UP_NOW],
+      cells: upCells("refused-stale", ["banner.upload_stale", "share.upload.now.cta"]),
+    },
+    {
+      name: "up-refused-consent",
+      answers: shareAnswers({ state: upState(), uploadNow: "not_allowed" }),
+      steps: [UP_NOW],
+      cells: upCells("refused-consent", ["banner.upload_not_allowed", "share.upload.now.cta"]),
+    },
+    {
+      name: "up-refused-busy",
+      answers: shareAnswers({ state: upState(), uploadNow: "busy" }),
+      steps: [UP_NOW],
+      cells: upCells("refused-busy", ["banner.upload_busy", "share.upload.now.cta"]),
+    },
+    {
+      // The weekly schedule on, with the next planned time.
+      name: "up-schedule-on",
+      answers: shareAnswers({
+        state: upState({
+          consent: shareConsentOf({ schedule: true }),
+          status: upOk({ next_at_ms: UP_NEXT_MS }),
+        }),
+      }),
+      cells: upCells("schedule-on", [
+        "share.upload.schedule.label",
+        "share.upload.schedule.body",
+        "share.upload.status.next.term",
+      ]),
+    },
+    {
+      // One write, then the toast with the next planned time in the HA zone.
+      name: "up-schedule-toggle-on",
+      answers: shareAnswers({ state: upState() }),
+      steps: [UP_SCHEDULE],
+      cells: upCells("schedule-toggle-on", [
+        ["toast.upload_schedule_on", { when: upWhen(UP_NEXT_MS) }],
+        "share.upload.schedule.label",
+      ]),
+    },
+    {
+      // Turning it off: Not scheduled, nothing else on the card changes.
+      name: "up-schedule-toggle-off",
+      answers: shareAnswers({
+        state: upState({
+          consent: shareConsentOf({ schedule: true }),
+          status: upOk({ next_at_ms: UP_NEXT_MS }),
+        }),
+      }),
+      steps: [UP_SCHEDULE],
+      cells: upCells("schedule-toggle-off", [
+        "toast.upload_schedule_off",
+        "share.upload.status.next.none",
+      ]),
+    },
+    {
+      // A failed write reverts the box and shows the action-error banner.
+      name: "up-schedule-fails",
+      answers: shareAnswers({ state: upState(), uploadSchedule: "fail" }),
+      steps: [UP_SCHEDULE],
+      cells: upCells("schedule-fails", [
+        ["error.generic", { code: "unknown" }],
+        "share.upload.schedule.label",
+      ]),
+    },
+    {
+      // Consent given: state C, the tick cleared, the toast, focus on the heading.
+      name: "up-consent-ok",
+      answers: shareAnswers({ state: shareReady() }),
+      steps: [UP_TICK, UP_GIVE],
+      cells: upCells("consent-ok", [
+        "toast.upload_consented",
+        "share.upload.status.heading",
+        "share.upload.withdraw.cta",
+        "share.upload.schedule.label",
+      ]),
+    },
+    {
+      // Consent again after a renewal: state C, the schedule unchecked.
+      name: "up-reconsent",
+      answers: shareAnswers({
+        state: upState({ renewal: ["text"], status: upOk() }),
+      }),
+      steps: [UP_TICK, UP_REGIVE],
+      cells: upCells("reconsent", [
+        "toast.upload_consented",
+        "share.upload.status.state.on",
+        "share.upload.schedule.label",
+      ]),
+    },
+    {
+      // Withdrawn in one press: state A, the toast, focus on the heading.
+      name: "up-withdraw-ok",
+      answers: shareAnswers({ state: upState({ status: upOk() }) }),
+      steps: [UP_WITHDRAW],
+      cells: upCells("withdraw-ok", [
+        "toast.upload_withdrawn",
+        "share.upload.off.body",
+        "share.upload.consent.cta",
+        "share.consent.upload_note",
+      ]),
+    },
+    {
+      // Toggling the power window with a consent: the paused toast, and the next
+      // read shows state B with the scope item.
+      name: "up-window-pause",
+      answers: shareAnswers({ state: upState({ status: upOk() }) }),
+      steps: [UP_WINDOW],
+      cells: upCells("window-pause", [
+        "toast.share_consent_on_paused",
+        "share.upload.renew.title",
+        "share.upload.renew.scope_on",
+        "share.upload.status.state.paused",
+      ]),
+    },
+  ];
 }
 
 // --- Plan 13-10: the dismissal-surface fixture builders ---------------------

@@ -1,10 +1,13 @@
 // `pg-device-detail`: the device detail pane (UI-SPEC S13).
 //
 // Cards 32 px apart, in order: header, the proposal card (when an update is
-// available), Validation, Drift, Power traces, Evidence. The only writing
-// controls are `Accept update` and `Discard update` on the proposal card (UI-SPEC
-// S15, item 41); the rest is read-only (no accept/retrain/retire/run_validation
-// control). The figures come
+// available), the pending-merge or Last-merge card, the Back-filled history card
+// (when a back-fill exists), Validation, Drift, Power traces, Evidence. The
+// writing controls are `Accept update` and `Discard update` on the proposal card
+// (UI-SPEC S15, item 41), `Add a candidate…` and `Undo merge…` for merges, and
+// `Back-fill history…` with the back-fill card's `Run again…` / `Remove
+// back-filled history…` / `Cancel back-fill`; the rest is read-only (no
+// accept/retrain/retire/run_validation control). The figures come
 // from the live device view (the server's `devices/detail`), never the report's
 // confirmed_devices snapshot (D-15). A missing number prints `common.na`; the
 // name wraps with `overflow-wrap: anywhere`. Names and text are bindings (D-06)
@@ -15,7 +18,10 @@ import { tokens } from "../styles/tokens.ts";
 import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatDecimal, formatRange, formatWhen } from "../lib/format.ts";
 import { validationChip } from "../lib/devices-view.ts";
+import { backfillCardState } from "../lib/backfill-view.ts";
 import {
+  type BackfillState,
+  type DeviceBackfill,
   type DeviceDrift,
   type DeviceProposal,
   type DeviceRow,
@@ -24,6 +30,7 @@ import {
   type MergeUndo,
   type PendingMerge,
 } from "../lib/api.ts";
+import "./pg-backfill-card.ts";
 import "./pg-chip.ts";
 import "./pg-drift.ts";
 import "./pg-evidence.ts";
@@ -57,6 +64,12 @@ export class PgDeviceDetail extends LitElement {
     pendingStart: { type: Number },
     // The tombstone id whose restore is in flight (UI-SPEC S21 loading).
     pendingRestoreId: { type: String },
+    // The device's back-fill block, or null (D-11).
+    backfill: { attribute: false },
+    // The device's back-fill state read, or null (D-08).
+    backfillState: { attribute: false },
+    // "cancel" while a back-fill cancel is in flight (D-08).
+    backfillPending: { type: String },
   };
 
   declare lang: Lang;
@@ -75,6 +88,9 @@ export class PgDeviceDetail extends LitElement {
   declare mergeUndo: MergeUndo | null;
   declare pendingStart: number | null;
   declare pendingRestoreId: string | null;
+  declare backfill: DeviceBackfill | null;
+  declare backfillState: BackfillState | null;
+  declare backfillPending: string | null;
 
   static styles = [
     tokens,
@@ -213,6 +229,13 @@ export class PgDeviceDetail extends LitElement {
     );
   }
 
+  /** Tell the panel to open the back-fill preview dialog for this device (D-07). */
+  private _emitBackfillOpen(): void {
+    this.dispatchEvent(
+      new CustomEvent("pg-backfill-open", { bubbles: true, composed: true }),
+    );
+  }
+
   private _chips(lang: Lang) {
     const out = [html`<pg-chip .label=${t(lang, validationChip(this.device))}></pg-chip>`];
     if (this.device.drift) {
@@ -260,6 +283,13 @@ export class PgDeviceDetail extends LitElement {
                 .disabled=${this.disabled}
                 @click=${() => this._emitMergeOpen()}
               ></pg-button>`}
+          <pg-button
+            data-action="backfill"
+            variant="outlined"
+            .label=${t(lang, "bkf.open")}
+            .disabled=${this.disabled || this.offline}
+            @click=${() => this._emitBackfillOpen()}
+          ></pg-button>
         </div>
       </section>
     `;
@@ -355,6 +385,27 @@ export class PgDeviceDetail extends LitElement {
     (button as HTMLElement | null)?.focus();
   }
 
+  /** Move focus to the `Back-fill history…` button (D-07 focus management). */
+  focusBackfillOpen(): void {
+    const host = this.renderRoot.querySelector(
+      'pg-button[data-action="backfill"]',
+    ) as HTMLElement | null;
+    const button = host?.shadowRoot?.querySelector("button") ?? host;
+    (button as HTMLElement | null)?.focus();
+  }
+
+  /** Move focus to the back-fill card's first action (D-11 focus management). */
+  focusBackfillCard(): void {
+    const card = this.renderRoot.querySelector(
+      "pg-backfill-card",
+    ) as HTMLElement | null;
+    const button = card?.shadowRoot?.querySelector("pg-button") as
+      | HTMLElement
+      | null;
+    const inner = button?.shadowRoot?.querySelector("button") ?? button;
+    (inner as HTMLElement | null)?.focus();
+  }
+
   private _evidenceEl(): PgEvidence | null {
     return this.renderRoot.querySelector("pg-evidence");
   }
@@ -424,6 +475,16 @@ export class PgDeviceDetail extends LitElement {
               .undo=${this.mergeUndo}
               .offline=${this.offline}
             ></pg-merge-applied-card>`
+          : nothing}
+        ${backfillCardState(this.backfill, this.backfillState) !== "none"
+          ? html`<pg-backfill-card
+              .lang=${lang}
+              .tz=${this.tz}
+              .block=${this.backfill}
+              .state=${this.backfillState}
+              .pending=${this.backfillPending}
+              .offline=${this.offline}
+            ></pg-backfill-card>`
           : nothing}
         ${this._validationCard(lang)}
         <section class="card">

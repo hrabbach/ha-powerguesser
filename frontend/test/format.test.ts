@@ -23,6 +23,8 @@ import {
   formatWhen,
   pyRound,
 } from "../src/lib/format.ts";
+import * as fmt from "../src/lib/format.ts";
+import { t } from "../src/lib/i18n.ts";
 
 /** One `<value> -> <string>` case; a null input is the Python `n/a` case. */
 interface PairRow {
@@ -263,4 +265,34 @@ test("formatAxisDay is a short weekday and MM-DD in the zone", () => {
   assert.equal(formatAxisDay(ms, "UTC", "de"), "Mo 11-23");
   assert.equal(formatAxisDay(null, "UTC", "en"), null);
   assert.equal(formatAxisDay(Number.NaN, "UTC", "en"), null);
+});
+
+test("formatBytes prints B, kB with one decimal and MB with two (UI-SPEC Formatters)", () => {
+  // Decimal (SI) units, Intl separator, units never translated.
+  assert.equal(fmt.formatBytes("en", 0), "0 B");
+  assert.equal(fmt.formatBytes("en", 999), "999 B");
+  assert.equal(fmt.formatBytes("en", 1000), "1.0 kB");
+  assert.equal(fmt.formatBytes("en", 1500), "1.5 kB");
+  assert.equal(fmt.formatBytes("de", 1500), "1,5 kB");
+  assert.equal(fmt.formatBytes("en", 999_900), "999.9 kB");
+  assert.equal(fmt.formatBytes("en", 1_000_000), "1.00 MB");
+  assert.equal(fmt.formatBytes("en", 2_097_152), "2.10 MB");
+  assert.equal(fmt.formatBytes("de", 2_097_152), "2,10 MB");
+  // A size just below 1 000 000 B is capped at 999.9 kB, never MB.
+  assert.equal(fmt.formatBytes("en", 999_999), "999.9 kB");
+  assert.equal(fmt.formatBytes("en", 999_950), "999.9 kB");
+  assert.equal(fmt.formatBytes("en", 999_949), "999.9 kB");
+  assert.equal(fmt.formatBytes("en", 999_000), "999.0 kB");
+  assert.equal(fmt.formatBytes("de", 999_999), "999,9 kB");
+  // No thousands separator: the limit prints as 2.10 MB, never 2,10 MB in en.
+  assert.equal(fmt.formatBytes("en", 12_345_678), "12.35 MB");
+});
+
+test("formatBytes prints common.na for a missing or non-finite size", () => {
+  assert.equal(fmt.formatBytes("en", undefined), "n/a");
+  assert.equal(fmt.formatBytes("en", null), "n/a");
+  assert.equal(fmt.formatBytes("en", Number.NaN), "n/a");
+  assert.equal(fmt.formatBytes("en", Number.POSITIVE_INFINITY), "n/a");
+  assert.equal(fmt.formatBytes("de", undefined), t("de", "common.na"));
+  assert.equal(fmt.formatBytes("de", Number.NaN), t("de", "common.na"));
 });

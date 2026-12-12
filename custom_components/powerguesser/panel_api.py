@@ -32,6 +32,7 @@ from .const import DOMAIN
 from .engine.capture.constants import LIVE_MAX_OPEN_S, TRACE_PAD_S
 from .engine.learning.evidence import EVIDENCE_VERSION
 from .engine.learning.identity import similar_dismissed
+from .engine.learning.prompts import CATEGORIES
 from .engine.reader import gross_bounds, open_readonly
 from .engine.trace import (
     RESIDUAL_BUCKETS,
@@ -170,6 +171,51 @@ CAPTURE_CODES = frozenset(
 CAPTURE_TARGET = vol.In(("new_device", "candidate", "device"))
 # The numeric refusal placeholders that may leave the server (T-11-19).
 _CAPTURE_DETAIL_KEYS = ("min_seconds", "max_hours")
+
+# Phase 15 (Plan 15-01): the closed set of back-fill refusal codes a preview or
+# write can name. The manager raises ServiceValidationError with translation_key
+# "backfill_<code>"; only a code in this set is forwarded. A stale token, a moved
+# first live hour or an expired cache is the separate BackfillConflict, mapped to
+# "conflict". Messages are fixed text, never str(exception) (T-10-24).
+BACKFILL_CODES = frozenset(
+    {
+        "busy",
+        "not_confirmed",
+        "model_unavailable",
+        "entity_missing",
+        "not_recorded",
+        "no_live_history",
+        "already_covered",
+        "acknowledge_required",
+        "preview_required",
+        "nothing_to_write",
+        "unit_unsupported",
+        "verify_failed",
+        "worker_failed",
+        "invalid_request",
+    }
+)
+
+# Phase 16 (Plan 16-01): the closed set of share refusal codes a build can name.
+# The manager raises ServiceValidationError with translation_key "share_<code>";
+# only a code in this set is forwarded (a foreign key, such as the supervisor's
+# own "already_running", answers invalid_request). too_large and build_failed are
+# job states, not exceptions, but stay in the set so the panel's code list is one
+# closed vocabulary. Messages are fixed text, never str(exception) (T-10-24).
+SHARE_CODES = frozenset(
+    {
+        "already_running",
+        "empty_profile",
+        "too_large",
+        "build_failed",
+        "invalid_request",
+        # Phase 17 (Plan 17-01): the upload consent and Upload now refusals.
+        "consent_required",
+        "upload_busy",
+        "stale_build",
+        "consent_mismatch",
+    }
+)
 
 
 def _iso_time(value: Any) -> str:
@@ -414,6 +460,107 @@ async def _run_capture(
                     "details": _capture_refusal_details(err),
                 },
             },
+        )
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": "invalid_request", "details": {}}},
+        )
+    else:
+        payload = dict(result) if isinstance(result, Mapping) else {}
+        connection.send_result(msg["id"], {"ok": True, **payload})
+
+
+def _backfill_code(err: ServiceValidationError) -> str:
+    """Map a back-fill ``ServiceValidationError`` to a closed-set code.
+
+    The manager raises ``translation_key`` ``"backfill_<code>"``; a key outside
+    ``BACKFILL_CODES`` (or a missing one) becomes ``invalid_request`` so an
+    unexpected refusal can never name a code the panel does not know.
+    """
+    key = getattr(err, "translation_key", None) or ""
+    code = key[len("backfill_") :] if key.startswith("backfill_") else ""
+    return code if code in BACKFILL_CODES else "invalid_request"
+
+
+async def _run_backfill(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[Mapping[str, Any] | None]],
+) -> None:
+    """Run one back-fill action and answer ``{ok, ...}`` or ``{ok: false, refused}``.
+
+    A typed ``ServiceValidationError`` becomes a refusal carrying a closed-set
+    ``code`` (empty ``details``); a ``BackfillConflict`` becomes ``conflict`` via
+    ``send_error`` with a fixed message (never ``str(exception)``, T-10-24); any
+    other ``ValueError``/``KeyError``/``TypeError`` is ``invalid_request``; no
+    loaded entry is ``not_loaded``. Success merges the action's own mapping beside
+    ``ok: true``.
+    """
+    from .backfill import BackfillConflict
+
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        result = await action(hub)
+    except BackfillConflict:
+        connection.send_error(
+            msg["id"], "conflict", "Back-fill changed or is no longer available"
+        )
+    except ServiceValidationError as err:
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": _backfill_code(err), "details": {}}},
+        )
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": "invalid_request", "details": {}}},
+        )
+    else:
+        payload = dict(result) if isinstance(result, Mapping) else {}
+        connection.send_result(msg["id"], {"ok": True, **payload})
+
+
+def _share_code(err: ServiceValidationError) -> str:
+    """Map a share ``ServiceValidationError`` to a closed-set code.
+
+    A translation key that is not ``share_<member of SHARE_CODES>`` (or a missing
+    one) becomes ``invalid_request``, so an unexpected refusal can never name a
+    code the panel does not know.
+    """
+    key = getattr(err, "translation_key", None) or ""
+    code = key[len("share_") :] if key.startswith("share_") else ""
+    return code if code in SHARE_CODES else "invalid_request"
+
+
+async def _run_share(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[Mapping[str, Any] | None]],
+) -> None:
+    """Run one share action and answer ``{ok, ...}`` or ``{ok: false, refused}``.
+
+    The same shape as :func:`_run_backfill`: a typed ``ServiceValidationError``
+    becomes a refusal carrying a closed-set code (empty ``details``); any other
+    ``ValueError``/``KeyError``/``TypeError`` is ``invalid_request``; no loaded
+    entry is ``not_loaded``. Success merges the action's own mapping beside
+    ``ok: true``.
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        result = await action(hub)
+    except ServiceValidationError as err:
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": _share_code(err), "details": {}}},
         )
     except (ValueError, KeyError, TypeError):
         connection.send_result(
@@ -1850,6 +1997,307 @@ async def ws_capture_create(
         )
 
 
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/backfill/state",
+        vol.Required("uuid"): SIG,
+    }
+)
+async def ws_backfill_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the BackfillState for one device, or conflict when it is unknown."""
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    state = await hub.backfill.async_state_view(msg["uuid"])
+    if state["job"] is None and state["preview"] is None and state["record"] is None:
+        connection.send_error(
+            msg["id"], "conflict", "Back-fill changed or is no longer available"
+        )
+        return
+    connection.send_result(msg["id"], state)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/backfill/preview",
+        vol.Required("uuid"): SIG,
+    }
+)
+async def ws_backfill_preview(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a back-fill preview and return the running job at once."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        job = await hub.backfill.async_start_preview(msg["uuid"])
+        return {"job": job}
+
+    await _run_backfill(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/backfill/write",
+        vol.Required("uuid"): SIG,
+        vol.Required("expect"): EXPECT,
+        vol.Required("acknowledge_estimate"): bool,
+    }
+)
+async def ws_backfill_write(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Import the cached preview rows for a device and shift the live chain."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        record = await hub.backfill.async_write(
+            msg["uuid"],
+            expect=msg["expect"],
+            acknowledge_estimate=bool(msg["acknowledge_estimate"]),
+        )
+        return {"record": record}
+
+    await _run_backfill(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/backfill/remove",
+        vol.Required("uuid"): SIG,
+        vol.Required("expect"): PROPOSED_AT,
+    }
+)
+async def ws_backfill_remove(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Remove a device's recorded back-fill (range clear plus adjust(-T))."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await hub.backfill.async_remove(msg["uuid"], expect=msg["expect"])
+        return {}
+
+    await _run_backfill(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/backfill/cancel",
+        vol.Required("uuid"): SIG,
+    }
+)
+async def ws_backfill_cancel(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Cancel a running back-fill preview (D-08) and answer once it has ended."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        cancelled = await hub.backfill.async_cancel(msg["uuid"])
+        return {"cancelled": bool(cancelled)}
+
+    await _run_backfill(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/share/state"})
+async def ws_share_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the Share page read model (rows, shown build, job, stale reason).
+
+    Phase 17: the upload read model rides INSIDE the state object as its ``upload``
+    key (never beside it), built from the same view so both agree on the shown build.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        view = await hub.share.async_state_view()
+        return {"state": {**view, "upload": hub.share_upload.state_view(view)}}
+
+    await _run_share(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/share/build"})
+async def ws_share_build(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a bundle build and return the running job at once."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return await hub.share.async_start_build()
+
+    await _run_share(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/share/set_consent",
+        vol.Required("window"): bool,
+    }
+)
+async def ws_share_set_consent(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Persist the power-window consent (D-14, SHARE-03) and answer null.
+
+    Delegates to the shared ``review_actions.async_set_share_window`` the options
+    flow also writes through. It never reloads the entry; the panel re-reads
+    ``share/state``, which reports the preview stale when the consent changed.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_set_share_window(hub, msg["window"])
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/share/set_category",
+        vol.Required("kind"): vol.In(("device", "candidate")),
+        # The target key is ``target_id``, not ``id``: ``id`` is the reserved
+        # websocket message id, so a schema key of that name collides with it
+        # (owner decision A, 2026-12-08).
+        vol.Required("target_id"): SIG,
+        vol.Required("category"): vol.In(CATEGORIES),
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_share_set_category(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Confirm or change one Share row's category (D-11, D-12) and answer null.
+
+    Delegates to the shared ``review_actions.async_set_share_category``. A category
+    outside ``CATEGORIES`` is refused by the schema (``invalid_format``); a
+    vanished, stale or no longer confirmed target answers ``conflict`` through
+    ``_run_action``. The panel re-reads ``share/state``, which reports the preview
+    stale (``category``) when the choice changed after the shown build.
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_set_share_category(
+            hub, msg["kind"], msg["target_id"], msg["category"], msg["expect"]
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/share/upload_consent",
+        # Only the JSON boolean true is consent: false, 1 and "true" are refused by
+        # the schema (invalid_format) and nothing is stored.
+        vol.Required("occupants"): vol.All(bool, vol.Equal(True)),
+        vol.Required("consent_text_version"): vol.All(int, vol.Range(min=0)),
+        vol.Required("schema_version"): vol.All(int, vol.Range(min=0)),
+        # endpoint_host is null for an invalid override and the panel echoes it, so a
+        # null host must reach async_give_consent and be refused consent_mismatch
+        # instead of failing schema validation (review 8d880fc).
+        vol.Required("host"): vol.Any(str, None),
+    }
+)
+async def ws_share_upload_consent(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Record the upload consent bound to the endpoint, schema and text the panel showed.
+
+    A write whose echoed text version, schema version or host differs from the
+    server's current value is refused ``consent_mismatch`` and records nothing
+    (UI-SPEC S44). Never names a payload key ``id`` (reserved by HA).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return await hub.share_upload.async_give_consent(
+            consent_text_version=msg["consent_text_version"],
+            schema_version=msg["schema_version"],
+            host=msg["host"],
+        )
+
+    await _run_share(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/share/upload_now",
+        vol.Required("build_id"): str,
+    }
+)
+async def ws_share_upload_now(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start one upload of the shown build and answer at once with the running job."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return await hub.share_upload.async_upload_now(msg["build_id"])
+
+    await _run_share(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/share/upload_revoke"})
+async def ws_share_upload_revoke(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Withdraw the upload consent: the ID, the consent and the status are removed at once.
+
+    Idempotent and never refused; no request is made. After the answer nothing is
+    sent until a new consent is given (UPL-03, D-10, D-22).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return await hub.share_upload.async_revoke()
+
+    await _run_share(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/share/upload_schedule",
+        # Only a JSON boolean: 1 and "true" are refused by the schema.
+        vol.Required("enabled"): bool,
+    }
+)
+async def ws_share_upload_schedule(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Turn the weekly upload on or off (UPL-02, UI-SPEC S46).
+
+    Refused ``consent_required`` without a consent or while a renewal is pending.
+    Switching it on arms the first slot; switching it off cancels the listener and a
+    running scheduled tick. Never named with a payload key ``id`` (reserved by HA).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return await hub.share_upload.async_set_schedule(msg["enabled"])
+
+    await _run_share(hass, connection, msg, action)
+
+
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register every ``powerguesser/*`` command.
@@ -1885,6 +2333,19 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_capture_create)
     websocket_api.async_register_command(hass, ws_capture_delete)
     websocket_api.async_register_command(hass, ws_capture_reassign)
+    websocket_api.async_register_command(hass, ws_backfill_state)
+    websocket_api.async_register_command(hass, ws_backfill_preview)
+    websocket_api.async_register_command(hass, ws_backfill_write)
+    websocket_api.async_register_command(hass, ws_backfill_remove)
+    websocket_api.async_register_command(hass, ws_backfill_cancel)
+    websocket_api.async_register_command(hass, ws_share_state)
+    websocket_api.async_register_command(hass, ws_share_build)
+    websocket_api.async_register_command(hass, ws_share_set_consent)
+    websocket_api.async_register_command(hass, ws_share_set_category)
+    websocket_api.async_register_command(hass, ws_share_upload_consent)
+    websocket_api.async_register_command(hass, ws_share_upload_now)
+    websocket_api.async_register_command(hass, ws_share_upload_revoke)
+    websocket_api.async_register_command(hass, ws_share_upload_schedule)
 
 
 async def async_setup_panel(hass: HomeAssistant, entry: Any) -> None:

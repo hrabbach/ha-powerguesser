@@ -53,8 +53,9 @@ clock at exactly `meta.json`'s `time`, so every stored key the clock touches
 | 0.2.3 | `4b1b2c5d2b8b1f1928907589dd7292449a4a6ee9` | 2026-12-01 | about 7 s (1.7 s in pytest) |
 | 0.3.1 | `fbce4a28d06c98dd56f1bec7bc64eee17ebbf3c9` | 2026-12-01 | about 9 s (2.6 s in pytest) |
 | 0.4.0 | `1e89052fdbe45d25897e9d31bd0999d818589374` | 2026-12-07 | about 9 s (1.9 s in pytest) |
+| 0.5.0 | `4dbb67c6511c3dfbca5e9e2a43b6054112ebe1ba` | 2026-12-11 | 2.4 s in pytest |
 
-The five are the stored shapes of the releases. The per-tag shape differences
+The six are the stored shapes of the releases. The per-tag shape differences
 are asserted by `tests/ha/test_upgrade_fixtures.py`: 0.2.0 writes no candidate
 evidence and no captures store, 0.2.2 writes candidate evidence v1 and no
 captures store, 0.2.3 and 0.3.1 write a captures store with candidate evidence
@@ -63,10 +64,17 @@ v1, and 0.4.0 writes a captures store with candidate evidence v2 (0.4.0's
 fixture that records a **pending learning-run proposal** on its confirmed
 device, because 0.4.0 is the first tag with the proposal surface
 (`devices.async_set_proposal`); the generator stores it there through that
-tree's own code. The four older folders were produced by one committed generator
-file whose SHA-256 all four `meta.json` files share; 0.4.0 was produced by the
-current generator, which added the proposal step, so it records its own
-generator hash.
+tree's own code. 0.5.0 writes evidence v2, a captures store and, for the first
+time, a **dismissals store** holding one tombstone (`fixture-dismissal`, taken
+from the last kettle run and owned by the confirmed device) next to the same
+pending proposal; the generator stores the tombstone through that tree's own
+`dismissals.async_add` in a guarded step 7c. The four older folders were
+produced by one committed generator file whose SHA-256 all four `meta.json`
+files share; 0.4.0 was produced by the generator that added the proposal step,
+so it records its own generator hash; 0.5.0 was produced after the guarded
+dismissal step was added, so it records a third. Regenerating an older tag with
+the current generator gives the same stores up to the random ids (entry,
+subentry, device and capture ids) that every run mints afresh.
 
 ### Why there is no 0.3.0 folder
 
@@ -88,10 +96,12 @@ generator meets every branch before the older trees do.
 
 ## Limits of this method
 
-- 0.2.0, 0.2.2, 0.2.3 and 0.4.0 are proven on stored data only: no real upgrade
-  is run for them. The only real upgrade is the beta over the 0.3.1 reference
-  install (plan 12-04), which is why 0.3.1's fixture matters most; the 0.4.0
-  upgrade's live half is the reference-install checklist row in plan 14-11.
+- 0.2.0, 0.2.2, 0.2.3, 0.4.0 and 0.5.0 are proven on stored data only: no real
+  upgrade is run for them. The only real upgrade is the beta over the 0.3.1
+  reference install (plan 12-04), which is why 0.3.1's fixture matters most; the
+  0.4.0 upgrade's live half is the reference-install checklist row in plan 14-11.
+  0.5.0's live half is Row 2 of `18-BETA-CHECKLIST.md`; 0.4.0 is proven on stored
+  data only (Row 2b).
 - Devices, device state, evidence and captures are written by the tag's own
   runtime. Candidates come from the tag's own seeding helper
   (`tests/conftest.py`), not from a live LLM run, so they are tag-authored rather

@@ -16,6 +16,7 @@ from custom_components.powerguesser.const import (
     DOMAIN,
     LEARNING_STORES_VERSION,
     REVIEW_STORE_KEY,
+    SERVICE_BACKFILL_DEVICE,
     SERVICE_CAPTURE_CANCEL,
     SERVICE_CAPTURE_DELETE,
     SERVICE_CAPTURE_LIST,
@@ -239,6 +240,7 @@ async def test_no_review_services_registered(
     assert set(services.keys()) == {
         "learn",
         "preview_learning_payload",
+        SERVICE_BACKFILL_DEVICE,
         SERVICE_RUN_VALIDATION,
         SERVICE_CAPTURE_WINDOW,
         SERVICE_CAPTURE_LIST,

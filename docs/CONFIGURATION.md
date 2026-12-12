@@ -10,7 +10,7 @@ PowerGuesser is a Home Assistant custom integration. **It uses no environment va
 | Config entry `data` | LLM endpoint settings: base URL, API key, model, probe profile. Written by the "LLM endpoint" options step after a successful probe. |
 | Config entry `options` | Phase mapping, learning schedule, token/cost caps, name sharing, validation toggle. Written by the other options steps. |
 | Config entry subentries | Confirmed devices (`device` subentries). Devices are created only by confirming a learning candidate under *Configure → Review candidates* — clicking the subentry "Add device" button aborts with the `use_review` reason directing you there. |
-| `/config/.storage/powerguesser.*` | Runtime stores owned by the integration: energy profile, learning state, candidates, consent record, review decisions, plug sessions, device records, capture records (`powerguesser.captures`), shadow/validation data. These are managed by the integration; do not edit them by hand. |
+| `/config/.storage/powerguesser.*` | Runtime stores owned by the integration: energy profile, learning state, candidates, consent record, review decisions, plug sessions, device records, capture records (`powerguesser.captures`), shadow/validation data, and the upload consent and upload status (`powerguesser.share_upload`). These are managed by the integration; do not edit them by hand. |
 | `/config/powerguesser/` | SQLite sample buffer (`buffer.sqlite`), plus the `learning/` working directory with `prepare/` and `validation/` nested inside it. |
 
 Energy dashboard sources (grid / gross power sensors and metered devices) are **not** configured in PowerGuesser at all — they are read automatically from Home Assistant's Energy preferences. Setup aborts with an explanatory message if no usable gross source exists.
@@ -25,7 +25,7 @@ Energy dashboard sources (grid / gross power sensors and metered devices) are **
 
 ## Options flow
 
-Open the integration's **Configure** button. The menu offers five areas: **Per-phase power (L1/L2/L3)**, **LLM endpoint**, **Learning**, **Review candidates**, and **Plug sessions**.
+Open the integration's **Configure** button. The menu offers these areas: **Per-phase power (L1/L2/L3)**, **LLM endpoint**, **Learning**, **Review candidates**, **Plug sessions**, and **Profile sharing**.
 
 ### Phase mapping (`phase_l1`, `phase_l2`, `phase_l3`, `invert_phases`)
 
@@ -91,6 +91,16 @@ The review panel's candidate and device details show the same evidence, plus a *
 
 Plug sessions assign a plug power sensor to a candidate or device to gather validation data; a candidate-target plug reading is subtracted from the remainder while the session is active, a confirmed device's own sensors keep running. Sessions stay open until you end them or their end date passes.
 
+### Profile sharing (`share_power_window`)
+
+| Option key | Required | Default | Description |
+| --- | --- | --- | --- |
+| `share_power_window` | No | `false` (absent reads as off) | Include the power window in shareable profiles. |
+
+A shareable profile is built, previewed and downloaded in the PowerGuesser panel, on the **Share** tab; the options flow carries only this one toggle. It is a consent of its own, separate from `share_entity_names`: turning names sharing on never turns it on, and the other way round. It can be changed from the panel's Share tab or from this options step and both show the same stored value. Saving it does not reload the integration and does not touch learning.
+
+When on, a profile built afterwards also contains a window of the last 28 days of whole-house power and unexplained (residual) power as means of at least 5 minutes, with times relative to the window start (no dates or clock times). The setting is read once when a build starts; changing it afterwards marks a shown preview as out of date until you build again. The setting itself sends nothing: uploading a file to the PowerGuesser project needs the separate upload consent on the Share tab (see [PRIVACY.md](PRIVACY.md) for what is sent and how long it is kept), and changing this setting pauses an active upload consent until it is given again.
+
 ## Required vs optional at a glance
 
 - **Required for learning to run**: an LLM endpoint (base URL + model), a granted consent for that endpoint origin, and at least 7 days of usable history (`MIN_LEARNING_DAYS`). A missing LLM endpoint surfaces as the `llm_auth` repairs issue, and a missing consent as the `learning_consent` repairs prompt; insufficient history creates no repairs issue — it only blocks the run with the `insufficient_data` reason.
@@ -116,7 +126,7 @@ Fixed (non-configurable) limits from `const.py` include: LLM request timeout 600
 
 ## Per-environment overrides
 
-None. Home Assistant config entries are per-instance: there is no dev/staging/production layering, no `.env` files, and no `NODE_ENV`-style switching. To replicate a setup on another Home Assistant instance, configure the same options in its UI; the stored LLM API key and consent records are per-instance and are never exported. A diagnostics download includes the latest LLM endpoint probe result, with the base URL and the API key **redacted**.
+None. Home Assistant config entries are per-instance: there is no dev/staging/production layering, no `.env` files, and no `NODE_ENV`-style switching. To replicate a setup on another Home Assistant instance, configure the same options in its UI; the stored LLM API key and consent records are per-instance and are never exported. A diagnostics download includes the latest LLM endpoint probe result, with the base URL and the API key **redacted**. Its upload block shows no part of the sharing ID (the Share tab shows the first 8 characters to you only), and the `share_endpoint` override (a developer option, see [Development](DEVELOPMENT.md)) and any non-default collection origin are redacted.
 
 ## Guided capture
 
@@ -425,6 +435,36 @@ holdout-exclusion marker from day one, and `run_validation` drops the capture wi
 validation metrics. The report's `holdout.excluded_capture` counts the capture windows whose
 padded span overlaps the holdout (`windows` — not every stored capture) and the holdout samples
 removed (`samples`).
+
+### Admin back-fill action
+
+The `powerguesser.backfill_device` action back-fills one confirmed device's past energy (BKF-01). It
+is **admin-only**. Fields:
+
+| Field | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `device_id` | yes | — | The confirmed device to back-fill (device picker, filtered to PowerGuesser). |
+| `dry_run` | no | `true` | Return the preview summary (range, total kWh, per-day table) without writing. |
+| `acknowledge_estimate` | no | `false` | Required to write an unvalidated device, whose back-fill is an estimate. |
+| `expect` | no | — | The 16-character preview token; omit it to write the most recent cached preview. |
+
+**A dry run always comes first.** With `dry_run: true` (the default) the action replays live detection
+over the buffered history and returns the preview; with `dry_run: false` it imports **only that cached
+dry run** and never re-runs the replay, then returns what it wrote. The response for a dry run carries
+`status`, `expect`, the ISO `range_start`/`range_end`, `total_kwh`, `row_count`, `days_covered`,
+`skipped_hours`, `coverage_min_pct`, `unvalidated`, `plug_warning`, `replaces_existing` and `days`; a
+write carries `status`, the ISO `range_start`/`range_end`, `total_kwh`, `row_count` and `written_at`. An
+empty `expect` (a cleared Developer Tools field) counts as omitted.
+
+Refusals reuse the `backfill_*` exception names: `backfill_preview_required` (no cached dry run),
+`backfill_conflict` (the cached preview changed, or the `expect` token does not match),
+`backfill_acknowledge_required` (an unvalidated device without the acknowledgement),
+`backfill_not_confirmed` (the `device_id` is not a confirmed PowerGuesser device), `backfill_busy` (a
+preview or write is already running), the eligibility refusals `backfill_not_recorded`,
+`backfill_no_live_history`, `backfill_already_covered`, `backfill_model_unavailable` and
+`backfill_entity_missing`, and `backfill_nothing_to_write`, `backfill_unit_unsupported` and
+`backfill_worker_failed`. Each names its reason and changes nothing. Dismissed runs do not change the
+result: the back-fill mirrors live detection.
 
 ### Capture tuning constants
 

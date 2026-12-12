@@ -169,3 +169,34 @@ capture_reassign:
       selector:
         device:
           integration: powerguesser
+backfill_device:
+  name: Back-fill device history
+  description: Replays live detection over the local buffer (up to 90 days) and writes the device's own hourly energy statistics so the Energy dashboard shows its past use. A dry run always comes first; a write imports only that cached dry run and never re-runs the replay. Dismissed runs do not change the result, because it reflects what live detection would have counted.
+  fields:
+    device_id:
+      name: Device
+      description: The confirmed PowerGuesser device to back-fill.
+      required: true
+      selector:
+        device:
+          integration: powerguesser
+    dry_run:
+      name: Dry run
+      description: Show the preview (range, total kWh, per-day table) without writing anything. Turn it off to write the result of the last dry run.
+      required: false
+      default: true
+      selector:
+        boolean:
+    acknowledge_estimate:
+      name: Acknowledge estimate
+      description: Required to write an unvalidated device, whose back-fill is an estimate.
+      required: false
+      default: false
+      selector:
+        boolean:
+    expect:
+      name: Preview token
+      description: The token from the dry run. Omit it to write the most recent cached preview.
+      required: false
+      selector:
+        text:

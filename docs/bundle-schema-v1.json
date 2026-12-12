@@ -1,0 +1,1019 @@
+{
+  "$defs": {
+    "Box": {
+      "additionalProperties": false,
+      "description": "An interval box with its 50th percentile and inclusive bounds.",
+      "properties": {
+        "hi": {
+          "description": "upper bound",
+          "type": "number"
+        },
+        "lo": {
+          "description": "lower bound",
+          "type": "number"
+        },
+        "p50": {
+          "description": "50th percentile",
+          "type": "number"
+        }
+      },
+      "required": [
+        "lo",
+        "p50",
+        "hi"
+      ],
+      "type": "object"
+    },
+    "ClassResult": {
+      "additionalProperties": false,
+      "description": "A device class's validation figures over its peers.",
+      "properties": {
+        "class": {
+          "description": "the device class",
+          "enum": [
+            "switched_under_0.5kw_1_level",
+            "switched_under_0.5kw_multi_level",
+            "switched_0.5_1.5kw_1_level",
+            "switched_0.5_1.5kw_multi_level",
+            "switched_1.5_3kw_1_level",
+            "switched_1.5_3kw_multi_level",
+            "switched_over_3kw_1_level",
+            "switched_over_3kw_multi_level",
+            "program_under_0.5kw_1_level",
+            "program_under_0.5kw_multi_level",
+            "program_0.5_1.5kw_1_level",
+            "program_0.5_1.5kw_multi_level",
+            "program_1.5_3kw_1_level",
+            "program_1.5_3kw_multi_level",
+            "program_over_3kw_1_level",
+            "program_over_3kw_multi_level"
+          ],
+          "type": "string"
+        },
+        "max_error_pct": {
+          "description": "maximum energy error in percent",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "median_baseline_nde": {
+          "description": "median baseline nde, 4 decimals",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "median_error_pct": {
+          "description": "median energy error in percent",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "median_mae_w": {
+          "description": "median mean absolute error in W",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "median_nde": {
+          "description": "median nde, 4 decimals",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "n_events": {
+          "description": "events judged over all peers",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "passes": {
+          "description": "true when the class clears the class bar",
+          "type": "boolean"
+        },
+        "passing": {
+          "description": "devices of the class that pass",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "peers": {
+          "description": "devices of the class with a figure",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "class",
+        "peers",
+        "passing",
+        "n_events",
+        "median_error_pct",
+        "max_error_pct",
+        "median_nde",
+        "median_mae_w",
+        "median_baseline_nde",
+        "passes"
+      ],
+      "type": "object"
+    },
+    "DeviceResult": {
+      "additionalProperties": false,
+      "description": "A device's validation figures against its plug measurement.",
+      "properties": {
+        "baseline_energy_error_pct": {
+          "description": "naive baseline energy error in percent",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "baseline_nde": {
+          "description": "naive baseline nde, 4 decimals",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "bias_pct": {
+          "description": "energy bias in percent",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "class": {
+          "description": "the derived device class, or null",
+          "enum": [
+            "switched_under_0.5kw_1_level",
+            "switched_under_0.5kw_multi_level",
+            "switched_0.5_1.5kw_1_level",
+            "switched_0.5_1.5kw_multi_level",
+            "switched_1.5_3kw_1_level",
+            "switched_1.5_3kw_multi_level",
+            "switched_over_3kw_1_level",
+            "switched_over_3kw_multi_level",
+            "program_under_0.5kw_1_level",
+            "program_under_0.5kw_multi_level",
+            "program_0.5_1.5kw_1_level",
+            "program_0.5_1.5kw_multi_level",
+            "program_1.5_3kw_1_level",
+            "program_1.5_3kw_multi_level",
+            "program_over_3kw_1_level",
+            "program_over_3kw_multi_level",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "energy_error_pct": {
+          "description": "energy error in percent",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "energy_est_wh": {
+          "description": "estimated energy in Wh",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "energy_true_wh": {
+          "description": "measured energy in Wh",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mae_w": {
+          "description": "mean absolute error in W",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "n_events": {
+          "description": "events judged",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nde": {
+          "description": "normalised disaggregation error, 4 decimals",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "passes": {
+          "description": "true when the device clears the pass bar",
+          "type": "boolean"
+        },
+        "reasons": {
+          "description": "failure reasons",
+          "items": {
+            "description": "why the device did not pass",
+            "enum": [
+              "events_below_pass_bar",
+              "holdout_incomplete",
+              "error_above_bar",
+              "baseline_not_beaten"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sig": {
+          "description": "the signature ref of this device, or null when it is not in the bundle",
+          "pattern": "^s[0-9]{3,}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usable_holdout_days": {
+          "description": "holdout days with usable data",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sig",
+        "class",
+        "n_events",
+        "energy_true_wh",
+        "energy_est_wh",
+        "energy_error_pct",
+        "nde",
+        "mae_w",
+        "bias_pct",
+        "baseline_energy_error_pct",
+        "baseline_nde",
+        "usable_holdout_days",
+        "passes",
+        "reasons"
+      ],
+      "type": "object"
+    },
+    "Pct": {
+      "additionalProperties": false,
+      "description": "10th, 50th and 90th percentile.",
+      "properties": {
+        "p10": {
+          "description": "10th percentile",
+          "type": "number"
+        },
+        "p50": {
+          "description": "median",
+          "type": "number"
+        },
+        "p90": {
+          "description": "90th percentile",
+          "type": "number"
+        }
+      },
+      "required": [
+        "p10",
+        "p50",
+        "p90"
+      ],
+      "type": "object"
+    },
+    "PhaseShare": {
+      "additionalProperties": false,
+      "description": "Share of a state's power on each phase, p5..p95 (OQ7), 0..1 fractions at 2 decimals. A range of {lo: 0.0, hi: 0.0} means no share was measured on that phase: either no per-phase samples existed for it or its share is zero; the two are not distinguishable in v1 (OQ12).",
+      "properties": {
+        "l1": {
+          "$ref": "#/$defs/Range",
+          "description": "phase 1 share range"
+        },
+        "l2": {
+          "$ref": "#/$defs/Range",
+          "description": "phase 2 share range"
+        },
+        "l3": {
+          "$ref": "#/$defs/Range",
+          "description": "phase 3 share range"
+        }
+      },
+      "required": [
+        "l1",
+        "l2",
+        "l3"
+      ],
+      "type": "object"
+    },
+    "Profile": {
+      "additionalProperties": false,
+      "description": "Run statistics of a signature (evidence profile).",
+      "properties": {
+        "dur_s": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pct"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "run duration in s"
+        },
+        "step_w": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Pct"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "step size in W"
+        },
+        "wh_per_day": {
+          "description": "energy per observed day in Wh",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "wh_per_run": {
+          "description": "median energy per run in Wh",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "step_w",
+        "dur_s",
+        "wh_per_run",
+        "wh_per_day"
+      ],
+      "type": "object"
+    },
+    "Range": {
+      "additionalProperties": false,
+      "description": "A share range of one phase.",
+      "properties": {
+        "hi": {
+          "description": "upper bound, 2 decimals",
+          "type": "number"
+        },
+        "lo": {
+          "description": "lower bound, 2 decimals",
+          "type": "number"
+        }
+      },
+      "required": [
+        "lo",
+        "hi"
+      ],
+      "type": "object"
+    },
+    "Run": {
+      "additionalProperties": false,
+      "description": "One detected or captured run of a signature.",
+      "properties": {
+        "captured": {
+          "description": "true for a run recorded from a smart plug capture",
+          "type": "boolean"
+        },
+        "dur_s": {
+          "description": "run duration in s",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "energy_wh": {
+          "description": "run energy in Wh",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "hour": {
+          "description": "local wall-clock hour of the run start in the install's zone; null when the zone is unusable (D-01)",
+          "maximum": 23,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sig": {
+          "description": "the signature ref this run belongs to",
+          "pattern": "^s[0-9]{3,}$",
+          "type": "string"
+        },
+        "step_w": {
+          "description": "step size in W",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Trace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "the run's residual power trace, or null"
+        }
+      },
+      "required": [
+        "sig",
+        "hour",
+        "dur_s",
+        "step_w",
+        "energy_wh",
+        "captured",
+        "trace"
+      ],
+      "type": "object"
+    },
+    "Session": {
+      "additionalProperties": false,
+      "description": "A program detector's compiled session template.",
+      "properties": {
+        "dur_s": {
+          "$ref": "#/$defs/Box",
+          "description": "session duration in s"
+        },
+        "energy_wh": {
+          "$ref": "#/$defs/Box",
+          "description": "session energy in Wh"
+        },
+        "n_segments": {
+          "$ref": "#/$defs/Box",
+          "description": "number of level segments per session"
+        },
+        "stages": {
+          "description": "the stage template (fingerprint session_stages: level_w and dur_s), or null",
+          "items": {
+            "$ref": "#/$defs/Stage",
+            "description": "one stage"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "terminal_fall_w": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Box"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "the session's terminal fall box (artefact session.terminal.fall_w), null only when the artefact has none"
+        }
+      },
+      "required": [
+        "energy_wh",
+        "dur_s",
+        "n_segments",
+        "stages",
+        "terminal_fall_w"
+      ],
+      "type": "object"
+    },
+    "SessionResult": {
+      "additionalProperties": false,
+      "description": "A plug-session validation result.",
+      "properties": {
+        "energy_error_pct": {
+          "description": "energy error in percent",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mae_w": {
+          "description": "mean absolute error in W",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "n_events": {
+          "description": "events judged",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nde": {
+          "description": "normalised disaggregation error, 4 decimals",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "passes": {
+          "description": "true when the session clears the device bar",
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "why a refused session has no figure",
+          "enum": [
+            "model_error",
+            "insufficient_data",
+            "other",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasons": {
+          "description": "failure reasons",
+          "items": {
+            "description": "why the session did not pass",
+            "enum": [
+              "events_below_pass_bar",
+              "holdout_incomplete",
+              "error_above_bar",
+              "baseline_not_beaten",
+              "model_error",
+              "insufficient_data"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sig": {
+          "description": "the signature ref of the session's device, or null",
+          "pattern": "^s[0-9]{3,}$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "description": "ok, or refused when the session had no figure",
+          "enum": [
+            "ok",
+            "refused"
+          ],
+          "type": "string"
+        },
+        "usable_holdout_days": {
+          "description": "holdout days with usable data",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "sig",
+        "status",
+        "reason",
+        "energy_error_pct",
+        "nde",
+        "mae_w",
+        "n_events",
+        "usable_holdout_days",
+        "passes",
+        "reasons"
+      ],
+      "type": "object"
+    },
+    "Signature": {
+      "additionalProperties": false,
+      "description": "One shared signature; carries the structural fingerprint learning matches devices by.",
+      "properties": {
+        "category": {
+          "description": "the appliance category; an unknown input is 'unknown' (D-11)",
+          "enum": [
+            "oven",
+            "hob",
+            "kettle",
+            "dryer",
+            "water_heater",
+            "dishwasher",
+            "washer",
+            "ev_charger",
+            "heat_pump",
+            "aircon",
+            "heater",
+            "other_resistive",
+            "other_motor",
+            "other",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "category_source": {
+          "description": "who set the category: the learning LLM or the user",
+          "enum": [
+            "llm",
+            "user"
+          ],
+          "type": "string"
+        },
+        "detector": {
+          "description": "the fingerprint kind: a switched load or a multi-stage program",
+          "enum": [
+            "switched",
+            "program"
+          ],
+          "type": "string"
+        },
+        "evidence": {
+          "description": "state of the evidence behind n_runs and the histograms",
+          "enum": [
+            "ready",
+            "pending",
+            "failed",
+            "none"
+          ],
+          "type": "string"
+        },
+        "hour_hist": {
+          "description": "24 counts by local hour of the run start; null below 5 runs or when the counts do not sum to n_runs (D-03)",
+          "items": {
+            "description": "runs starting in this local wall-clock hour",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 24,
+          "minItems": 24,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "device (confirmed) or candidate (not yet confirmed)",
+          "enum": [
+            "device",
+            "candidate"
+          ],
+          "type": "string"
+        },
+        "n_runs": {
+          "description": "dismissal-filtered detected run count; captured-only runs are not counted",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "phase": {
+          "description": "the phase carrying the largest median share of the runs",
+          "enum": [
+            "l1",
+            "l2",
+            "l3",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Profile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "run statistics, or null without evidence"
+        },
+        "ref": {
+          "description": "'s' plus 3+ digits, assigned by position after sorting targets by (kind, order)",
+          "pattern": "^s[0-9]{3,}$",
+          "type": "string"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Session"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "program detector only: the compiled session template (stages and terminal fall)"
+        },
+        "states": {
+          "description": "the fingerprint states; no state name",
+          "items": {
+            "$ref": "#/$defs/State",
+            "description": "one power state"
+          },
+          "type": "array"
+        },
+        "weekday_hist": {
+          "description": "7 counts by weekday, index 0 = Monday; null under the same rule as hour_hist (D-03)",
+          "items": {
+            "description": "runs starting on this weekday",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 7,
+          "minItems": 7,
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ref",
+        "kind",
+        "detector",
+        "category",
+        "category_source",
+        "evidence",
+        "n_runs",
+        "hour_hist",
+        "weekday_hist",
+        "phase",
+        "profile",
+        "states",
+        "session"
+      ],
+      "type": "object"
+    },
+    "Stage": {
+      "additionalProperties": false,
+      "description": "One stage of a program's session template (no exemplars, no stage name).",
+      "properties": {
+        "dur_s": {
+          "$ref": "#/$defs/Box",
+          "description": "stage duration in s"
+        },
+        "entry_w": {
+          "$ref": "#/$defs/Box",
+          "description": "step into the stage in W"
+        },
+        "level_w": {
+          "$ref": "#/$defs/Box",
+          "description": "stage level in W"
+        },
+        "optional": {
+          "description": "true when not every session shows the stage",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "level_w",
+        "entry_w",
+        "dur_s",
+        "optional"
+      ],
+      "type": "object"
+    },
+    "State": {
+      "additionalProperties": false,
+      "description": "One fingerprint state of a signature (no name).",
+      "properties": {
+        "dur_s": {
+          "$ref": "#/$defs/Box",
+          "description": "state duration in s"
+        },
+        "fall_w": {
+          "$ref": "#/$defs/Box",
+          "description": "power fall at the state's end in W (negative)"
+        },
+        "phase_share": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PhaseShare"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "per-phase share ranges (OQ7); null without per-phase power or in any other shape"
+        },
+        "plateau_w": {
+          "$ref": "#/$defs/Box",
+          "description": "plateau power in W"
+        },
+        "rise_w": {
+          "$ref": "#/$defs/Box",
+          "description": "power rise at the state's start in W"
+        }
+      },
+      "required": [
+        "rise_w",
+        "fall_w",
+        "dur_s",
+        "plateau_w",
+        "phase_share"
+      ],
+      "type": "object"
+    },
+    "Trace": {
+      "additionalProperties": false,
+      "description": "A run's residual power, min/max bucketed; offsets are relative to the run start (D-02).",
+      "properties": {
+        "k": {
+          "description": "samples per bucket; 1 means raw samples",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "step_ms": {
+          "description": "milliseconds per sample step",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "w": {
+          "description": "watts in time order; min/max pairs when k > 1; an item is null where a bucket holds no sample",
+          "items": {
+            "description": "one watt value, null where the buffer holds no sample",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "step_ms",
+        "k",
+        "w"
+      ],
+      "type": "object"
+    },
+    "Validation": {
+      "additionalProperties": false,
+      "description": "The latest validation report reduced to results and the two baseline figures.",
+      "properties": {
+        "classes": {
+          "description": "per-class results",
+          "items": {
+            "$ref": "#/$defs/ClassResult",
+            "description": "one device class"
+          },
+          "type": "array"
+        },
+        "devices": {
+          "description": "per-device results",
+          "items": {
+            "$ref": "#/$defs/DeviceResult",
+            "description": "one plug-validated device"
+          },
+          "type": "array"
+        },
+        "reason": {
+          "description": "why a refused validation did not run",
+          "enum": [
+            "grid_mismatch",
+            "event_types_mismatch",
+            "insufficient_data",
+            "no_shadow_set",
+            "other",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessions": {
+          "description": "per plug-session results",
+          "items": {
+            "$ref": "#/$defs/SessionResult",
+            "description": "one plug session"
+          },
+          "type": "array"
+        },
+        "status": {
+          "description": "ok, or refused when the validation could not run",
+          "enum": [
+            "ok",
+            "refused"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "devices",
+        "classes",
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "Window": {
+      "additionalProperties": false,
+      "description": "The optional 28-day gross and residual power window (D-04).",
+      "properties": {
+        "gross_w": {
+          "description": "gross power in W; index i is i * step_s after the window start; an item is null for a gap",
+          "items": {
+            "description": "one watt value, null where the buffer holds no sample",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": "array"
+        },
+        "residual_w": {
+          "description": "unexplained power in W, same indexing and length as gross_w",
+          "items": {
+            "description": "one watt value, null where the buffer holds no sample",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": "array"
+        },
+        "step_s": {
+          "description": "seconds per step: whole grid steps of at least 300, so it varies with the install's grid (315 at a 45 s grid); a receiver treats it as data, never as the constant 300",
+          "minimum": 300,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "step_s",
+        "gross_w",
+        "residual_w"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "powerguesser-profile-bundle-v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The profile bundle: the canonical JSON that is gzipped and shared (schema v1). Not expressible in JSON Schema and required of every bundle: signature refs are unique, every runs[].sig and every validation sig names a signature ref, and window.gross_w and window.residual_w have equal length.",
+  "properties": {
+    "runs": {
+      "description": "up to 25 runs per signature, sorted by value, never by time (D-02)",
+      "items": {
+        "$ref": "#/$defs/Run",
+        "description": "one run"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "description": "always 1 for this schema",
+      "minimum": 1,
+      "type": "integer"
+    },
+    "signatures": {
+      "description": "one entry per Share row: each visible candidate and each confirmed device",
+      "items": {
+        "$ref": "#/$defs/Signature",
+        "description": "one signature"
+      },
+      "type": "array"
+    },
+    "validation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Validation"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "the latest validation results, or null when there is no report"
+    },
+    "window": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Window"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "the optional 28-day power window; null unless the window consent was on at build time"
+    }
+  },
+  "required": [
+    "schema_version",
+    "signatures",
+    "runs",
+    "validation",
+    "window"
+  ],
+  "title": "PowerGuesser profile bundle, schema v1",
+  "type": "object"
+}

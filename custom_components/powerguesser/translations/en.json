@@ -25,7 +25,8 @@
           "learning": "Learning",
           "review": "Review candidates",
           "plug_sessions": "Plug sessions",
-          "capture": "Capture a device run"
+          "capture": "Capture a device run",
+          "share": "Profile sharing"
         }
       },
       "plug_sessions": {
@@ -254,6 +255,16 @@
         "data": {
           "invert_phases": "Invert phase sign"
         }
+      },
+      "share": {
+        "title": "Profile sharing",
+        "description": "Build, preview and download a shareable profile in the PowerGuesser panel, on the Share tab.",
+        "data": {
+          "share_power_window": "Include the power window in shareable profiles"
+        },
+        "data_description": {
+          "share_power_window": "Off by default. When on, a profile file also contains a window of whole-house and unexplained power as means of at least 5 minutes with relative times. This setting sends nothing. Build, preview and download the file in the PowerGuesser panel, on the Share tab."
+        }
       }
     },
     "progress": {
@@ -406,6 +417,10 @@
     "retired_device_in_energy": {
       "title": "Merged device {name} is still in the Energy dashboard",
       "description": "{name} was merged into {target} and no longer estimates energy. Its sensor {entity} keeps its last value. Replace it with the energy sensor of {target} in the Energy dashboard when you are ready; its past consumption stays in your history."
+    },
+    "upload_failing": {
+      "title": "PowerGuesser could not upload your profile",
+      "description": "The last {count} weekly uploads of your shareable profile failed (last problem: {code}). PowerGuesser tries again once a day. Open the Share tab in the PowerGuesser panel to see the status and upload again, or turn off weekly uploads. This message disappears after the next successful upload."
     }
   },
   "entity": {
@@ -676,6 +691,28 @@
         }
       }
     },
+    "backfill_device": {
+      "name": "Back-fill device history",
+      "description": "Replays live detection over the local buffer (up to 90 days) and writes the device's own hourly energy statistics so the Energy dashboard shows its past use. A dry run always comes first; a write imports only that cached dry run and never re-runs the replay. Dismissed runs do not change the result, because it reflects what live detection would have counted.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "The confirmed PowerGuesser device to back-fill."
+        },
+        "dry_run": {
+          "name": "Dry run",
+          "description": "Show the preview (range, total kWh, per-day table) without writing anything. Turn it off to write the result of the last dry run."
+        },
+        "acknowledge_estimate": {
+          "name": "Acknowledge estimate",
+          "description": "Required to write an unvalidated device, whose back-fill is an estimate."
+        },
+        "expect": {
+          "name": "Preview token",
+          "description": "The token from the dry run. Omit it to write the most recent cached preview."
+        }
+      }
+    },
     "capture_window": {
       "name": "Capture a window",
       "description": "Snaps a past start/end window to the real rise and fall edges of a device run, stores the capture and returns it. Captures stay local and appear in Review as a preview candidate.",
@@ -866,6 +903,72 @@
     },
     "capture_label_required": {
       "message": "Type the name of the {target_kind} to capture into the Capture label first."
+    },
+    "backfill_busy": {
+      "message": "A back-fill preview or write is already in progress. Wait for it to finish, then try again."
+    },
+    "backfill_not_confirmed": {
+      "message": "Back-fill works only on a confirmed device. Confirm the device first."
+    },
+    "backfill_model_unavailable": {
+      "message": "This device has no usable model on the current sample interval, so live detection is not tracking it. Re-learn the device or adjust the interval, then try again."
+    },
+    "backfill_entity_missing": {
+      "message": "The device's energy sensor is not in the entity registry. Re-add the device, then try again."
+    },
+    "backfill_not_recorded": {
+      "message": "The device's energy sensor is excluded from the recorder, so it has no history to join. Include it in the recorder, then try again."
+    },
+    "backfill_no_live_history": {
+      "message": "The device has no recorded live hour of energy statistics yet. Wait until its first live hour is recorded, then try again."
+    },
+    "backfill_already_covered": {
+      "message": "Live history already reaches back to the start of the buffered data, so there is nothing to back-fill."
+    },
+    "backfill_acknowledge_required": {
+      "message": "This device is not validated, so the back-fill is an estimate. Tick the estimate acknowledgement, then try again."
+    },
+    "backfill_preview_required": {
+      "message": "Run a back-fill dry run first; the write imports only a previewed result."
+    },
+    "backfill_nothing_to_write": {
+      "message": "The preview has no complete hours to write, so there is nothing to import."
+    },
+    "backfill_unit_unsupported": {
+      "message": "The device's energy statistic uses a unit this version cannot convert. Set it to kWh, then try again."
+    },
+    "backfill_verify_failed": {
+      "message": "The write could not be verified against the recorder; no rows were kept. Remove the back-fill and try again."
+    },
+    "backfill_worker_failed": {
+      "message": "The back-fill replay failed. Try again; if it keeps failing, check the Home Assistant log."
+    },
+    "backfill_conflict": {
+      "message": "The back-fill preview changed or is no longer available. Run a new dry run and try again."
+    },
+    "share_already_running": {
+      "message": "A profile bundle build, a learning run, a validation or a back-fill is already in progress. Wait for it to finish, then try again."
+    },
+    "share_empty_profile": {
+      "message": "There is no learned device or candidate to share yet. Learn or confirm a device first, then try again."
+    },
+    "share_too_large": {
+      "message": "The profile is larger than the size limit, so no bundle was built. Nothing is cut down to fit."
+    },
+    "share_build_failed": {
+      "message": "The profile bundle could not be built. Try again; if it keeps failing, check the Home Assistant log."
+    },
+    "share_consent_required": {
+      "message": "Uploading is not allowed right now. Give your consent on the Share tab first, or renew it if it changed."
+    },
+    "share_upload_busy": {
+      "message": "An upload is already in progress. Wait for it to finish, then try again."
+    },
+    "share_stale_build": {
+      "message": "The profile shown is out of date or no longer stored. Build it again, then upload."
+    },
+    "share_consent_mismatch": {
+      "message": "The consent text, the profile format or the receiving server changed since this page was loaded. Reload the page and read the consent text again."
     }
   }
 }

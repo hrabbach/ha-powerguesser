@@ -270,6 +270,7 @@ export const de: Record<StringKey, string> = {
   "tab.review": "Prüfung",
   "tab.capture": "Erfassung",
   "tab.devices": "Geräte",
+  "tab.share": "Teilen",
   "nav.refresh_tab": "Ansicht aktualisieren",
   "nav.back_devices": "Zurück zu den Geräten",
   "nav.back_compare": "Zurück zu {name}",
@@ -748,4 +749,413 @@ export const de: Record<StringKey, string> = {
     "Für die Prüfung der Neuanpassung lagen vor und während der zurückgehaltenen Tage nicht genug Daten vor. Das Gerät wurde nicht verändert. Erneut versuchen, wenn mehr Tage aufgezeichnet sind.",
   "mrg.out.reason.unknown":
     "Zusammenführung nicht übernommen ({code}). Das Gerät wurde nicht verändert.",
+
+  // --- Phase 15: Verlauf nachtragen (BKF-01..05; D-08, D-10, D-11) ---------
+
+  "bkf.open": "Verlauf nachtragen\u2026",
+
+  "bkf.card.heading": "Nachgetragener Verlauf",
+  "bkf.card.heading_job": "Verlauf nachtragen",
+  "bkf.card.range": "Zeitraum",
+  "bkf.card.written": "Geschrieben",
+  "bkf.card.total": "Hinzugefügte Energie",
+  "bkf.kwh": "{kwh} kWh",
+  "bkf.chip.stale": "Veraltet",
+  "bkf.chip.unverified": "Nicht bestätigt",
+  "bkf.card.stale_note":
+    "Die Parameter des Geräts haben sich nach diesem Nachtragen geändert. Erneut ausführen, um den Zeitraum durch das zu ersetzen, was die aktuelle Version gezählt hätte.",
+  "bkf.card.unverified_note":
+    "Das Schreiben dieses nachgetragenen Verlaufs wurde unterbrochen. Entfernen, dann erneut ausführen.",
+  "bkf.card.entity_missing":
+    "Der Energiesensor des Geräts fehlt, daher lässt sich dieser nachgetragene Verlauf derzeit nicht ändern. Er bleibt aufgezeichnet, bis der Sensor wieder da ist.",
+  "bkf.card.rerun": "Erneut ausführen\u2026",
+  "bkf.card.remove": "Nachgetragenen Verlauf entfernen\u2026",
+  "bkf.card.ready": "Eine Vorschau ist bereit: {kwh} kWh über {days} Tage.",
+  "bkf.card.review": "Vorschau prüfen\u2026",
+  "bkf.card.failed":
+    "Die Vorschau ist fehlgeschlagen. Erneut versuchen; bei wiederholtem Fehlschlag das Home-Assistant-Protokoll prüfen.",
+  "bkf.card.cancelled": "Die Vorschau wurde abgebrochen.",
+  "bkf.card.retry": "Erneut versuchen",
+
+  "bkf.progress.label": "Erkennung wird über den Puffer erneut abgespielt",
+  "bkf.progress.day": "Tag {i} von {n}",
+  "bkf.progress.starting": "Starten\u2026",
+  "bkf.job.cancel": "Nachtragen abbrechen",
+  "bkf.job.cancelling": "Wird abgebrochen\u2026",
+
+  "bkf.dlg.title": "Verlauf nachtragen für \u201E{name}\u201C",
+  "bkf.dlg.running_body":
+    "PowerGuesser spielt die Live-Erkennung Tag für Tag über den gepufferten Verlauf erneut ab. Dieser Dialog kann geschlossen werden; die Vorschau läuft weiter und erscheint am Gerät.",
+  "bkf.dlg.total": "Hinzuzufügende Energie",
+  "bkf.dlg.days": "Abgedeckte Tage",
+  "bkf.dlg.skipped": "Übersprungene Stunden (Lücken)",
+  "bkf.dlg.range": "Zeitraum",
+  "bkf.dlg.coverage":
+    "Eine Stunde erhält nur dann einen Wert, wenn mindestens {pct} % ihrer Messwerte vorhanden sind; andere Stunden erhalten keinen Wert, nie null.",
+  "bkf.dlg.validation": "Validierung",
+  "bkf.dlg.estimate":
+    "Dieses Gerät ist nicht durch eine Steckdosenmessung validiert. Die nachgetragene Energie ist eine Schätzung.",
+  "bkf.dlg.ack":
+    "Mir ist bekannt, dass die nachgetragene Energie eine Schätzung ist.",
+  "bkf.dlg.plug":
+    "Eine Steckdose misst diese Last bereits ({plugs}). Ihre Leistung wird vor der Erkennung abgezogen, daher kann das Nachtragen weniger zählen als das Gerät verbraucht hat.",
+  "bkf.dlg.plug_parent":
+    "Die Steckdose hängt im Energie-Dashboard unter einem übergeordneten Zähler. Prüfen, dass der übergeordnete Zähler diese Energie nicht ein zweites Mal zählt.",
+  "bkf.dlg.dismissals":
+    "Verworfene Läufe ändern dies nicht; es spiegelt wider, was die Live-Erkennung gezählt hätte.",
+  "bkf.dlg.replace":
+    "Ein erneutes Nachtragen ersetzt diesen Zeitraum. Der Live-Sensor und sein Energiezähler ändern sich nicht.",
+  "bkf.dlg.replace_existing":
+    "Das Schreiben ersetzt den am {when} nachgetragenen Verlauf.",
+  "bkf.dlg.days_show": "Werte pro Tag anzeigen ({n})",
+  "bkf.dlg.days_hide": "Werte pro Tag ausblenden",
+  "bkf.dlg.col_date": "Tag",
+  "bkf.dlg.col_kwh": "Energie (kWh)",
+  "bkf.dlg.col_coverage": "Abdeckung",
+  "bkf.dlg.col_gaps": "Lücken",
+  "bkf.dlg.no_data": "Keine Daten",
+  "bkf.dlg.gap_hours": "{n} h übersprungen",
+  "bkf.dlg.no_gaps": "Keine",
+  "bkf.dlg.empty":
+    "Keine Stunde im Puffer hat genug Messwerte, es gibt also nichts zu schreiben.",
+  "bkf.dlg.close": "Schließen",
+  "bkf.dlg.write": "Nachgetragenen Verlauf schreiben",
+  "bkf.dlg.writing": "Wird geschrieben\u2026",
+
+  "bkf.rm.title":
+    "Den nachgetragenen Verlauf von \u201E{name}\u201C entfernen?",
+  "bkf.rm.body":
+    "Dies entfernt {kwh} kWh nachgetragenen Verlauf von {from} bis {to}. Live-Verlauf, Sensor und Energiezähler bleiben unverändert.",
+  "bkf.rm.cancel": "Verlauf behalten",
+  "bkf.rm.cta": "Verlauf entfernen",
+  "bkf.rm.pending": "Wird entfernt\u2026",
+
+  "toast.bkf_written":
+    "Nachgetragener Verlauf für \u201E{name}\u201C geschrieben.",
+  "toast.bkf_removed":
+    "Nachgetragener Verlauf für \u201E{name}\u201C entfernt.",
+  "toast.bkf_cancelled": "Vorschau abgebrochen.",
+  "banner.bkf_stale":
+    "Die Vorschau passt nicht mehr zum Gerät. Das Nachtragen erneut ausführen.",
+  "banner.bkf_remove_stale":
+    "Dieser nachgetragene Verlauf hat sich geändert. Gerät neu laden, um den aktuellen Stand zu sehen.",
+  "banner.bkf_reload": "Gerät neu laden",
+
+  "bkf.refused.busy":
+    "Ein anderer PowerGuesser-Job läuft. Erneut versuchen, wenn er fertig ist.",
+  "bkf.refused.not_confirmed": "Nur ein bestätigtes Gerät kann nachgetragen werden.",
+  "bkf.refused.model_unavailable":
+    "Die Live-Erkennung nutzt das Modell dieses Geräts derzeit nicht (zum Beispiel nach einer Änderung des Abtastintervalls), es gibt also nichts erneut abzuspielen.",
+  "bkf.refused.entity_missing": "Der Energiesensor des Geräts fehlt.",
+  "bkf.refused.not_recorded":
+    "Der Recorder zeichnet den Energiesensor dieses Geräts nicht auf, sein Verlauf kann also nicht geschrieben werden.",
+  "bkf.refused.no_live_history":
+    "Für dieses Gerät ist noch keine Live-Stunde an Energiestatistik aufgezeichnet. Warten, bis die erste Live-Stunde aufgezeichnet ist, dann erneut versuchen.",
+  "bkf.refused.already_covered":
+    "Der Live-Verlauf reicht bereits bis zum Beginn der gepufferten Daten zurück, es gibt also nichts nachzutragen.",
+  "bkf.refused.acknowledge_required":
+    "Bestätigen, dass die nachgetragene Energie eine Schätzung ist.",
+  "bkf.refused.preview_required":
+    "Zuerst die Vorschau ausführen; nur ein Vorschauergebnis wird geschrieben.",
+  "bkf.refused.nothing_to_write":
+    "Es gibt nichts zu schreiben: keine Stunde hat genug Messwerte.",
+  "bkf.refused.unit_unsupported":
+    "Der Energiesensor verwendet eine Einheit, die PowerGuesser nicht umrechnen kann.",
+  "bkf.refused.verify_failed":
+    "Der Recorder hat die Änderung nicht bestätigt. Es wurde nichts weiter geschrieben; das Home-Assistant-Protokoll prüfen.",
+  "bkf.refused.worker_failed":
+    "Das erneute Abspielen ist fehlgeschlagen. Erneut versuchen; bei wiederholtem Fehlschlag das Home-Assistant-Protokoll prüfen.",
+  "bkf.refused.invalid_request": "Die Anfrage war nicht gültig.",
+
+  // Phase 16: Share tab (UI-SPEC Copywriting Contract, German column). The
+  // owner accepted the draft German column and the two time-content notices
+  // (Q7); the German of share.included.phase is a draft awaiting that review.
+  "share.heading": "Profil teilen",
+  "share.intro":
+    "Diese Seite zeigt genau, was eine teilbare Profildatei enthält. Sie lässt sich auf diesem Gerät speichern oder, falls gewünscht, zum PowerGuesser-Projekt hochladen. Es wird nichts gesendet, solange das Hochladen weiter unten nicht aktiviert wird.",
+  "share.included.heading": "Was die Datei enthält",
+  "share.included.sig":
+    "Signaturen und Fingerabdrücke von Geräten und Kandidaten, jeweils mit einer Kategorie",
+  "share.included.traces":
+    "Leistungsverläufe und Aufnahmen, mit Zeiten relativ zum Beginn jedes Laufs",
+  "share.included.validation": "Validierungsergebnisse",
+  "share.included.hour":
+    "Die lokale Tagesstunde (0 bis 23), zu der jeder Lauf begann",
+  "share.included.phase":
+    "Für jedes Gerät und jeden Kandidaten die Phase (L1, L2 oder L3), auf der seine Last überwiegend liegt, und wie sich jeder seiner Leistungszustände auf die drei Phasen verteilt, sofern Leistung pro Phase eingerichtet ist",
+  "share.included.window":
+    "Nur wenn unten aktiviert: ein Fenster mit Gesamtleistung und unerklärter Leistung",
+  "share.excluded":
+    "Nie in der Datei: Namen, Entitäts-IDs, Standort, Zeitzone, Datumsangaben sowie die Solar-, Netz- und Batterieverläufe.",
+
+  "share.consent.heading": "Leistungsfenster",
+  "share.consent.label":
+    "Ein Fenster mit Gesamtleistung und unerklärter Leistung einschließen, als Mittelwerte von mindestens 5 Minuten",
+  "share.consent.body":
+    "Standardmäßig aus. Wenn aktiviert, enthält die Datei zusätzlich einen Abschnitt der Gesamtleistung des Hauses und des Anteils, den PowerGuesser nicht erklären kann, als Mittelwerte von mindestens 5 Minuten mit Zeiten relativ zum Beginn des Abschnitts. Tagesmuster, etwa wann das Haus leer ist oder wann die Sonne aufgeht, sind in den Werten weiterhin erkennbar. Diese Einstellung wird sofort gespeichert und macht die Vorschau veraltet.",
+  "share.consent.saving": "Wird gespeichert…",
+  "toast.share_consent_on":
+    "Leistungsfenster aktiviert. Die Vorschau neu erstellen, um es einzubeziehen.",
+  "toast.share_consent_off":
+    "Leistungsfenster deaktiviert. Die Vorschau neu erstellen, um sie zu aktualisieren.",
+
+  "share.cat.heading": "Kategorien",
+  "share.cat.body":
+    "Jedes Gerät und jeder Kandidat in der Datei trägt eine Kategorie und sonst nichts, was ihn kennzeichnet. Namen erscheinen nur auf dieser Seite und nie in der Datei.",
+  "share.cat.summary": "{auto} automatisch vorgeschlagen, {user} manuell gesetzt",
+  "share.cat.unknown.one":
+    "1 Eintrag hat noch keine Kategorie. Unten eine wählen oder auf „Unbekannt“ belassen.",
+  "share.cat.unknown.other":
+    "{n} Einträge haben noch keine Kategorie. Unten eine wählen oder auf „Unbekannt“ belassen.",
+  "share.kind.device": "Gerät",
+  "share.kind.candidate": "Kandidat",
+  "share.catsrc.llm": "Automatisch vorgeschlagen",
+  "share.catsrc.user": "Manuell gesetzt",
+  "share.cat.select_aria": "Kategorie für „{name}“",
+  "share.cat.confirm": "Bestätigen",
+  "share.cat.confirm_aria":
+    "Kategorie „{category}“ für „{name}“ bestätigen",
+  "share.cat.saving": "Wird gespeichert…",
+  "toast.share_category":
+    "Kategorie für „{name}“ auf {category} gesetzt. Die Vorschau neu erstellen, um sie einzubeziehen.",
+
+  "share.category.oven": "Backofen",
+  "share.category.hob": "Kochfeld",
+  "share.category.kettle": "Wasserkocher",
+  "share.category.dryer": "Wäschetrockner",
+  "share.category.water_heater": "Warmwasserbereiter",
+  "share.category.dishwasher": "Geschirrspüler",
+  "share.category.washer": "Waschmaschine",
+  "share.category.ev_charger": "E-Auto-Ladegerät",
+  "share.category.heat_pump": "Wärmepumpe",
+  "share.category.aircon": "Klimaanlage",
+  "share.category.heater": "Heizgerät",
+  "share.category.other_resistive": "Sonstige ohmsche Last",
+  "share.category.other_motor": "Sonstige Motorlast",
+  "share.category.other": "Sonstiges",
+  "share.category.unknown": "Unbekannt",
+  "share.category.unrecognised": "Nicht erkannt ({code})",
+
+  "share.preview.heading": "Dateivorschau",
+  "share.preview.body":
+    "Die Vorschau erstellen, um zu sehen, was die Datei enthält, wie groß jeder Teil ist und wie ihr SHA-256 lautet. Sie wird im Hintergrund mit niedriger Priorität erstellt.",
+  "share.build.cta": "Vorschau erstellen",
+  "share.build.rebuild": "Vorschau neu erstellen",
+  "share.build.pending": "Vorschau wird erstellt…",
+  "share.build.status":
+    "Die Vorschau wird erstellt. Auf kleiner Hardware kann das dauern.",
+  "share.build.done": "Vorschau fertig.",
+  "toast.share_built": "Vorschau fertig: {size}.",
+
+  "share.table.heading": "Inhalt",
+  "share.col.section": "Abschnitt",
+  "share.col.count": "Einträge",
+  "share.col.size": "Größe",
+  "share.sec.signatures": "Signaturen und Fingerabdrücke",
+  "share.sec.traces": "Verläufe und Aufnahmen",
+  "share.sec.validation": "Validierungsergebnisse",
+  "share.sec.window": "Leistungsfenster",
+  "share.sec.unknown": "Anderer Abschnitt ({id})",
+  "share.count.devices.one": "1 Gerät",
+  "share.count.devices.other": "{n} Geräte",
+  "share.count.candidates.one": "1 Kandidat",
+  "share.count.candidates.other": "{n} Kandidaten",
+  "share.count.runs.one": "1 Lauf",
+  "share.count.runs.other": "{n} Läufe",
+  "share.count.results.one": "1 Ergebnis",
+  "share.count.results.other": "{n} Ergebnisse",
+  "share.count.values.one": "1 Wert",
+  "share.count.values.other": "{n} Werte",
+  "share.size_note": "Die Größen der Abschnitte gelten vor der Komprimierung.",
+  "share.hour_notice":
+    "Jeder Lauf in der Datei trägt die lokale Tagesstunde (0 bis 23), zu der er begann, und jedes Gerät und jeder Kandidat trägt die Verteilung seiner Läufe auf die 24 Stunden und die 7 Wochentage. Es gibt keine Datumsangaben, keinen Wochentag pro Lauf und keine Zeitzone. Dieses Zeitmuster hilft dem Modell zu lernen, wann Geräte benutzt werden, und macht die Datei leichter einem Haushalt zuordenbar.",
+  "share.window_note":
+    "Das Leistungsfenster verwendet Zeiten relativ zu seinem eigenen Beginn. Tagesmuster lassen sich aus den Werten weiterhin ablesen.",
+  "share.total": "Dateigröße (komprimiert)",
+  "share.total_value": "{size} (Grenze {limit})",
+  "share.sha": "SHA-256",
+  "share.sha.copy": "SHA-256 kopieren",
+  "toast.share_sha_copied": "SHA-256 kopiert.",
+  "toast.share_sha_copy_failed":
+    "Kopieren nicht möglich. Der SHA-256 ist markiert; manuell kopieren.",
+
+  "share.stale.title": "Vorschau veraltet",
+  "share.stale.consent":
+    "Die Einstellung für das Leistungsfenster hat sich seit dem Erstellen dieser Vorschau geändert. Neu erstellen, um die resultierende Datei zu sehen.",
+  "share.stale.category":
+    "Eine Kategorie hat sich seit dem Erstellen dieser Vorschau geändert. Neu erstellen, um die resultierende Datei zu sehen.",
+  "share.stale.data":
+    "Das Profil hat sich seit dem Erstellen dieser Vorschau geändert. Neu erstellen, um die aktuelle Datei zu sehen.",
+  "share.stale.expired":
+    "Diese Vorschau ist nicht mehr auf diesem Gerät gespeichert. Neu erstellen, um sie erneut zu erzeugen.",
+  "share.stale.unknown": "Diese Vorschau ist veraltet ({code}). Neu erstellen.",
+  "share.stale.figures": "Die Angaben oben stammen vom letzten Erstellen.",
+
+  "share.dl.cta": "Datei herunterladen",
+  "share.dl.pending": "Download wird vorbereitet…",
+  "share.dl.note": "Speichert {file} auf diesem Gerät. Das Herunterladen sendet nichts.",
+  "share.dl.reason.none": "Zuerst eine Vorschau erstellen.",
+  "share.dl.reason.building": "Warten, bis die Vorschau erstellt ist.",
+  "share.dl.reason.stale": "Zuerst die Vorschau neu erstellen.",
+  "toast.share_downloaded": "Download gestartet: {file}",
+
+  "share.empty.heading": "Noch nichts zu teilen",
+  "share.empty.body":
+    "Ein Profil braucht mindestens einen gelernten Kandidaten oder ein bestätigtes Gerät. Lernen ausführen oder einen Kandidaten bestätigen und dann zurückkehren.",
+  "share.error.heading": "Die Teilen-Seite konnte nicht geladen werden",
+  "share.error.body":
+    "Die Seite konnte nicht aus Home Assistant gelesen werden. Die Verbindung prüfen und erneut versuchen.",
+  "share.forbidden.body": "Nur Administratoren können ein Profil teilen.",
+
+  "banner.share_already_running":
+    "Ein anderer PowerGuesser-Auftrag läuft. Erneut versuchen, wenn er beendet ist.",
+  "banner.share_too_large":
+    "Das Profil ist größer als die Grenze von {limit}, daher wurde keine Datei erstellt. Es wurde nichts gekürzt, damit es passt.",
+  "banner.share_empty": "Es gibt noch nichts zu teilen.",
+  "banner.share_failed":
+    "Das Erstellen der Vorschau ist fehlgeschlagen ({code}). Erneut versuchen; Details stehen im Home-Assistant-Protokoll.",
+  "banner.share_corrupt":
+    "Die Datei stimmte nicht mit der Vorschau überein und wurde nicht gespeichert. Die Vorschau neu erstellen.",
+  "banner.share_conflict":
+    "Ein Gerät oder Kandidat hat sich während der Bearbeitung geändert. Neu laden und erneut versuchen.",
+  "banner.share_reload": "Neu laden",
+
+  // Phase 17: Hochladen mit Einwilligung (UI-SPEC Copywriting Contract, beide
+  // String-Tabellen). Die rechtsrelevanten Formulierungen (share.priv.*, die
+  // Bewohner-Erklärung, der Widerrufshinweis, die Einwilligungs-Toasts) sind ein
+  // Entwurf zur Selbstprüfung durch den Eigentümer; eine inhaltliche Änderung
+  // erhöht CONSENT_TEXT_VERSION in lib/privacy-facts.ts und const.py gemeinsam
+  // (D-06). Kein Text nennt die Datei anonym.
+  "share.priv.heading": "Wie die Daten verwendet werden",
+  "share.priv.lead":
+    "Dies vor dem Hochladen lesen. Es fasst zusammen, was mit der Datei geschieht; das vollständige Datenschutzdokument ist unten verlinkt.",
+  "share.priv.controller.term": "Verantwortlicher",
+  "share.priv.controller": "{name}, {address}. Kontakt: {mailbox}",
+  "share.priv.purpose.term": "Zweck",
+  "share.priv.purpose":
+    "Verbesserung der Geräteerkennung von PowerGuesser, einschließlich des Trainings von Modellen. Sonst nichts.",
+  "share.priv.data.term": "Was gesendet wird",
+  "share.priv.data":
+    "Die Datei aus der Vorschau oben: Signaturen, Verläufe und Validierungsergebnisse, die lokale Tagesstunde jedes Laufs und die Verteilung der Läufe auf die 24 Stunden und die 7 Wochentage. Sie enthält keine Namen, Datumsangaben oder Zeitzone. Das Zeitmuster macht die Datei leichter einem Haushalt zuordenbar. Ist das Leistungsfenster aktiviert, enthält die Datei auch dieses Fenster. Beim Hochladen werden außerdem, getrennt von der Datei, eine zufällige Freigabe-ID, der SHA-256 der Datei und die Version des Dateiformats gesendet.",
+  "share.priv.recipient.term": "Empfänger",
+  "share.priv.recipient":
+    "Der PowerGuesser-Sammelserver unter {host}, betrieben vom Verantwortlichen. Dateien werden privat gespeichert und nie roh veröffentlicht.",
+  "share.priv.country.term": "Gehostet in",
+  "share.priv.country": "{country} (Europäische Union)",
+  "share.priv.conn.term": "Verbindungsdaten",
+  "share.priv.conn":
+    "Die Anwendung des Sammelservers protokolliert keine IP-Adressen. Der vorgeschaltete Reverse-Proxy speichert IP-Adressen höchstens 5 Tage zur Missbrauchsabwehr und löscht sie dann automatisch.",
+  "share.priv.retention.term": "Speicherdauer",
+  "share.priv.retention":
+    "Jede Datei wird 24 Monate nach Eingang automatisch gelöscht. Bereits damit trainierte Modelle bleiben davon unberührt.",
+  "share.priv.rights.term": "Rechte",
+  "share.priv.rights":
+    "Die Einwilligung kann jederzeit auf dieser Seite widerrufen werden. Beim Verantwortlichen kann Auskunft verlangt werden, und eine Beschwerde bei einer Datenschutzaufsichtsbehörde ist möglich.",
+  "share.priv.deletion.term": "Entfernung auf Anfrage",
+  "share.priv.deletion":
+    "Dateien lassen sich nicht über dieses Panel löschen. Die Entfernung kann per E-Mail an {mailbox} beantragt werden, unter Angabe der ersten 8 Zeichen der Freigabe-ID. Nach dem Widerruf der Einwilligung zeigt dieses Gerät die ID nicht mehr an; sie daher vorher notieren, falls eine Entfernung gewünscht sein könnte. Ohne Antrag bleiben die Dateien bis zum Ablauf gespeichert.",
+  "share.priv.basis.term": "Rechtsgrundlage",
+  "share.priv.basis": "Die Einwilligung (Art. 6 Abs. 1 lit. a DSGVO).",
+  "share.priv.link":
+    "Das vollständige Datenschutzdokument lesen (öffnet in neuem Tab)",
+  "share.upload.heading": "Zum PowerGuesser-Projekt hochladen",
+  "share.upload.off.body":
+    "Das Hochladen ist aus. Ohne Einwilligung unten verlässt nichts dieses Gerät.",
+  "share.upload.dest":
+    "Dateien werden über HTTPS an {host} gesendet und an keine andere Stelle.",
+  "share.upload.scope.on":
+    "Die Datei enthält das Leistungsfenster (oben aktiviert).",
+  "share.upload.scope.off":
+    "Die Datei enthält das Leistungsfenster nicht (oben deaktiviert).",
+  "share.upload.tick":
+    "Ich bin berechtigt, die Daten dieses Haushalts zu teilen, und andere Bewohner sind informiert.",
+  "share.upload.consent.cta": "Einwilligung erteilen",
+  "share.upload.reconsent.cta": "Erneut einwilligen",
+  "share.upload.consent.reason": "Zuerst das Kästchen oben ankreuzen.",
+  "share.upload.saving": "Wird gespeichert…",
+  "share.upload.withdraw.cta": "Einwilligung widerrufen",
+  "share.upload.withdraw.note":
+    "Beendet jedes Hochladen und entfernt die Freigabe-ID von diesem Gerät. Bereits empfangene Dateien bleiben bis zum Ablauf gespeichert, es sei denn, ihre Entfernung wird per E-Mail beantragt; dafür vorher die ersten 8 Zeichen der Freigabe-ID notieren.",
+  "share.upload.renew.title": "Hochladen pausiert",
+  "share.upload.renew.body":
+    "Die Einwilligung passt nicht mehr zu dem, was gesendet würde. Es wird nichts gesendet, bis erneut eingewilligt wird.",
+  "share.upload.renew.endpoint":
+    "Die Adresse des Sammelservers hat sich geändert. Sie lautet jetzt {host}.",
+  "share.upload.renew.schema": "Das Dateiformat hat sich geändert.",
+  "share.upload.renew.text":
+    "Der Text zur Datennutzung hat sich geändert. Er steht oben.",
+  "share.upload.renew.scope_on":
+    "Die Einstellung für das Leistungsfenster hat sich geändert. Dateien würden jetzt das Leistungsfenster enthalten.",
+  "share.upload.renew.scope_off":
+    "Die Einstellung für das Leistungsfenster hat sich geändert. Dateien würden das Leistungsfenster nicht mehr enthalten.",
+  "share.upload.renew.unknown":
+    "Beim Hochladen hat sich etwas geändert ({code}).",
+  "share.consent.upload_note":
+    "Ist das Hochladen aktiv, pausiert eine Änderung dieser Einstellung es, bis erneut eingewilligt wird.",
+  "toast.share_consent_on_paused":
+    "Leistungsfenster aktiviert. Das Hochladen ist pausiert, bis erneut eingewilligt wird.",
+  "toast.share_consent_off_paused":
+    "Leistungsfenster deaktiviert. Das Hochladen ist pausiert, bis erneut eingewilligt wird.",
+  "toast.upload_consented":
+    "Einwilligung gespeichert. Das Hochladen ist aktiv. Bisher wurde nichts gesendet.",
+  "toast.upload_withdrawn":
+    "Einwilligung widerrufen. Es wird nichts mehr hochgeladen. Bereits empfangene Dateien bleiben bis zum Ablauf gespeichert.",
+  "banner.upload_consent_mismatch":
+    "Der Einwilligungstext auf dieser Seite ist veraltet, daher wurde keine Einwilligung gespeichert. Das Panel neu laden, den Text lesen und erneut einwilligen.",
+  "share.upload.now.cta": "Profil jetzt hochladen",
+  "share.upload.now.pending": "Wird hochgeladen…",
+  "share.upload.now.note":
+    "Sendet die Datei aus der Vorschau oben an {host}. Ihr SHA-256 beginnt mit {sha}.",
+  "share.upload.now.status": "Die Datei wird an {host} gesendet.",
+  "share.upload.reason.empty": "Es gibt noch nichts hochzuladen.",
+  "share.upload.reason.same":
+    "Genau diese Datei ist bereits hochgeladen. Nach einer Änderung des Profils erneut hochladen.",
+  "share.upload.schedule.label": "Jede Woche automatisch hochladen",
+  "share.upload.schedule.body":
+    "Standardmäßig aus. Wenn aktiviert, erstellt PowerGuesser die Datei einmal pro Woche im Hintergrund, zu einer festen Zeit, die bei der Einwilligung zufällig gewählt wurde, und lädt sie nur hoch, wenn sie sich seit dem letzten Hochladen geändert hat. Ein fehlgeschlagenes Hochladen wird nach 24 Stunden erneut versucht. Nach drei fehlgeschlagenen Versuchen in Folge zeigt Home Assistant unter Reparaturen eine Meldung. Das lässt sich jederzeit deaktivieren.",
+  "toast.upload_schedule_on":
+    "Wöchentliches Hochladen aktiviert. Das nächste Hochladen ist für {when} geplant.",
+  "toast.upload_schedule_off":
+    "Wöchentliches Hochladen deaktiviert. Es ist kein Hochladen geplant.",
+  "share.upload.status.heading": "Status",
+  "share.upload.status.state.term": "Hochladen",
+  "share.upload.status.state.on": "Aktiv",
+  "share.upload.status.state.paused": "Pausiert, bis erneut eingewilligt wird",
+  "share.upload.status.attempt.term": "Letzter Versuch",
+  "share.upload.status.attempt": "{when}: {outcome}",
+  "share.upload.status.never": "Noch nichts hochgeladen",
+  "share.upload.status.last.term": "Letztes Hochladen",
+  "share.upload.status.next.term": "Nächstes Hochladen",
+  "share.upload.status.next.none": "Nicht geplant",
+  "share.upload.status.next.paused": "Pausiert",
+  "share.upload.status.failures.term": "Fehlgeschlagene Versuche in Folge",
+  "share.upload.status.given.term": "Einwilligung erteilt",
+  "share.upload.status.scope.term": "Umfang",
+  "share.upload.status.scope.on": "Mit Leistungsfenster",
+  "share.upload.status.scope.off": "Ohne Leistungsfenster",
+  "share.upload.status.host.term": "Sammelserver",
+  "share.upload.status.id.term": "Freigabe-ID (erste 8 Zeichen)",
+  "share.upload.status.id.hint":
+    "Diese 8 Zeichen angeben, um die Entfernung der Dateien per E-Mail zu beantragen.",
+  "share.upload.outcome.ok": "Hochgeladen",
+  "share.upload.outcome.skipped_unchanged":
+    "Übersprungen, seit dem letzten Hochladen hat sich nichts geändert",
+  "share.upload.outcome.failed": "Fehlgeschlagen ({code})",
+  "share.upload.outcome.deferred": "Sammelserver ausgelastet, neuer Versuch folgt",
+  "share.upload.outcome.deferred_manual":
+    "Sammelserver ausgelastet, später erneut versuchen",
+  "share.upload.outcome.unknown": "Unbekanntes Ergebnis ({code})",
+  "toast.upload_done": "{size} an {host} hochgeladen.",
+  "toast.upload_deferred":
+    "Der Sammelserver ist ausgelastet. Es wurde nichts hochgeladen. Später erneut versuchen.",
+  "banner.upload_failed":
+    "Das Hochladen ist fehlgeschlagen ({code}). Auf diesem Gerät wurde nichts geändert. Erneut versuchen; Details stehen im Home-Assistant-Protokoll.",
+  "banner.upload_rejected":
+    "Der Sammelserver hat die Datei nicht angenommen ({code}). Es wurde nichts gespeichert. Details stehen im Home-Assistant-Protokoll.",
+  "banner.upload_stale":
+    "Die Vorschau hat sich geändert, bevor sie hochgeladen werden konnte, daher wurde nichts gesendet. Die Vorschau neu erstellen und erneut versuchen.",
+  "banner.upload_not_allowed":
+    "Es wurde nichts gesendet: Die Einwilligung zum Hochladen hat sich geändert. Auf der Karte zum Hochladen steht, was zu tun ist.",
+  "banner.upload_busy":
+    "Ein Hochladen läuft bereits. Erneut versuchen, wenn es beendet ist.",
 };

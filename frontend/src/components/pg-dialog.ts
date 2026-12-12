@@ -144,6 +144,13 @@ export abstract class PgDialog extends LitElement {
     return this.renderRoot.querySelector("dialog");
   }
 
+  /** Whether the native dialog is currently shown. A handler that also runs with
+   *  the dialog closed (the device card's Cancel back-fill) can route a failure
+   *  to a toast instead of the in-dialog alert (review !38). */
+  get isOpen(): boolean {
+    return this._dialogEl?.open ?? false;
+  }
+
   /** Show the modal; the element that currently has focus becomes the opener. */
   open(): void {
     this._opener = deepestActive();

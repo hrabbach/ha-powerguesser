@@ -505,6 +505,24 @@ class ReviewStore:
         self._decisions[sig_id] = {**rec, "merge_outcome": dict(outcome)}
         await self._store.async_save({"decisions": self._decisions})
 
+    async def async_set_category(self, sig_id: str, category: str) -> None:
+        """Write a candidate's user category on its decision and save (D-12, Plan 16-09).
+
+        Key-preserving ({**rec}): the override lives beside the decision's other
+        keys as ``{"category", "source": "user"}`` and never changes its status
+        (no new review status value). A record that does not exist yet starts
+        empty, exactly like ``async_record_confirm_override``. The decision is
+        keyed by signature id, so a later learning run that keeps the candidate's
+        identity keeps the override. The caller validates ``category`` against
+        the share categories; readers tolerate an absent or malformed value.
+        """
+        rec = self._decisions.get(sig_id, {})
+        self._decisions[sig_id] = {
+            **rec,
+            "category_override": {"category": category, "source": "user"},
+        }
+        await self._store.async_save({"decisions": self._decisions})
+
     async def async_clear_merge_outcomes(
         self, sigs: Iterable[str] | None = None
     ) -> None:

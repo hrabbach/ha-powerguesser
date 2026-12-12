@@ -155,6 +155,63 @@ SAMPLE_MESSAGES: dict[str, dict[str, Any]] = {
         "expect_rise_ms": 1_700_000_000_000,
         "expect_fall_ms": 1_700_000_600_000,
     },
+    "powerguesser/backfill/state": {
+        "type": "powerguesser/backfill/state",
+        "uuid": "dev-1",
+    },
+    "powerguesser/backfill/preview": {
+        "type": "powerguesser/backfill/preview",
+        "uuid": "dev-1",
+    },
+    "powerguesser/backfill/write": {
+        "type": "powerguesser/backfill/write",
+        "uuid": "dev-1",
+        "expect": _SAMPLE_TOKEN,
+        "acknowledge_estimate": False,
+    },
+    "powerguesser/backfill/remove": {
+        "type": "powerguesser/backfill/remove",
+        "uuid": "dev-1",
+        "expect": "2026-11-19T00:00:00+00:00",
+    },
+    "powerguesser/backfill/cancel": {
+        "type": "powerguesser/backfill/cancel",
+        "uuid": "dev-1",
+    },
+    # Phase 16 (Plan 16-01): the share commands; 16-08 adds the consent writer and
+    # 16-09 the category writer.
+    "powerguesser/share/state": {"type": "powerguesser/share/state"},
+    "powerguesser/share/build": {"type": "powerguesser/share/build"},
+    "powerguesser/share/set_consent": {
+        "type": "powerguesser/share/set_consent",
+        "window": False,
+    },
+    "powerguesser/share/set_category": {
+        "type": "powerguesser/share/set_category",
+        "kind": "candidate",
+        "target_id": "sig-1",
+        "category": "kettle",
+        "expect": _SAMPLE_TOKEN,
+    },
+    # Phase 17: the four upload commands (17-01 consent, 17-04 revoke, 17-08
+    # schedule, 17-09 now). Plan 17-11's full-suite gate found them registered
+    # without a sample here: a read-only connection must be refused on each.
+    "powerguesser/share/upload_consent": {
+        "type": "powerguesser/share/upload_consent",
+        "occupants": True,
+        "consent_text_version": 1,
+        "schema_version": 1,
+        "host": "collect.example.test",
+    },
+    "powerguesser/share/upload_now": {
+        "type": "powerguesser/share/upload_now",
+        "build_id": "0" * 64,
+    },
+    "powerguesser/share/upload_revoke": {"type": "powerguesser/share/upload_revoke"},
+    "powerguesser/share/upload_schedule": {
+        "type": "powerguesser/share/upload_schedule",
+        "enabled": True,
+    },
 }
 
 # The UI-SPEC Verification Matrix item 9 XSS fixture: it must round-trip as the

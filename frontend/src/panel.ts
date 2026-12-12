@@ -16,6 +16,7 @@ import {
 } from "./lib/version.ts";
 import {
   acceptProposal,
+  cancelBackfill,
   cancelCapture,
   captureResidual,
   captureState,
@@ -29,21 +30,40 @@ import {
   dismissOccurrence,
   errorCode,
   fetchInfo,
+  fetchShareFile,
+  getBackfillState,
   getCandidate,
   getDevice,
   getReport,
+  getShareState,
   listCandidates,
   listDevices,
   mergeCandidates,
   previewCapture,
   rawCode,
   reassignCapture,
+  removeBackfill,
   renameCandidate,
   restoreOccurrence,
+  setShareCategory,
+  setShareConsent,
+  startBackfillPreview,
   startCapture,
   startMerge,
+  startShareBuild,
+  uploadConsent,
+  uploadNow,
+  uploadRevoke,
+  uploadSchedule,
   stopCapture,
   undoMerge,
+  writeBackfill,
+  SHARE_CATEGORIES,
+  type BackfillJob,
+  type BackfillPreview,
+  type BackfillRecord,
+  type BackfillResult,
+  type BackfillState,
   type CandidateDetail,
   type CandidateRow,
   type CaptureOpen,
@@ -65,10 +85,25 @@ import {
   type PreviewAnswer,
   type ReportView,
   type ResidualAnswer,
+  type ShareState,
   type Target,
   type TargetKind,
 } from "./lib/api.ts";
-import { formatWhen } from "./lib/format.ts";
+import { formatBytes, formatWhen } from "./lib/format.ts";
+import type { StringKey } from "./i18n/en.ts";
+import {
+  SHARE_POLL_MS,
+  exportFileName,
+  shareRefusalKey,
+  shareViewState,
+  shouldPollShare,
+  uploadAttemptVerdict,
+  uploadNowState,
+  uploadOutcomeMessage,
+  uploadRefusalKey,
+  type UploadAttempt,
+} from "./lib/share-view.ts";
+import { CONSENT_TEXT_VERSION } from "./lib/privacy-facts.ts";
 import {
   createEnabled,
   createOutcome,
@@ -80,6 +115,7 @@ import {
   startReady,
   type ChosenTarget,
 } from "./lib/capture-view.ts";
+import { refusalKey, shouldPollBackfill } from "./lib/backfill-view.ts";
 import {
   actionOutcome,
   actionsDisabled,
@@ -114,6 +150,7 @@ import "./components/pg-candidate-list.ts";
 import "./components/pg-candidate-detail.ts";
 import "./components/pg-devices-tab.ts";
 import "./components/pg-capture-tab.ts";
+import "./components/pg-share-tab.ts";
 import "./components/pg-capture-delete-dialog.ts";
 import "./components/pg-capture-reassign-dialog.ts";
 import "./components/pg-rename-dialog.ts";
@@ -121,6 +158,8 @@ import "./components/pg-confirm-dialog.ts";
 import "./components/pg-merge-dialog.ts";
 import "./components/pg-merge-device-dialog.ts";
 import "./components/pg-merge-undo-dialog.ts";
+import "./components/pg-backfill-dialog.ts";
+import "./components/pg-backfill-remove-dialog.ts";
 import "./components/pg-dismiss-dialog.ts";
 import "./components/pg-compare-dialog.ts";
 import "./components/pg-compare.ts";
@@ -137,6 +176,7 @@ import type { PgDeviceList } from "./components/pg-device-list.ts";
 import type { PgDeviceDetail } from "./components/pg-device-detail.ts";
 import type { ProposalPending } from "./components/pg-proposal-card.ts";
 import type { PgCompareDialog } from "./components/pg-compare-dialog.ts";
+import type { PgShareTab, ShareLoadState } from "./components/pg-share-tab.ts";
 
 // A bundle cannot contain its own hash (RESEARCH Pitfall 2): read the hash of
 // the bytes actually executing from the `?v=` of the module URL (A-02).
@@ -398,6 +438,24 @@ export class PowerguesserPanel extends LitElement {
   private _undoBlocked = false;
   private _undoUuid: string | null = null;
   private _undoExpectV: number | null = null;
+  // The back-fill surface (Phase 15; D-08, D-11, BKF-01..05): the selected
+  // device's read state and its latest-read sequence guard, the 10 s poll while
+  // a job runs, the in-flight action, the dialogs' typed error, the refusal
+  // banner code, the two stale-banner flags, the preview token and written_at
+  // captured while a dialog is open, the acknowledgement, and the device the
+  // open dialog acts on.
+  private _bkfState: BackfillState | null = null;
+  private _bkfRequestSeq = 0;
+  private _bkfPoll: number | null = null;
+  private _bkfPending: "start" | "write" | "remove" | "cancel" | null = null;
+  private _bkfDialogError: string | null = null;
+  private _bkfRefusal: string | null = null;
+  private _bkfStale = false;
+  private _bkfRemoveStale = false;
+  private _bkfExpect: string | null = null;
+  private _bkfAck = false;
+  private _bkfWrittenAt: string | null = null;
+  private _bkfUuid: string | null = null;
   // The occurrence dismissal (DISM-01, DISM-04): the start_ms whose request is
   // in flight (its row button shows the pending label), and the stale-run banner
   // flag raised when Dismiss or Undo answers `conflict` (UI-SPEC S23).
@@ -453,6 +511,61 @@ export class PowerguesserPanel extends LitElement {
   private _previewSeq = 0;
   private _captureConflict = false;
   private _previewErrCode: string | null = null;
+  // The Share tab (Phase 16; SHARE-01, SHARE-03, SHARE-04; D-13..D-16): the
+  // server read model and what the first read decided, the three in-flight
+  // writes, the build status line, the one refusal banner (key plus the raw
+  // values its placeholders need), the conflict banner, the 3 s poll, and the
+  // latest-read-wins counter. `_shareBusy` is a re-read in flight (old content
+  // stays under aria-busy); `_shareBusySeq` is the seq of the latest busy read,
+  // which alone lowers it. `_shareAttempt` is the build attempt the status line
+  // follows: whether its job was seen running. `_shareOwnsActionError` marks the
+  // action-error banner as raised here so leaving the tab clears it.
+  private _shareState: ShareState | null = null;
+  private _shareLoad: ShareLoadState = "loading";
+  private _shareBusy = false;
+  private _shareConsentPending = false;
+  private _shareCategoryPending = false;
+  private _shareDownloadPending = false;
+  private _shareStatus: "building" | "done" | null = null;
+  private _shareAttempt: { sawRunning: boolean } | null = null;
+  private _shareRefusal: {
+    key: StringKey;
+    code: string | null;
+    limitBytes: number | null;
+  } | null = null;
+  private _shareConflict = false;
+  // Upload consent (Phase 17; UPL-01; UI-SPEC S44, S50): the consent write in
+  // flight and the one upload banner (key, the placeholders it needs, and whether
+  // it carries the reload action). It renders on the Share tab only, next to the
+  // share banners, and clears when the tab is left and at the start of every
+  // upload write.
+  private _uploadConsentPending = false;
+  // The withdrawal (revoke) write in flight (UPL-03, UI-SPEC S48).
+  private _uploadRevokePending = false;
+  // The Upload profile now write in flight (UPL-01, UI-SPEC S45), from the press
+  // until the server answers with the running job.
+  private _uploadNowPending = false;
+  // The weekly-schedule write in flight (UPL-02, UI-SPEC S46).
+  private _uploadSchedulePending = false;
+  // The user's own upload attempt (review 8d880fc, T-17-44), the Phase 16
+  // `_shareAttempt` pattern: the server's `last_attempt_ms` as it was when the
+  // press was made. The attempt settles on the first committed read with no
+  // upload job running and a different `last_attempt_ms`, shows its outcome once
+  // and clears; once the server accepted the press, the first read with the job
+  // gone and `last_attempt_ms` unchanged drops it silently (the attempt recorded
+  // nothing). Server values only: the browser clock is never compared with the
+  // Home Assistant host's. In memory, cleared by a refusal, an error, a
+  // withdrawal and leaving the Share tab.
+  private _uploadAttempt: UploadAttempt | null = null;
+  private _uploadBanner: {
+    key: StringKey;
+    params: Record<string, string>;
+    reload: boolean;
+  } | null = null;
+  private _sharePoll: number | null = null;
+  private _shareRequestSeq = 0;
+  private _shareBusySeq = 0;
+  private _shareOwnsActionError = false;
 
   /** Install the popstate listener and the wide-layout ResizeObserver. Idempotent:
    *  Home Assistant detaches and re-attaches the panel element, and every
@@ -489,6 +602,9 @@ export class PowerguesserPanel extends LitElement {
   connectedCallback(): void {
     super.connectedCallback();
     this._setupPanel();
+    // Home Assistant detaches and re-attaches the panel: a build that was
+    // running when it left resumes its poll (D-13); the gate decides.
+    this._scheduleSharePoll();
   }
 
   protected firstUpdated(): void {
@@ -521,6 +637,8 @@ export class PowerguesserPanel extends LitElement {
   disconnectedCallback(): void {
     super.disconnectedCallback();
     this._teardownPanel();
+    this._stopBackfillPoll();
+    this._stopSharePoll();
   }
 
   /** The narrow detail view's pushed history entry is popped: return to the list.
@@ -635,6 +753,10 @@ export class PowerguesserPanel extends LitElement {
         void this._loadReport();
         void this._loadCapture();
         void this._loadResidual();
+        if (this._tab === "share") {
+          // The poll stopped while offline: one read resumes it (D-13).
+          void this._loadShareState({ busy: false });
+        }
       }
       this._wasConnected = connected;
     }
@@ -1902,6 +2024,20 @@ export class PowerguesserPanel extends LitElement {
     this._occPendingStart = null;
     this._occPendingRestore = null;
     this._occConflict = false;
+    // The back-fill transients of the previous device: the poll stops and the
+    // state, banners, captured tokens and acknowledgement clear, so device A's
+    // banner or preview never shows on device B (D-08, review round 1).
+    this._stopBackfillPoll();
+    this._bkfState = null;
+    this._bkfPending = null;
+    this._bkfDialogError = null;
+    this._bkfRefusal = null;
+    this._bkfStale = false;
+    this._bkfRemoveStale = false;
+    this._bkfExpect = null;
+    this._bkfAck = false;
+    this._bkfWrittenAt = null;
+    this._bkfUuid = null;
     this._pushedHistory = false;
   }
 
@@ -1932,6 +2068,9 @@ export class PowerguesserPanel extends LitElement {
         this._devConflict = false;
         // A fresh read replaces the card's proposal, so its error line clears.
         this._devProposalError = null;
+        // Follow every device-detail load with a back-fill state read, so a
+        // device with a running job resumes its poll on return (D-08).
+        void this._loadBackfillState(id);
       }
     } catch (err) {
       if (seq !== this._devDetailRequestSeq) {
@@ -1988,8 +2127,20 @@ export class PowerguesserPanel extends LitElement {
     });
   }
 
+  /** The update banner's Reload: navigate to the current URL with a
+   *  `ha_cache_bust` timestamp so the shell and the new panel module are
+   *  fetched again, not served from a cache (the folded reload todo).
+   *
+   *  This is the CONTEXT fix shape and nothing more: it does not unregister
+   *  service workers and does not clear Cache Storage. The 16-03 container run
+   *  proved the navigation mechanism but could not reproduce the stale module
+   *  or exercise Home Assistant's service worker, so the owner decided to ship
+   *  this shape (2026-12-08); the root-cause proof is the 0.6.0 beta or
+   *  reference-install upgrade check after shipping. */
   private _onReload = (): void => {
-    location.reload();
+    const url = new URL(location.href);
+    url.searchParams.set("ha_cache_bust", String(Date.now()));
+    location.replace(url.toString());
   };
 
   private _onRefresh = (): void => {
@@ -2014,6 +2165,15 @@ export class PowerguesserPanel extends LitElement {
       void this._loadResidual();
       return;
     }
+    if (this._tab === "share") {
+      // Refresh on the Share tab re-reads the share state only: old content
+      // stays under aria-busy, and it never falls through to the Review list
+      // reload or its traces (UI-SPEC Refresh).
+      this._actionError = null;
+      this._shareOwnsActionError = false;
+      void this._loadShareState();
+      return;
+    }
     // Refresh re-reads the selected candidate as well as the list.
     void this._loadList(true);
     // The toolbar Refresh also re-reads an open Power traces card in place
@@ -2030,12 +2190,18 @@ export class PowerguesserPanel extends LitElement {
    *  or route. Each tab keeps its own state while another is shown. */
   private _onTab = (event: Event): void => {
     const id = (event as CustomEvent<string>).detail;
-    if (id !== "review" && id !== "capture" && id !== "devices") {
+    if (
+      id !== "review" &&
+      id !== "capture" &&
+      id !== "devices" &&
+      id !== "share"
+    ) {
       return;
     }
     if (id === this._tab) {
       return;
     }
+    const leavingShare = this._tab === "share";
     if (this._pushedHistory) {
       this._leaveNarrowDetail();
     }
@@ -2054,7 +2220,26 @@ export class PowerguesserPanel extends LitElement {
     // #10).
     this._devProposalConflict = false;
     this._occConflict = false;
-    if (id === "devices") {
+    // Leaving the Devices tab stops the back-fill poll and clears its banners
+    // (D-08: the poll stops when the tab hides).
+    if (id !== "devices") {
+      this._stopBackfillPoll();
+      this._bkfRefusal = null;
+      this._bkfStale = false;
+      this._bkfRemoveStale = false;
+    }
+    // Leaving the Share tab stops its poll and clears the Share banners while
+    // the Share state is kept (D-13).
+    if (leavingShare) {
+      this._leaveShareTab();
+    }
+    if (id === "share") {
+      // On tab show the Share tab re-reads its state (UI-SPEC S32); the old
+      // state, when there is one, stays under aria-busy.
+      this._actionError = null;
+      this._shareOwnsActionError = false;
+      void this._loadShareState();
+    } else if (id === "devices") {
       this._ensureDeviceDetail();
     } else if (id === "capture") {
       // On tab show the Capture tab re-reads its state (UI-SPEC S7) and the
@@ -2495,6 +2680,1246 @@ export class PowerguesserPanel extends LitElement {
       | null;
     button?.focus();
   }
+
+  // --- History back-fill (Phase 15; D-08, D-11, BKF-01..05) -----------------
+
+  /** Re-read the selected device's back-fill state (D-08, D-11).
+   *
+   *  Latest-read-wins like `_loadDeviceDetail`; called after every device-detail
+   *  load and by the poll. It schedules the poll whenever the job it read is
+   *  running, so returning to a device with a running job resumes polling. */
+  private async _loadBackfillState(uuid: string): Promise<void> {
+    const seq = ++this._bkfRequestSeq;
+    try {
+      const state = await getBackfillState(this.hass, uuid);
+      if (seq !== this._bkfRequestSeq || this._devSelected !== uuid) {
+        return;
+      }
+      this._bkfState = state;
+      // Capture the preview token while the dialog shows that preview, so the
+      // write sends a token read when the preview was shown, never after the
+      // click (T-15-18).
+      if (
+        state.preview !== null &&
+        this._bkfUuid === uuid &&
+        this._bkfExpect === null
+      ) {
+        this._bkfExpect = state.preview.expect;
+      }
+    } catch (err) {
+      if (seq !== this._bkfRequestSeq || this._devSelected !== uuid) {
+        return;
+      }
+      // A transient read error keeps the last known state: dropping to null
+      // would make `_scheduleBackfillPoll` see no running job and never
+      // reschedule, permanently killing the 10 s poll while the job still
+      // runs (review !38).
+    }
+    this._scheduleBackfillPoll();
+    this.requestUpdate();
+  }
+
+  /** Re-read backfill/state on a 10 s timer only while a job runs, the
+   *  connection is up and the Devices tab is visible (D-08). */
+  private _scheduleBackfillPoll(): void {
+    this._stopBackfillPoll();
+    if (
+      !shouldPollBackfill(
+        this._bkfState?.job ?? null,
+        this.hass.connected === true,
+        this._tab === "devices",
+      )
+    ) {
+      return;
+    }
+    this._bkfPoll = window.setTimeout(() => {
+      this._bkfPoll = null;
+      const uuid = this._devSelected;
+      if (uuid === null) {
+        return;
+      }
+      void this._loadBackfillState(uuid).then(() => {
+        // When the job the poll just read is no longer running, re-read the
+        // device detail so its card follows the finished preview (D-08).
+        if (
+          this._devSelected === uuid &&
+          this._bkfState?.job?.state !== "running"
+        ) {
+          this._devDetailRequestedFor = null;
+          this._ensureDeviceDetail();
+        }
+      });
+    }, 10_000);
+  }
+
+  private _stopBackfillPoll(): void {
+    if (this._bkfPoll !== null) {
+      window.clearTimeout(this._bkfPoll);
+      this._bkfPoll = null;
+    }
+  }
+
+  /** The back-fill preview dialog element, or null. */
+  private _backfillDialogEl(): PgDialog | null {
+    return this.renderRoot.querySelector("pg-backfill-dialog") as PgDialog | null;
+  }
+
+  /** Open the preview dialog on the captured device + preview token, resetting
+   *  the acknowledgement and any earlier dialog error. */
+  private _openBackfillDialog(uuid: string, expect: string | null): void {
+    this._bkfUuid = uuid;
+    this._bkfExpect = expect;
+    this._bkfAck = false;
+    this._bkfDialogError = null;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._backfillDialogEl()?.open());
+  }
+
+  /** "Back-fill history…" on the device detail (D-08): a ready preview in the
+   *  state opens the dialog on it instead, otherwise `startBackfillPreview` runs
+   *  and the dialog opens at once on the running job; a refusal shows a banner
+   *  above the detail and no dialog opens (BKF-02). */
+  private _onBackfillOpen = async (): Promise<void> => {
+    const uuid = this._devSelected;
+    if (uuid === null || this._bkfPending !== null || this.hass.connected !== true) {
+      return;
+    }
+    const ready = this._bkfState?.preview ?? null;
+    if (ready !== null) {
+      this._openBackfillDialog(uuid, ready.expect);
+      return;
+    }
+    this._bkfPending = "start";
+    this._bkfDialogError = null;
+    this._bkfRefusal = null;
+    this._bkfStale = false;
+    this._bkfRemoveStale = false;
+    this._bkfUuid = uuid;
+    this._bkfExpect = null;
+    this._bkfAck = false;
+    this.requestUpdate();
+    let result: BackfillResult<{ job: BackfillJob }>;
+    try {
+      result = await startBackfillPreview(this.hass, uuid);
+    } catch (err) {
+      result = { ok: false, refused: { code: rawCode(err), details: {} } };
+    }
+    this._bkfPending = null;
+    if (this._devSelected !== uuid) {
+      return;
+    }
+    if (!result.ok) {
+      this._bkfRefusal = result.refused.code;
+      this.requestUpdate();
+      void this.updateComplete.then(() => this._focusBackfillRefusalBanner());
+      return;
+    }
+    this._bkfState = { uuid, job: result.job, preview: null, record: null };
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._backfillDialogEl()?.open());
+    this._scheduleBackfillPoll();
+  };
+
+  /** "Review back-fill…" on the ready card opens the dialog on the finished
+   *  preview (D-08). */
+  private _onBackfillReview = (): void => {
+    const uuid = this._devSelected;
+    const preview = this._bkfState?.preview ?? null;
+    if (uuid === null || preview === null || this.hass.connected !== true) {
+      return;
+    }
+    this._openBackfillDialog(uuid, preview.expect);
+  };
+
+  /** "Run again…" on the written card and "Try again" on a failed/cancelled
+   *  card start a fresh preview exactly like "Back-fill history…" (BKF-04). */
+  private _onBackfillRerun = (): void => {
+    void this._onBackfillOpen();
+  };
+
+  private _onBackfillRetry = (): void => {
+    void this._onBackfillOpen();
+  };
+
+  /** Cancel back-fill from the card or the dialog (D-08): one send guarded by
+   *  `_bkfPending`, a success toast and a state re-read. The button reads
+   *  Cancelling… while the request is in flight and cannot be pressed twice. */
+  private _onBackfillCancel = async (): Promise<void> => {
+    const uuid = this._devSelected;
+    if (uuid === null || this._bkfPending !== null || this.hass.connected !== true) {
+      return;
+    }
+    this._bkfPending = "cancel";
+    this._bkfRefusal = null;
+    this.requestUpdate();
+    try {
+      await cancelBackfill(this.hass, uuid);
+    } catch (err) {
+      this._bkfPending = null;
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      // A cancel from the device card runs with the dialog closed: its failure
+      // must reach the user as a toast, not an alert inside a hidden dialog
+      // (review !38).
+      const message = t(this._lang, "error.generic", { code: rawCode(err) });
+      if (this._backfillDialogEl()?.isOpen === true) {
+        this._bkfDialogError = message;
+      } else {
+        this._showToastText(message);
+      }
+      this.requestUpdate();
+      return;
+    }
+    this._bkfPending = null;
+    if (this._devSelected !== uuid) {
+      return;
+    }
+    this._showToastText(t(this._lang, "toast.bkf_cancelled"));
+    this._devDetailRequestedFor = null;
+    await this._loadBackfillState(uuid);
+    void this.updateComplete.then(() => {
+      this._backfillDialogEl()?.close();
+      this._focusDeviceName();
+    });
+  };
+
+  /** The preview dialog's close: the captured token, device and acknowledgement
+   *  clear, so a reopened dialog never reuses them (D-08, review round 1). */
+  private _onBackfillDialogCancel = (): void => {
+    this._bkfExpect = null;
+    this._bkfUuid = null;
+    this._bkfAck = false;
+    this._bkfDialogError = null;
+    this.requestUpdate();
+  };
+
+  /** The stale-banner action (both banners): re-read the list, the detail and
+   *  the state, and keep focus on the device name (D-08). */
+  private _onBackfillReload = (): void => {
+    this._bkfStale = false;
+    this._bkfRemoveStale = false;
+    this._bkfDialogError = null;
+    this._devDetailRequestedFor = null;
+    void this._loadDevices().then(() => {
+      const uuid = this._devSelected;
+      if (uuid !== null) {
+        void this._loadBackfillState(uuid);
+      }
+      void this.updateComplete.then(() => {
+        if (this._devSelected !== null) {
+          this._focusDeviceName();
+        } else {
+          this._focusDeviceList();
+        }
+      });
+    });
+  };
+
+  /** Focus the refusal banner (BKF-02), which has no action of its own. */
+  private _focusBackfillRefusalBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.bkf-refused") as
+      | HTMLElement
+      | null;
+    banner?.focus();
+  }
+
+  /** Confirm Write back-filled history (BKF-02, D-09): the send carries the
+   *  token captured when the dialog showed that preview (never re-read after the
+   *  click, T-15-18) and the acknowledgement. Success closes the dialog, shows
+   *  toast.bkf_written, re-reads the list, the detail and the state and focuses
+   *  the device name. A `conflict` closes it with banner.bkf_stale; a refusal
+   *  keeps it open with its bkf.refused.<code> sentence; any other error keeps it
+   *  open with error.generic. */
+  private _onBackfillSubmit = async (event: Event): Promise<void> => {
+    if (this._bkfPending !== null) {
+      return;
+    }
+    const uuid = this._bkfUuid;
+    const expect = this._bkfExpect;
+    const ack =
+      (event as CustomEvent<{ acknowledge?: boolean }>).detail?.acknowledge ===
+      true;
+    const dialog = this._backfillDialogEl();
+    if (uuid === null || expect === null) {
+      // No captured token to guard the write with: close with the stale banner.
+      this._bkfStale = true;
+      this._bkfDialogError = null;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    this._bkfPending = "write";
+    this._bkfDialogError = null;
+    this._bkfStale = false;
+    this.requestUpdate();
+    let result: BackfillResult<{ record: BackfillRecord }>;
+    try {
+      result = await writeBackfill(this.hass, uuid, expect, ack);
+    } catch (err) {
+      this._bkfPending = null;
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      const code = rawCode(err);
+      if (code === "conflict") {
+        this._bkfStale = true;
+        this._bkfDialogError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          dialog?.close();
+          this._focusBackfillStaleBanner();
+        });
+      } else {
+        this._bkfDialogError = t(this._lang, "error.generic", { code });
+        this.requestUpdate();
+      }
+      return;
+    }
+    this._bkfPending = null;
+    if (this._devSelected !== uuid) {
+      return;
+    }
+    if (!result.ok) {
+      // A refusal stays in the dialog with its own sentence (BKF-02).
+      this._bkfDialogError = t(
+        this._lang,
+        refusalKey(result.refused.code),
+        result.refused.details,
+      );
+      this.requestUpdate();
+      return;
+    }
+    const name = this._devDetail?.device.name ?? t(this._lang, "candidate.unnamed");
+    this._showToastText(t(this._lang, "toast.bkf_written", { name }));
+    this._bkfExpect = null;
+    this._bkfUuid = null;
+    this._bkfAck = false;
+    this._devDetailRequestedFor = null;
+    void this.updateComplete.then(() => dialog?.close());
+    await this._loadDevices();
+    await this._loadBackfillState(uuid);
+    void this.updateComplete.then(() => this._focusDeviceName());
+  };
+
+  /** "Remove back-filled history…" on the written card (BKF-04, D-11): the
+   *  record's written_at is captured now, so a reload while the dialog is open
+   *  cannot change the guarded range. */
+  private _onBackfillRemoveOpen = (): void => {
+    const record =
+      this._bkfState?.record ?? this._devDetail?.backfill?.record ?? null;
+    if (record === null || this.hass.connected !== true) {
+      return;
+    }
+    this._bkfWrittenAt = record.written_at;
+    this._bkfDialogError = null;
+    this._bkfRemoveStale = false;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._backfillRemoveDialogEl()?.open());
+  };
+
+  /** Confirm Remove history (BKF-04): send the captured written_at, show
+   *  toast.bkf_removed and re-read; a conflict closes with
+   *  banner.bkf_remove_stale; a refusal keeps it open with its sentence. */
+  private _onBackfillRemoveSubmit = async (): Promise<void> => {
+    if (this._bkfPending !== null) {
+      return;
+    }
+    const uuid = this._devSelected;
+    const writtenAt = this._bkfWrittenAt;
+    const dialog = this._backfillRemoveDialogEl();
+    if (uuid === null || writtenAt === null) {
+      this._bkfRemoveStale = true;
+      this._bkfDialogError = null;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    this._bkfPending = "remove";
+    this._bkfDialogError = null;
+    this._bkfRemoveStale = false;
+    this.requestUpdate();
+    let result: BackfillResult<Record<string, never>>;
+    try {
+      result = await removeBackfill(this.hass, uuid, writtenAt);
+    } catch (err) {
+      this._bkfPending = null;
+      if (this._devSelected !== uuid) {
+        return;
+      }
+      if (rawCode(err) === "conflict") {
+        this._bkfRemoveStale = true;
+        this._bkfDialogError = null;
+        this.requestUpdate();
+        void this.updateComplete.then(() => {
+          dialog?.close();
+          this._focusBackfillStaleBanner();
+        });
+      } else {
+        this._bkfDialogError = t(this._lang, "error.generic", {
+          code: rawCode(err),
+        });
+        this.requestUpdate();
+      }
+      return;
+    }
+    this._bkfPending = null;
+    if (this._devSelected !== uuid) {
+      return;
+    }
+    if (!result.ok) {
+      this._bkfDialogError = t(
+        this._lang,
+        refusalKey(result.refused.code),
+        result.refused.details,
+      );
+      this.requestUpdate();
+      return;
+    }
+    this._bkfWrittenAt = null;
+    const name = this._devDetail?.device.name ?? t(this._lang, "candidate.unnamed");
+    this._showToastText(t(this._lang, "toast.bkf_removed", { name }));
+    this._devDetailRequestedFor = null;
+    void this.updateComplete.then(() => dialog?.close());
+    await this._loadDevices();
+    await this._loadBackfillState(uuid);
+    void this.updateComplete.then(() => this._focusDeviceName());
+  };
+
+  /** The remove dialog's close: the captured written_at clears. */
+  private _onBackfillRemoveDialogCancel = (): void => {
+    this._bkfWrittenAt = null;
+    this._bkfDialogError = null;
+    this.requestUpdate();
+  };
+
+  /** Focus the stale banner's action button (D-08). */
+  private _focusBackfillStaleBanner(): void {
+    const banner =
+      this.renderRoot.querySelector("pg-banner.bkf-stale") ??
+      this.renderRoot.querySelector("pg-banner.bkf-remove-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as
+      | HTMLElement
+      | null;
+    button?.focus();
+  }
+
+  /** The back-fill remove dialog element, or null. */
+  private _backfillRemoveDialogEl(): PgDialog | null {
+    return this.renderRoot.querySelector(
+      "pg-backfill-remove-dialog",
+    ) as PgDialog | null;
+  }
+
+  // --- Profile share (Phase 16; SHARE-01, SHARE-03, SHARE-04; D-09, D-12..D-16) --
+
+  /** The Share tab element (the cards sit across its shadow root), or null. */
+  private _shareTabEl(): PgShareTab | null {
+    return this.renderRoot.querySelector("pg-share-tab") as PgShareTab | null;
+  }
+
+  /** Raise the Phase 10 action-error banner for a Share failure (UI-SPEC S40).
+   *  The flag lets leaving the tab clear it again (D-13). */
+  private _shareFail(code: string): void {
+    this._actionError = code;
+    this._shareOwnsActionError = true;
+    this.requestUpdate();
+  }
+
+  /** A new Share action supersedes the banners an earlier one raised. */
+  private _shareClearFailures(): void {
+    this._shareRefusal = null;
+    this._shareConflict = false;
+    if (this._shareOwnsActionError) {
+      this._actionError = null;
+      this._shareOwnsActionError = false;
+    }
+  }
+
+  /** Raise the one Share refusal banner and move focus to its host (UI-SPEC S40,
+   *  focus table). Shown on the Share tab only: a failure that lands after the
+   *  user left it is not queued for their return (D-13). */
+  private _shareRaiseRefusal(
+    key: StringKey,
+    code: string | null,
+    limitBytes: number | null | undefined,
+  ): void {
+    if (this._tab !== "share") {
+      return;
+    }
+    this._shareRefusal = { key, code, limitBytes: limitBytes ?? null };
+    this.requestUpdate();
+    void this.updateComplete.then(() => {
+      (this.renderRoot.querySelector("pg-banner.share-refused") as HTMLElement | null)?.focus();
+    });
+  }
+
+  /** Raise the conflict banner and focus its Reload button (UI-SPEC S34, S40). */
+  private _shareRaiseConflict(): void {
+    if (this._tab !== "share") {
+      return;
+    }
+    this._shareConflict = true;
+    this.requestUpdate();
+    void this.updateComplete.then(() => {
+      const banner = this.renderRoot.querySelector("pg-banner.share-conflict");
+      (banner?.shadowRoot?.querySelector(".action") as HTMLElement | null)?.focus();
+    });
+  }
+
+  /** Re-read share/state (UI-SPEC S32, D-13, D-16).
+   *
+   *  Latest-read-wins through `_shareRequestSeq`. `busy` raises aria-busy while
+   *  the old content stays (tab show, Refresh, retry) and lasts until that busy
+   *  read itself settles; the poll and the re-read after a write pass
+   *  `busy: false`. `quiet` keeps a failure from replacing
+   *  the page or raising a banner (the poll, and a re-read after a failed write
+   *  whose own error is already shown), except `unauthorized`, which is always
+   *  the forbidden state. A transient error keeps the last state and the poll
+   *  reschedules. Resolves true when the read committed. */
+  private async _loadShareState(
+    opts: { busy?: boolean; quiet?: boolean } = {},
+  ): Promise<boolean> {
+    const busy = opts.busy !== false;
+    const quiet = opts.quiet === true;
+    const seq = ++this._shareRequestSeq;
+    if (busy) {
+      this._shareBusySeq = seq;
+      this._shareBusy = true;
+      if (this._shareState === null) {
+        this._shareLoad = "loading";
+      }
+      this.requestUpdate();
+    }
+    let committed = false;
+    try {
+      const result = await getShareState(this.hass);
+      if (seq !== this._shareRequestSeq) {
+        return false;
+      }
+      if (result.ok) {
+        this._shareState = result.state;
+        this._shareLoad = "ready";
+        committed = true;
+        this._shareSettle(result.state);
+        this._uploadSettle(result.state);
+        // `_shareState` is a plain field: a read that commits must schedule the
+        // render itself, or a poll that ends an upload with only a toast (ok,
+        // deferred) leaves the card on "Uploading…" until Home Assistant next
+        // pushes a `hass` update (Plan 17-11, matrix 85: an upload finishing).
+        this.requestUpdate();
+      } else if (result.refused.code === "unauthorized" || !quiet) {
+        this._shareReadFailed(result.refused.code);
+      }
+    } catch (err) {
+      if (seq !== this._shareRequestSeq) {
+        return false;
+      }
+      const code = rawCode(err);
+      if (code === "unauthorized" || !quiet) {
+        this._shareReadFailed(code);
+      }
+    } finally {
+      // The busy read owns the flag: a quiet poll that starts later and settles
+      // first must not clear aria-busy early.
+      if (seq === this._shareBusySeq) {
+        this._shareBusy = false;
+        this.requestUpdate();
+      }
+    }
+    this._scheduleSharePoll();
+    return committed;
+  }
+
+  /** A failed read: `unauthorized` is the forbidden state; with no state yet the
+   *  page shows its error or not-loaded block; with a state shown the old
+   *  content stays and the action-error banner shows (`refreshFailureSurface`). */
+  private _shareReadFailed(code: string): void {
+    if (code === "unauthorized") {
+      this._shareLoad = "forbidden";
+      return;
+    }
+    if (this._shareState === null) {
+      this._shareLoad = code === "not_loaded" ? "not_loaded" : "error";
+      return;
+    }
+    this._shareFail(code);
+  }
+
+  /** Follow the build through a committed read: a running job is the building
+   *  status; a job that ended while this panel watched it raises its failure
+   *  banner or the done toast (UI-SPEC Step 2). The toast and "done" need a
+   *  running job observed for this attempt and a committed build that is not
+   *  already stale: a read during the optimistic window (no running job seen
+   *  yet) leaves the status alone, and a stale committed build settles to no
+   *  status and no toast. An unchanged rebuild (same content SHA, so the same
+   *  build_id) still toasts. "done" lasts until the preview goes stale or is
+   *  gone. Nothing is raised once the user left the tab: the status stays and
+   *  settles on their return (D-13). */
+  private _shareSettle(state: ShareState): void {
+    const lang = this._lang;
+    if (state.job?.state === "running") {
+      this._shareStatus = "building";
+      if (this._shareAttempt === null) {
+        // A job this panel did not start (reload mid-build, another tab) is
+        // followed too, so its completion still toasts.
+        this._shareAttempt = { sawRunning: true };
+      } else {
+        this._shareAttempt.sawRunning = true;
+      }
+      return;
+    }
+    if (this._tab !== "share") {
+      return;
+    }
+    if (this._shareStatus === "building") {
+      const attempt = this._shareAttempt;
+      if (state.job?.state === "failed") {
+        this._shareStatus = null;
+        this._shareAttempt = null;
+        this._shareRaiseRefusal(
+          shareRefusalKey(state.job.code),
+          state.job.code,
+          state.limit_bytes,
+        );
+        return;
+      }
+      if (attempt !== null && !attempt.sawRunning) {
+        // Optimistic window: a read that was in flight when Build was pressed.
+        // The start response decides; no toast and no done from here.
+        return;
+      }
+      this._shareAttempt = null;
+      if (attempt !== null && state.build !== null && state.stale === null) {
+        this._shareStatus = "done";
+        this._showToastText(
+          t(lang, "toast.share_built", {
+            size: formatBytes(lang, state.build.total_bytes),
+          }),
+        );
+      } else {
+        this._shareStatus = null;
+      }
+      return;
+    }
+    if (
+      this._shareStatus === "done" &&
+      (state.stale !== null || state.build === null)
+    ) {
+      this._shareStatus = null;
+    }
+  }
+
+  /** Show the outcome of the user's own upload press once (UI-SPEC S45, S50;
+   *  review 8d880fc). With no attempt latched nothing is shown, so a scheduled
+   *  upload that finishes while the tab is open stays silent (the status block is
+   *  the history). A running job is not an outcome; with the job gone the attempt
+   *  settles on the first read whose `last_attempt_ms` differs from the value
+   *  recorded at the press (17-08 makes manual and scheduled uploads single-flight,
+   *  so the next change is this press's own attempt). An accepted press whose job
+   *  is gone with `last_attempt_ms` unchanged recorded nothing (the pre-request
+   *  re-check refused): the latch is dropped without a message, so a later
+   *  scheduled attempt is not attributed to it (`uploadAttemptVerdict`). The latch is cleared before
+   *  the message is shown, so it appears once: a toast for ok and for a busy
+   *  collection server, a focused danger banner for a failure. */
+  private _uploadSettle(state: ShareState): void {
+    const attempt = this._uploadAttempt;
+    if (attempt === null) {
+      return;
+    }
+    const upload = state.upload;
+    const verdict = uploadAttemptVerdict(attempt, upload);
+    if (verdict === "wait") {
+      return;
+    }
+    this._uploadAttempt = null;
+    if (verdict === "dropped" || this._tab !== "share") {
+      return;
+    }
+    const status = upload.status;
+    if (status === null) {
+      return;
+    }
+    const message = uploadOutcomeMessage(status, upload.endpoint_host, this._lang);
+    if (message === null) {
+      return;
+    }
+    if (message.kind === "toast") {
+      this._showToastText(t(this._lang, message.key, message.params));
+    } else {
+      this._uploadRaiseBanner(message.key, message.params, false);
+    }
+  }
+
+  /** Re-read share/state every SHARE_POLL_MS only while a job runs, the
+   *  connection is up and the Share tab is visible (D-13, D-16). */
+  private _scheduleSharePoll(): void {
+    this._stopSharePoll();
+    if (
+      !this.hass ||
+      !shouldPollShare(
+        this._shareState,
+        this.hass.connected === true,
+        this._tab === "share",
+      )
+    ) {
+      return;
+    }
+    this._sharePoll = window.setTimeout(() => {
+      this._sharePoll = null;
+      void this._loadShareState({ busy: false, quiet: true });
+    }, SHARE_POLL_MS);
+  }
+
+  private _stopSharePoll(): void {
+    if (this._sharePoll !== null) {
+      window.clearTimeout(this._sharePoll);
+      this._sharePoll = null;
+    }
+  }
+
+  /** Leaving the Share tab (D-13): the poll stops and the Share banners clear;
+   *  the Share state, its status line and the page itself are kept. */
+  private _leaveShareTab(): void {
+    this._stopSharePoll();
+    this._shareRefusal = null;
+    this._shareConflict = false;
+    this._uploadBanner = null;
+    this._uploadAttempt = null;
+    if (this._shareOwnsActionError) {
+      this._actionError = null;
+      this._shareOwnsActionError = false;
+    }
+  }
+
+  /** Focus the Build button once the render that follows a state change has
+   *  applied (the same button after a build, Rebuild preview after a pruned
+   *  download; UI-SPEC focus table). */
+  private async _focusShareBuild(): Promise<void> {
+    await this.updateComplete;
+    const tab = this._shareTabEl();
+    await tab?.updateComplete;
+    tab?.focusBuild();
+  }
+
+  /** Focus the upload card's heading once the render that follows a consent has
+   *  applied (UI-SPEC focus table: the pressed control is gone, so the heading
+   *  takes focus). Three steps, as the build focus: this panel's render, the
+   *  Share tab's render, then the tab awaits the upload card's own render before
+   *  it focuses the heading. */
+  private async _focusUploadHeading(): Promise<void> {
+    await this.updateComplete;
+    const tab = this._shareTabEl();
+    await tab?.updateComplete;
+    await tab?.focusUploadHeading();
+  }
+
+  /** Raise the one upload banner and move focus to its host (UI-SPEC S50). Shown
+   *  on the Share tab only: a failure that lands after the user left it is not
+   *  queued for their return. */
+  private _uploadRaiseBanner(
+    key: StringKey,
+    params: Record<string, string>,
+    reload: boolean,
+  ): void {
+    if (this._tab !== "share") {
+      return;
+    }
+    this._uploadBanner = { key, params, reload };
+    this.requestUpdate();
+    void this.updateComplete.then(() => {
+      (this.renderRoot.querySelector("pg-banner.upload-banner") as HTMLElement | null)?.focus();
+    });
+  }
+
+  /** Give the upload consent (UPL-01, D-04, D-07; UI-SPEC S44): one write
+   *  carrying the occupants declaration and the facts this panel rendered (its
+   *  own consent-text version, the schema version and the host, the host passed
+   *  on unchanged even when the server reports none, so the server refuses it
+   *  itself). The tick and the button lock while it runs. On ok the answer is
+   *  applied at once and re-read quietly, so the card shows its on state even if
+   *  the re-read fails; the toast shows and focus moves to the card heading. A
+   *  `consent_mismatch` refusal records nothing and shows its banner with the
+   *  reload action; any other refusal or error shows the action-error banner. */
+  private _onUploadConsent = async (): Promise<void> => {
+    const current = this._shareState;
+    if (
+      this._uploadConsentPending ||
+      this._uploadRevokePending ||
+      this.hass.connected !== true ||
+      current === null
+    ) {
+      return;
+    }
+    this._shareClearFailures();
+    this._uploadBanner = null;
+    this._uploadConsentPending = true;
+    this.requestUpdate();
+    let ok = false;
+    try {
+      const result = await uploadConsent(this.hass, {
+        consent_text_version: CONSENT_TEXT_VERSION,
+        schema_version: current.upload.schema_version,
+        host: current.upload.endpoint_host,
+      });
+      if (result.ok) {
+        ok = true;
+        this._shareState = { ...(this._shareState ?? current), upload: result.upload };
+      } else if (result.refused.code === "consent_mismatch") {
+        this._uploadRaiseBanner("banner.upload_consent_mismatch", {}, true);
+      } else {
+        this._shareFail(result.refused.code);
+      }
+    } catch (err) {
+      this._shareFail(rawCode(err));
+    }
+    await this._loadShareState({ busy: false, quiet: true });
+    this._uploadConsentPending = false;
+    this.requestUpdate();
+    if (ok) {
+      this._showToastText(t(this._lang, "toast.upload_consented"));
+      void this._focusUploadHeading();
+    }
+  };
+
+  /** Withdraw the upload consent (UPL-03, D-04, D-22; UI-SPEC S48): one press,
+   *  one write, no dialog (withdrawing is as easy as giving consent). The card
+   *  locks while it runs. On ok the answer (no consent, no ID, no status) is
+   *  applied at once and re-read quietly, so the card shows its off state even
+   *  if the re-read fails; the toast shows and focus moves to the card heading,
+   *  so a following Enter or Space cannot re-arm an action. A typed refusal or
+   *  an error shows the action-error banner with its code and the re-read leaves
+   *  the consent shown. */
+  private _onUploadRevoke = async (): Promise<void> => {
+    const current = this._shareState;
+    if (
+      this._uploadConsentPending ||
+      this._uploadRevokePending ||
+      this.hass.connected !== true ||
+      current === null
+    ) {
+      return;
+    }
+    this._shareClearFailures();
+    this._uploadBanner = null;
+    this._uploadAttempt = null;
+    this._uploadRevokePending = true;
+    this.requestUpdate();
+    let ok = false;
+    try {
+      const result = await uploadRevoke(this.hass);
+      if (result.ok) {
+        ok = true;
+        this._shareState = { ...(this._shareState ?? current), upload: result.upload };
+      } else {
+        this._shareFail(result.refused.code);
+      }
+    } catch (err) {
+      this._shareFail(rawCode(err));
+    }
+    await this._loadShareState({ busy: false, quiet: true });
+    this._uploadRevokePending = false;
+    this.requestUpdate();
+    if (ok) {
+      this._showToastText(t(this._lang, "toast.upload_withdrawn"));
+      void this._focusUploadHeading();
+    }
+  };
+
+  /** Upload profile now (UPL-01, T-17-28; UI-SPEC S45): one write carrying the
+   *  build id the preview showed, so the server sends exactly that file and
+   *  refuses `stale_build` if it is no longer current. The panel never builds as
+   *  part of an upload and never contacts the collection server. The attempt is
+   *  latched on the server's own `last_attempt_ms` before the write (see
+   *  `_uploadAttempt`); a typed refusal or an error clears it and shows its
+   *  banner (the refusal's focused danger banner, or `error.generic`), and the
+   *  quiet re-read leaves the page as the server has it. On ok the running job
+   *  joins the state and the 3 s poll takes over; `_uploadSettle` shows the
+   *  outcome when the job ends. A re-read started before the answer is dropped
+   *  (the request counter moves on), so it cannot overwrite the job and stop the
+   *  poll. Focus stays on the button (it stays mounted, aria-disabled). */
+  private _onUploadNow = async (): Promise<void> => {
+    const current = this._shareState;
+    if (
+      this._uploadNowPending ||
+      this._uploadConsentPending ||
+      this._uploadRevokePending ||
+      this._uploadSchedulePending ||
+      this.hass.connected !== true ||
+      current === null ||
+      current.build === null
+    ) {
+      return;
+    }
+    if (!uploadNowState(current, shareViewState(current), true).enabled) {
+      return;
+    }
+    const buildId = current.build.build_id;
+    this._shareClearFailures();
+    this._uploadBanner = null;
+    this._uploadAttempt = {
+      prevAttemptMs: current.upload.status?.last_attempt_ms ?? null,
+      accepted: false,
+    };
+    this._uploadNowPending = true;
+    this.requestUpdate();
+    let started = false;
+    try {
+      const result = await uploadNow(this.hass, buildId);
+      if (result.ok) {
+        started = true;
+        if (this._uploadAttempt !== null) {
+          this._uploadAttempt = { ...this._uploadAttempt, accepted: true };
+        }
+        this._shareRequestSeq += 1;
+        const latest = this._shareState ?? current;
+        this._shareState = { ...latest, upload: { ...latest.upload, job: result.job } };
+      } else {
+        this._uploadAttempt = null;
+        const code = result.refused.code;
+        this._uploadRaiseBanner(uploadRefusalKey(code), { code }, code === "consent_mismatch");
+      }
+    } catch (err) {
+      this._uploadAttempt = null;
+      this._shareFail(rawCode(err));
+    }
+    this._uploadNowPending = false;
+    this.requestUpdate();
+    if (started) {
+      this._scheduleSharePoll();
+      return;
+    }
+    // A refusal or failure leaves the page as the server has it.
+    await this._loadShareState({ busy: false, quiet: true });
+  };
+
+  /** The weekly checkbox (UPL-02, D-07; UI-SPEC S46): one write carrying the
+   *  toggled value, the checkbox locks, and the state is re-read before the lock
+   *  lifts. On ok the answer is applied at once and re-read quietly, so the box
+   *  keeps the accepted value even if the re-read fails; the toast names the next
+   *  planned time (`{when}`, the server's `next_at_ms` in the Home Assistant zone)
+   *  or says nothing is planned. A typed refusal or an error shows the
+   *  action-error banner with its code and the quiet re-read reverts the box to
+   *  the server's value. One action each way, no confirmation; focus stays on the
+   *  checkbox (it is never remounted). */
+  private _onUploadSchedule = async (event: Event): Promise<void> => {
+    const current = this._shareState;
+    if (
+      this._uploadSchedulePending ||
+      this._uploadConsentPending ||
+      this._uploadRevokePending ||
+      this._uploadNowPending ||
+      this.hass.connected !== true ||
+      current === null
+    ) {
+      return;
+    }
+    const enabled =
+      (event as CustomEvent<{ enabled?: boolean }>).detail?.enabled === true;
+    this._shareClearFailures();
+    this._uploadBanner = null;
+    this._uploadSchedulePending = true;
+    this.requestUpdate();
+    let ok = false;
+    try {
+      const result = await uploadSchedule(this.hass, enabled);
+      if (result.ok) {
+        ok = true;
+        this._shareState = { ...(this._shareState ?? current), upload: result.upload };
+      } else {
+        this._shareFail(result.refused.code);
+      }
+    } catch (err) {
+      this._shareFail(rawCode(err));
+    }
+    await this._loadShareState({ busy: false, quiet: true });
+    this._uploadSchedulePending = false;
+    this.requestUpdate();
+    if (ok) {
+      const lang = this._lang;
+      this._showToastText(
+        enabled
+          ? t(lang, "toast.upload_schedule_on", {
+              when:
+                formatWhen(
+                  this._shareState?.upload.status?.next_at_ms,
+                  this.hass.config.time_zone,
+                  lang,
+                ) ?? t(lang, "common.na"),
+            })
+          : t(lang, "toast.upload_schedule_off"),
+      );
+    }
+  };
+
+  /** Focus one category row's select after its write: a disabled select drops
+   *  focus, so this runs after the pending flag cleared and the render applied. */
+  private async _focusShareCategory(kind: string, id: string): Promise<void> {
+    await this.updateComplete;
+    const tab = this._shareTabEl();
+    await tab?.updateComplete;
+    tab?.focusCategorySelect(kind, id);
+  }
+
+  /** Try again on the first-read error block. */
+  private _onShareRetry = (): void => {
+    void this._loadShareState();
+  };
+
+  /** The conflict banner's Reload: re-read the share state; the banner clears
+   *  once the read committed and focus returns to the Share tab button. */
+  private _onShareReload = (): void => {
+    this._actionError = null;
+    this._shareOwnsActionError = false;
+    void this._loadShareState().then((committed) => {
+      if (!committed) {
+        return;
+      }
+      this._shareConflict = false;
+      this.requestUpdate();
+      void this.updateComplete.then(() => {
+        const tabs = this.renderRoot.querySelector("pg-tabs");
+        (tabs?.shadowRoot?.querySelector("#tab-share") as HTMLElement | null)?.focus();
+      });
+    });
+  };
+
+  /** The power-window checkbox (SHARE-03, D-14): one write, the checkbox locks,
+   *  the state is re-read, and only then does the lock lift. A successful write
+   *  is applied locally at once and re-read quietly, so the box keeps the
+   *  accepted value even if the re-read fails transiently. A failed write shows
+   *  the action-error banner and the quiet re-read reverts the box (an
+   *  unauthorized answer still lands on the forbidden state). */
+  private _onShareConsent = async (event: Event): Promise<void> => {
+    if (this._shareConsentPending || this.hass.connected !== true) {
+      return;
+    }
+    const next =
+      (event as CustomEvent<{ window?: boolean }>).detail?.window === true;
+    // Read before the write: a change of this setting pauses an upload consent
+    // (S49), and the re-read must not change which toast this press earns.
+    const uploadConsented = this._shareState?.upload.consent != null;
+    this._shareClearFailures();
+    this._shareConsentPending = true;
+    this.requestUpdate();
+    let failed = false;
+    try {
+      await setShareConsent(this.hass, next);
+      const current = this._shareState;
+      if (current !== null) {
+        this._shareState = {
+          ...current,
+          consent: { ...current.consent, window: next },
+        };
+      }
+    } catch (err) {
+      failed = true;
+      this._shareFail(rawCode(err));
+    }
+    await this._loadShareState({ busy: false, quiet: true });
+    this._shareConsentPending = false;
+    this.requestUpdate();
+    if (!failed) {
+      this._showToastText(
+        t(
+          this._lang,
+          uploadConsented
+            ? next
+              ? "toast.share_consent_on_paused"
+              : "toast.share_consent_off_paused"
+            : next
+              ? "toast.share_consent_on"
+              : "toast.share_consent_off",
+        ),
+      );
+    }
+  };
+
+  /** A category select or Confirm (D-12): one write carrying the row's `expect`
+   *  token, every category control locks, the state is re-read, the lock lifts
+   *  and focus returns to the row's select. `conflict` applies nothing and shows
+   *  the conflict banner with its Reload; any other error shows the action-error
+   *  banner and the re-read reverts the row. */
+  private _onShareCategory = async (event: Event): Promise<void> => {
+    if (this._shareCategoryPending || this.hass.connected !== true) {
+      return;
+    }
+    const detail = (
+      event as CustomEvent<{
+        kind: "device" | "candidate";
+        id: string;
+        category: string;
+        expect: string;
+      }>
+    ).detail;
+    if (!detail) {
+      return;
+    }
+    const lang = this._lang;
+    const row = this._shareState?.rows.find(
+      (r) => r.kind === detail.kind && r.id === detail.id,
+    );
+    const name = row?.name ?? t(lang, "candidate.unnamed");
+    this._shareClearFailures();
+    this._shareCategoryPending = true;
+    this.requestUpdate();
+    let outcome: "ok" | "conflict" | "error" = "ok";
+    try {
+      await setShareCategory(this.hass, {
+        kind: detail.kind,
+        id: detail.id,
+        category: detail.category,
+        expect: detail.expect,
+      });
+    } catch (err) {
+      const code = rawCode(err);
+      if (code === "conflict") {
+        outcome = "conflict";
+      } else {
+        outcome = "error";
+        this._shareFail(code);
+      }
+    }
+    await this._loadShareState({ busy: false, quiet: outcome !== "ok" });
+    this._shareCategoryPending = false;
+    this.requestUpdate();
+    if (outcome === "conflict") {
+      this._shareRaiseConflict();
+      return;
+    }
+    if (outcome === "ok") {
+      const category = (SHARE_CATEGORIES as readonly string[]).includes(
+        detail.category,
+      )
+        ? t(lang, `share.category.${detail.category}` as StringKey)
+        : t(lang, "share.category.unrecognised", { code: detail.category });
+      this._showToastText(t(lang, "toast.share_category", { name, category }));
+    }
+    void this._focusShareCategory(detail.kind, detail.id);
+  };
+
+  /** Build preview (SHARE-04, D-05, D-16): the button reads Building preview…
+   *  at once; a refusal raises its banner and never touches an existing build;
+   *  on ok the running job joins the state and the 3 s poll takes over. */
+  private _onShareBuild = async (): Promise<void> => {
+    const state = this._shareState;
+    if (
+      state === null ||
+      this.hass.connected !== true ||
+      this._shareStatus === "building" ||
+      state.job?.state === "running"
+    ) {
+      return;
+    }
+    this._shareClearFailures();
+    this._shareAttempt = { sawRunning: false };
+    this._shareStatus = "building";
+    this.requestUpdate();
+    try {
+      const result = await startShareBuild(this.hass);
+      if (result.ok) {
+        this._shareState = { ...(this._shareState ?? state), job: result.job };
+        if (this._shareAttempt !== null && result.job.state === "running") {
+          this._shareAttempt.sawRunning = true;
+        }
+        this.requestUpdate();
+        this._scheduleSharePoll();
+        return;
+      }
+      this._shareStatus = null;
+      this._shareAttempt = null;
+      const code = result.refused.code;
+      this._shareRaiseRefusal(
+        shareRefusalKey(code),
+        code,
+        result.refused.details?.limit_bytes ?? this._shareState?.limit_bytes,
+      );
+    } catch (err) {
+      this._shareStatus = null;
+      this._shareAttempt = null;
+      this._shareFail(rawCode(err));
+    }
+    // The refusal or failure leaves the page as the server has it.
+    await this._loadShareState({ busy: false, quiet: true });
+  };
+
+  /** Download file (SHARE-01, D-09): the authenticated fetch, the blob saved
+   *  through one anchor, the toast. 404 re-reads the state (the server reports
+   *  the pruned file stale) and, once that re-read committed, focuses Rebuild
+   *  preview; 409 is the corrupt
+   *  banner; 401/403 the forbidden state; anything else the action-error banner
+   *  with the button re-enabled. The build id is captured before the request. */
+  private _onShareDownload = async (): Promise<void> => {
+    if (this._shareDownloadPending || this.hass.connected !== true) {
+      return;
+    }
+    const state = this._shareState;
+    if (
+      state === null ||
+      state.build === null ||
+      shareViewState(state) !== "ready"
+    ) {
+      return;
+    }
+    const buildId = state.build.build_id;
+    const lang = this._lang;
+    this._shareClearFailures();
+    this._shareDownloadPending = true;
+    this.requestUpdate();
+    let refocusBuild = false;
+    try {
+      const file = await fetchShareFile(this.hass, buildId);
+      if (file.status === 200 && file.blob !== null) {
+        const fileName = exportFileName(buildId);
+        this.saveShareBlob(file.blob, fileName);
+        this._showToastText(t(lang, "toast.share_downloaded", { file: fileName }));
+      } else if (file.status === 404) {
+        refocusBuild = await this._loadShareState({ busy: false });
+      } else if (file.status === 409) {
+        this._shareRaiseRefusal("banner.share_corrupt", file.code, null);
+        await this._loadShareState({ busy: false, quiet: true });
+      } else if (file.status === 401 || file.status === 403) {
+        this._shareLoad = "forbidden";
+      } else {
+        this._shareFail(String(file.status));
+      }
+    } catch (err) {
+      this._shareFail(rawCode(err));
+    }
+    this._shareDownloadPending = false;
+    this.requestUpdate();
+    if (refocusBuild) {
+      void this._focusShareBuild();
+    }
+  };
+
+  /** Save the downloaded bytes through one programmatic anchor (D-09, T-16-28).
+   *
+   *  The only programmatic `href` in the panel: a `blob:` object URL assigned as
+   *  a property, never a template binding, so the sink scanner needs no
+   *  allow-list. The bytes are the response body untouched (no re-encoding), so
+   *  the file on disk hashes to the SHA the page shows. The anchor is clicked
+   *  and removed at once; the object URL is revoked after a short delay so the
+   *  browser has begun reading it. */
+  private saveShareBlob(blob: Blob, fileName: string): void {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = fileName;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 30_000);
+  }
+
+  /** Copy SHA-256 finished (the card tried the clipboard, then the selection
+   *  fallback): the toast names the outcome (UI-SPEC S37). */
+  private _onShareCopied = (event: Event): void => {
+    const ok = (event as CustomEvent<{ ok?: boolean } | null>).detail?.ok === true;
+    this._showToastText(
+      t(this._lang, ok ? "toast.share_sha_copied" : "toast.share_sha_copy_failed"),
+    );
+  };
 
   // --- Review merge into a device (S26; MRG-01, D-09b, D-10) ----------------
 
@@ -3943,6 +5368,17 @@ export class PowerguesserPanel extends LitElement {
     const reviewMergeStale = this._reviewMergeConflict;
     const undoStale = this._undoStale;
     const undoBlocked = this._undoBlocked;
+    // The back-fill banners live on the Devices tab only (D-08): the refusal
+    // banner above the device detail and the two stale banners.
+    const bkfRefused = this._tab === "devices" && this._bkfRefusal !== null;
+    const bkfStale = this._tab === "devices" && this._bkfStale;
+    const bkfRemoveStale = this._tab === "devices" && this._bkfRemoveStale;
+    // The Share banners live on the Share tab only and clear when it is left
+    // (D-13): the refusal, failure and corrupt banner and the conflict banner.
+    const shareRefused = this._tab === "share" && this._shareRefusal !== null;
+    const shareConflict = this._tab === "share" && this._shareConflict;
+    // The upload banner (Phase 17, S50) follows the same Share-tab-only rule.
+    const uploadBanner = this._tab === "share" && this._uploadBanner !== null;
     if (
       kinds.length === 0 &&
       !propStale &&
@@ -3950,7 +5386,13 @@ export class PowerguesserPanel extends LitElement {
       !devMergeStale &&
       !reviewMergeStale &&
       !undoStale &&
-      !undoBlocked
+      !undoBlocked &&
+      !bkfRefused &&
+      !bkfStale &&
+      !bkfRemoveStale &&
+      !shareRefused &&
+      !shareConflict &&
+      !uploadBanner
     ) {
       return nothing;
     }
@@ -3962,7 +5404,95 @@ export class PowerguesserPanel extends LitElement {
       ${reviewMergeStale ? this._renderReviewMergeStale(lang) : nothing}
       ${undoStale ? this._renderMergeUndoStale(lang) : nothing}
       ${undoBlocked ? this._renderMergeUndoBlocked(lang) : nothing}
+      ${bkfRefused ? this._renderBkfRefused(lang) : nothing}
+      ${bkfStale ? this._renderBkfStale(lang) : nothing}
+      ${bkfRemoveStale ? this._renderBkfRemoveStale(lang) : nothing}
+      ${shareRefused ? this._renderShareRefused(lang) : nothing}
+      ${shareConflict ? this._renderShareConflict(lang) : nothing}
+      ${uploadBanner ? this._renderUploadBanner(lang) : nothing}
     </div>`;
+  }
+
+  /** The upload banner (UI-SPEC S50): danger, the host takes the focus so the
+   *  sentence is announced; only the consent-mismatch banner carries an action,
+   *  the shipped reload (cache-busting) one. The placeholders are text-bound. */
+  private _renderUploadBanner(lang: Lang) {
+    const banner = this._uploadBanner;
+    if (banner === null) {
+      return nothing;
+    }
+    return html`<pg-banner
+      class="upload-banner"
+      tabindex="-1"
+      variant="danger"
+      .text=${t(lang, banner.key, banner.params)}
+      .actionLabel=${banner.reload ? t(lang, "banner.reload_action") : ""}
+      @pg-action=${this._onReload}
+    ></pg-banner>`;
+  }
+
+  /** The Share refusal, failure or corrupt-file banner (UI-SPEC S40): danger,
+   *  no action; the host takes the focus so the sentence is announced. The
+   *  placeholders are text-bound values: the size limit and the server's code. */
+  private _renderShareRefused(lang: Lang) {
+    const refusal = this._shareRefusal;
+    if (refusal === null) {
+      return nothing;
+    }
+    return html`<pg-banner
+      class="share-refused"
+      tabindex="-1"
+      variant="danger"
+      .text=${t(lang, refusal.key, {
+        limit: formatBytes(lang, refusal.limitBytes),
+        code: refusal.code ?? "unknown",
+      })}
+    ></pg-banner>`;
+  }
+
+  /** The Share conflict banner (UI-SPEC S34, S40): danger, one text action that
+   *  re-reads the share state. */
+  private _renderShareConflict(lang: Lang) {
+    return html`<pg-banner
+      class="share-conflict"
+      variant="danger"
+      .text=${t(lang, "banner.share_conflict")}
+      .actionLabel=${t(lang, "banner.share_reload")}
+      @pg-action=${this._onShareReload}
+    ></pg-banner>`;
+  }
+
+  /** The refused back-fill start banner (BKF-02): danger, the code's sentence,
+   *  no action; the host takes the focus so the sentence is announced. */
+  private _renderBkfRefused(lang: Lang) {
+    return html`<pg-banner
+      class="bkf-refused"
+      tabindex="-1"
+      variant="danger"
+      .text=${t(lang, refusalKey(this._bkfRefusal))}
+    ></pg-banner>`;
+  }
+
+  /** The stale-preview banner (D-08): danger, one text action reloads the device. */
+  private _renderBkfStale(lang: Lang) {
+    return html`<pg-banner
+      class="bkf-stale"
+      variant="danger"
+      .text=${t(lang, "banner.bkf_stale")}
+      .actionLabel=${t(lang, "banner.bkf_reload")}
+      @pg-action=${this._onBackfillReload}
+    ></pg-banner>`;
+  }
+
+  /** The changed-record banner (D-08): danger, the same reload action. */
+  private _renderBkfRemoveStale(lang: Lang) {
+    return html`<pg-banner
+      class="bkf-remove-stale"
+      variant="danger"
+      .text=${t(lang, "banner.bkf_remove_stale")}
+      .actionLabel=${t(lang, "banner.bkf_reload")}
+      @pg-action=${this._onBackfillReload}
+    ></pg-banner>`;
   }
 
   private _renderState(lang: Lang, view: ListView<CandidateRow>) {
@@ -3980,6 +5510,195 @@ export class PowerguesserPanel extends LitElement {
       default:
         return this._renderPopulated(lang, view);
     }
+  }
+
+  /** The active tab's panel: one flat dispatch instead of a nested conditional. */
+  private _renderTabPanel(
+    lang: Lang,
+    reviewView: ListView<CandidateRow>,
+    twoPane: boolean,
+  ) {
+    if (this._tab === "review") {
+      return html`<div
+        class="content ${twoPane ? "two-pane" : ""}"
+        role="tabpanel"
+        id="panel-review"
+        aria-labelledby="tab-review"
+      >
+        ${this._renderState(lang, reviewView)}
+      </div>`;
+    }
+    if (this._tab === "capture") {
+      return this._renderCapturePanel(lang);
+    }
+    if (this._tab === "share") {
+      return this._renderSharePanel(lang);
+    }
+    return this._renderDevicesPanel(lang);
+  }
+
+  private _renderCapturePanel(lang: Lang) {
+    return html`<div
+      class="content"
+      role="tabpanel"
+      id="panel-capture"
+      aria-labelledby="tab-capture"
+      aria-busy=${this._captureLoading ? "true" : nothing}
+    >
+      <pg-capture-tab
+        .lang=${lang}
+        .tz=${this.hass.config.time_zone}
+        .wide=${this._wide}
+        .targets=${this._capture?.targets ?? null}
+        .targetsLoading=${this._captureLoading && this._capture === null}
+        .targetsError=${this._captureError}
+        .open=${this._capture?.open ?? null}
+        .latest=${this._capture?.latest ?? null}
+        .trace=${this._captureTrace}
+        .traceLoading=${this._captureTraceLoading}
+        .state=${this._captureStateValue()}
+        .reasonCode=${this._capture?.open ? null : (this._capture?.latest?.reason_code ?? null)}
+        .maxOpenMin=${this._capture?.max_open_min ?? 60}
+        .target=${session.capture.target}
+        .name=${session.capture.newName}
+        .targetGone=${this._captureTargetGone}
+        .pending=${this._capturePending}
+        .canStart=${this._captureCanStart()}
+        .errorText=${this._captureActionError}
+        .disabled=${actionsDisabled({
+          connected: this.hass.connected === true,
+          pending: this._capturePending !== null,
+        })}
+        .rangeS=${session.residual.rangeS}
+        .residual=${session.residual.answer}
+        .residualLoading=${this._residualLoading}
+        .residualError=${this._residualError}
+        .draft=${session.draft}
+        .preview=${session.capture.preview}
+        .previewLoading=${session.capture.previewLoading}
+        .previewError=${session.capture.previewError}
+        .previewErrorCode=${this._previewErrCode}
+        .previewReason=${this._previewReasonText()}
+        .stale=${this._previewStale()}
+        .creating=${session.capture.creating}
+        .createError=${session.capture.createError}
+        .saved=${session.capture.saved}
+        .resnap=${session.capture.resnap}
+        .createReady=${this._createReady()}
+        @pg-target=${this._onCaptureTarget}
+        @pg-start=${this._onCaptureStart}
+        @pg-stop=${this._onCaptureStop}
+        @pg-cancel=${this._onCaptureCancel}
+        @pg-check=${this._onCaptureCheck}
+        @pg-retry=${this._onCaptureCheck}
+        @pg-delete=${this._onCaptureDelete}
+        @pg-reassign=${this._onCaptureReassign}
+        @pg-range=${this._onResidualRange}
+        @pg-page=${this._onResidualPage}
+        @pg-zoom=${this._onResidualZoom}
+        @pg-residual-retry=${this._onResidualRetry}
+        @pg-draft=${this._onDraft}
+        @pg-pan=${this._onDraftPan}
+        @pg-preview=${this._onPreview}
+        @pg-create=${this._onCreate}
+        @pg-open-review=${this._onOpenReview}
+      ></pg-capture-tab>
+    </div>`;
+  }
+
+  private _renderSharePanel(lang: Lang) {
+    return html`<div
+      class="content"
+      role="tabpanel"
+      id="panel-share"
+      aria-labelledby="tab-share"
+    >
+      <pg-share-tab
+        .lang=${lang}
+        .offline=${this.hass.connected !== true}
+        .loadState=${this._shareLoad}
+        .state=${this._shareState}
+        .tz=${this.hass.config.time_zone}
+        .busy=${this._shareBusy}
+        .consentPending=${this._shareConsentPending}
+        .categoryPending=${this._shareCategoryPending}
+        .downloadPending=${this._shareDownloadPending}
+        .uploadPending=${this._uploadConsentPending}
+        .uploadRevokePending=${this._uploadRevokePending}
+        .uploadNowPending=${this._uploadNowPending}
+        .uploadSchedulePending=${this._uploadSchedulePending}
+        .statusLine=${this._shareStatus}
+        @pg-share-retry=${this._onShareRetry}
+        @pg-share-consent=${this._onShareConsent}
+        @pg-share-upload-consent=${this._onUploadConsent}
+        @pg-share-upload-revoke=${this._onUploadRevoke}
+        @pg-share-upload-now=${this._onUploadNow}
+        @pg-share-upload-schedule=${this._onUploadSchedule}
+        @pg-share-category=${this._onShareCategory}
+        @pg-share-build=${this._onShareBuild}
+        @pg-share-download=${this._onShareDownload}
+        @pg-share-copied=${this._onShareCopied}
+      ></pg-share-tab>
+    </div>`;
+  }
+
+  private _renderDevicesPanel(lang: Lang) {
+    return html`<div
+      class="content"
+      role="tabpanel"
+      id="panel-devices"
+      aria-labelledby="tab-devices"
+    >
+      <pg-devices-tab
+        .lang=${lang}
+        .tz=${this.hass.config.time_zone}
+        .wide=${this._wide}
+        .rows=${session.devices.rows}
+        .loading=${session.devices.loading}
+        .error=${session.devices.error}
+        .selected=${this._devSelected}
+        .detail=${this._devDetail}
+        .detailLoading=${this._devDetailLoading}
+        .detailError=${this._devDetailError}
+        .report=${this._report}
+        .reportLoading=${this._reportLoading}
+        .reportError=${this._reportError}
+        .compare=${this._compareView()}
+        .checking=${this._devDetailLoading}
+        .disabled=${actionsDisabled({
+          connected: this.hass.connected === true,
+          pending: this._dialogPending,
+        })}
+        .proposalPending=${this._devProposalPending}
+        .proposalError=${this._devProposalError}
+        .offline=${this.hass.connected !== true}
+        .mergeUndo=${this._devDetail?.merge_undo ?? null}
+        .backfillState=${this._bkfState}
+        .backfillPending=${this._bkfPending}
+        .pendingStart=${this._occPendingStart}
+        .pendingRestoreId=${this._occPendingRestore}
+        @pg-select=${this._onDeviceSelect}
+        @pg-retry=${this._onRetryDevices}
+        @pg-report-retry=${this._onRetryReport}
+        @pg-check=${this._onRetryDeviceDetail}
+        @pg-action=${this._onAction}
+        @pg-occurrence-dismiss=${this._onOccurrenceDismiss}
+        @pg-occurrence-restore=${this._onOccurrenceRestore}
+        @pg-proposal-accept=${this._onProposalAccept}
+        @pg-proposal-discard=${this._onProposalDiscard}
+        @pg-merge-open=${this._onMergeDeviceOpen}
+        @pg-merge-undo-open=${this._onMergeUndoOpen}
+        @pg-backfill-open=${this._onBackfillOpen}
+        @pg-backfill-cancel=${this._onBackfillCancel}
+        @pg-backfill-review=${this._onBackfillReview}
+        @pg-backfill-rerun=${this._onBackfillRerun}
+        @pg-backfill-retry=${this._onBackfillRetry}
+        @pg-backfill-remove-open=${this._onBackfillRemoveOpen}
+        @pg-change=${this._onCompareChange}
+        @pg-close=${this._onCloseCompare}
+        @pg-reread=${this._onCompareReread}
+      ></pg-devices-tab>
+    </div>`;
   }
 
   protected render() {
@@ -4021,137 +5740,14 @@ export class PowerguesserPanel extends LitElement {
       ></pg-toolbar>
       <pg-tabs
         .lang=${lang}
-        .ids=${["review", "capture", "devices"]}
+        .ids=${["review", "capture", "devices", "share"]}
         .active=${this._tab}
         .rtl=${rtl}
         @pg-tab=${this._onTab}
       ></pg-tabs>
       <main class="body">
         ${this._renderBanners(lang)}
-        ${this._tab === "review"
-          ? html`<div
-              class="content ${twoPane ? "two-pane" : ""}"
-              role="tabpanel"
-              id="panel-review"
-              aria-labelledby="tab-review"
-            >
-              ${this._renderState(lang, reviewView)}
-            </div>`
-          : this._tab === "capture"
-            ? html`<div
-                class="content"
-                role="tabpanel"
-                id="panel-capture"
-                aria-labelledby="tab-capture"
-                aria-busy=${this._captureLoading ? "true" : nothing}
-              >
-                <pg-capture-tab
-                  .lang=${lang}
-                  .tz=${this.hass.config.time_zone}
-                  .wide=${this._wide}
-                  .targets=${this._capture?.targets ?? null}
-                  .targetsLoading=${this._captureLoading && this._capture === null}
-                  .targetsError=${this._captureError}
-                  .open=${this._capture?.open ?? null}
-                  .latest=${this._capture?.latest ?? null}
-                  .trace=${this._captureTrace}
-                  .traceLoading=${this._captureTraceLoading}
-                  .state=${this._captureStateValue()}
-                  .reasonCode=${this._capture?.open ? null : (this._capture?.latest?.reason_code ?? null)}
-                  .maxOpenMin=${this._capture?.max_open_min ?? 60}
-                  .target=${session.capture.target}
-                  .name=${session.capture.newName}
-                  .targetGone=${this._captureTargetGone}
-                  .pending=${this._capturePending}
-                  .canStart=${this._captureCanStart()}
-                  .errorText=${this._captureActionError}
-                  .disabled=${actionsDisabled({
-                    connected: this.hass.connected === true,
-                    pending: this._capturePending !== null,
-                  })}
-                  .rangeS=${session.residual.rangeS}
-                  .residual=${session.residual.answer}
-                  .residualLoading=${this._residualLoading}
-                  .residualError=${this._residualError}
-                  .draft=${session.draft}
-                  .preview=${session.capture.preview}
-                  .previewLoading=${session.capture.previewLoading}
-                  .previewError=${session.capture.previewError}
-                  .previewErrorCode=${this._previewErrCode}
-                  .previewReason=${this._previewReasonText()}
-                  .stale=${this._previewStale()}
-                  .creating=${session.capture.creating}
-                  .createError=${session.capture.createError}
-                  .saved=${session.capture.saved}
-                  .resnap=${session.capture.resnap}
-                  .createReady=${this._createReady()}
-                  @pg-target=${this._onCaptureTarget}
-                  @pg-start=${this._onCaptureStart}
-                  @pg-stop=${this._onCaptureStop}
-                  @pg-cancel=${this._onCaptureCancel}
-                  @pg-check=${this._onCaptureCheck}
-                  @pg-retry=${this._onCaptureCheck}
-                  @pg-delete=${this._onCaptureDelete}
-                  @pg-reassign=${this._onCaptureReassign}
-                  @pg-range=${this._onResidualRange}
-                  @pg-page=${this._onResidualPage}
-                  @pg-zoom=${this._onResidualZoom}
-                  @pg-residual-retry=${this._onResidualRetry}
-                  @pg-draft=${this._onDraft}
-                  @pg-pan=${this._onDraftPan}
-                  @pg-preview=${this._onPreview}
-                  @pg-create=${this._onCreate}
-                  @pg-open-review=${this._onOpenReview}
-                ></pg-capture-tab>
-              </div>`
-            : html`<div
-                class="content"
-                role="tabpanel"
-                id="panel-devices"
-                aria-labelledby="tab-devices"
-              >
-                <pg-devices-tab
-                .lang=${lang}
-                .tz=${this.hass.config.time_zone}
-                .wide=${this._wide}
-                .rows=${session.devices.rows}
-                .loading=${session.devices.loading}
-                .error=${session.devices.error}
-                .selected=${this._devSelected}
-                .detail=${this._devDetail}
-                .detailLoading=${this._devDetailLoading}
-                .detailError=${this._devDetailError}
-                .report=${this._report}
-                .reportLoading=${this._reportLoading}
-                .reportError=${this._reportError}
-                .compare=${this._compareView()}
-                .checking=${this._devDetailLoading}
-                .disabled=${actionsDisabled({
-                  connected: this.hass.connected === true,
-                  pending: this._dialogPending,
-                })}
-                .proposalPending=${this._devProposalPending}
-                .proposalError=${this._devProposalError}
-                .offline=${this.hass.connected !== true}
-                .mergeUndo=${this._devDetail?.merge_undo ?? null}
-                .pendingStart=${this._occPendingStart}
-                .pendingRestoreId=${this._occPendingRestore}
-                @pg-select=${this._onDeviceSelect}
-                @pg-retry=${this._onRetryDevices}
-                @pg-report-retry=${this._onRetryReport}
-                @pg-check=${this._onRetryDeviceDetail}
-                @pg-action=${this._onAction}
-                @pg-occurrence-dismiss=${this._onOccurrenceDismiss}
-                @pg-occurrence-restore=${this._onOccurrenceRestore}
-                @pg-proposal-accept=${this._onProposalAccept}
-                @pg-proposal-discard=${this._onProposalDiscard}
-                @pg-merge-open=${this._onMergeDeviceOpen}
-                @pg-merge-undo-open=${this._onMergeUndoOpen}
-                @pg-change=${this._onCompareChange}
-                @pg-close=${this._onCloseCompare}
-                @pg-reread=${this._onCompareReread}
-              ></pg-devices-tab>
-            </div>`}
+        ${this._renderTabPanel(lang, reviewView, twoPane)}
       </main>
       <pg-toast></pg-toast>
       <pg-rename-dialog
@@ -4225,6 +5821,35 @@ export class PowerguesserPanel extends LitElement {
         @pg-submit=${this._onMergeUndoSubmit}
         @pg-cancel=${this._onMergeUndoCancel}
       ></pg-merge-undo-dialog>
+      <pg-backfill-dialog
+        .lang=${lang}
+        .tz=${this.hass.config.time_zone}
+        .dialogKind=${"bkf"}
+        .heading=${t(lang, "bkf.dlg.title", {
+          name: this._devDetail?.device.name ?? t(lang, "candidate.unnamed"),
+        })}
+        .state=${this._bkfState}
+        .device=${this._devDetail?.device ?? null}
+        .pending=${this._bkfPending !== null}
+        .errorText=${this._bkfDialogError}
+        @pg-submit=${this._onBackfillSubmit}
+        @pg-cancel=${this._onBackfillDialogCancel}
+      ></pg-backfill-dialog>
+      <pg-backfill-remove-dialog
+        .lang=${lang}
+        .tz=${this.hass.config.time_zone}
+        .dialogKind=${"bkfrm"}
+        .heading=${t(lang, "bkf.rm.title", {
+          name: this._devDetail?.device.name ?? t(lang, "candidate.unnamed"),
+        })}
+        .record=${this._bkfState?.record ??
+        this._devDetail?.backfill?.record ??
+        null}
+        .pending=${this._bkfPending === "remove"}
+        .errorText=${this._bkfDialogError}
+        @pg-submit=${this._onBackfillRemoveSubmit}
+        @pg-cancel=${this._onBackfillRemoveDialogCancel}
+      ></pg-backfill-remove-dialog>
       <pg-dismiss-dialog
         .lang=${lang}
         .dialogKind=${"dismiss"}

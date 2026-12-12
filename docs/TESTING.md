@@ -191,7 +191,7 @@ the per-shard timings drift as the suite grows, so rebalance them with the
 `pytest-durations` job below rather than trusting an old figure.
 
 After any large change to the suite's shape, run the manual `pytest-durations`
-job (`STORE_DURATIONS=1`, 45-minute timeout): it does one full unsplit pass,
+job (`STORE_DURATIONS=1`, 90-minute timeout): it does one full unsplit pass,
 writes a fresh `ci/.test_durations` artifact (kept for one week), which you then
 download and commit so the six shards stay balanced.
 
@@ -205,3 +205,22 @@ pipeline already ran them on the same tree — so the tag pipeline is just
 `release-check` (plus the inline export scan `export-github` does before it
 publishes). `export-dry-run` runs on the tag only if it is pushed with
 `RELEASE_VALIDATE=1`, the direct-commit case.
+
+A sixth job, `receiver-test`, exists only in the private repository: it runs the contract suite
+of the self-hosted bundle receiver (`pytest -c receiver/pytest.ini receiver/tests`, hash-pinned
+install, `python:3.14`) on merge requests that change `receiver/` or the bundle schema and on
+web pipelines, never on a tag.
+
+Two more private jobs build the receiver image in CI, on the runner tagged `build`, with
+Docker-in-Docker, so the image is never built on the host that runs it. `receiver-image` runs
+`receiver/ci/image.sh check` on merge requests that change `receiver/`, the bundle schema or
+`.gitlab-ci.yml`: a cold build of `receiver/Dockerfile`, then the image through the real
+`receiver/compose.yaml` (non-root, the app port published on 127.0.0.1 only, never on all
+interfaces, not on the host network, read-only root, a real bundle accepted, file modes, no
+address in the logs). It never logs in to a registry and never pushes. A tag
+`receiver-vX.Y.Z` runs `receiver-image-publish`, which repeats that check, reads the receiver
+tags from the git remote, and pushes the image to the project's GitLab container registry as
+`receiver:X.Y.Z`; it adds `receiver:latest` only when `X.Y.Z` is the highest receiver version,
+so a backport tag never moves `latest` backwards (an unreadable tag list fails the job before
+any push).
+Receiver tags and integration tags never start each other's jobs.

@@ -143,12 +143,52 @@ const MERGE_UNDO_DIALOG = readFileSync(
   new URL("../src/components/pg-merge-undo-dialog.ts", import.meta.url),
   "utf8",
 );
+const PROGRESS = readFileSync(
+  new URL("../src/components/pg-progress.ts", import.meta.url),
+  "utf8",
+);
+const BACKFILL_CARD = readFileSync(
+  new URL("../src/components/pg-backfill-card.ts", import.meta.url),
+  "utf8",
+);
+const BACKFILL_DIALOG = readFileSync(
+  new URL("../src/components/pg-backfill-dialog.ts", import.meta.url),
+  "utf8",
+);
+const BACKFILL_REMOVE = readFileSync(
+  new URL("../src/components/pg-backfill-remove-dialog.ts", import.meta.url),
+  "utf8",
+);
 const CANDIDATE_LIST = readFileSync(
   new URL("../src/components/pg-candidate-list.ts", import.meta.url),
   "utf8",
 );
 const OC_CFM = readFileSync(
   new URL("../src/components/pg-occurrence-dismiss-dialog.ts", import.meta.url),
+  "utf8",
+);
+const SHARE_PREVIEW = readFileSync(
+  new URL("../src/components/pg-share-preview-card.ts", import.meta.url),
+  "utf8",
+);
+const SHARE_CONSENT = readFileSync(
+  new URL("../src/components/pg-share-consent-card.ts", import.meta.url),
+  "utf8",
+);
+const SHARE_CATEGORIES_CARD = readFileSync(
+  new URL("../src/components/pg-share-categories-card.ts", import.meta.url),
+  "utf8",
+);
+const SHARE_TAB = readFileSync(
+  new URL("../src/components/pg-share-tab.ts", import.meta.url),
+  "utf8",
+);
+const SHARE_UPLOAD = readFileSync(
+  new URL("../src/components/pg-share-upload-card.ts", import.meta.url),
+  "utf8",
+);
+const SHARE_PRIVACY = readFileSync(
+  new URL("../src/components/pg-share-privacy-card.ts", import.meta.url),
   "utf8",
 );
 const DISMISSED_LIST = readFileSync(
@@ -2177,3 +2217,1381 @@ test("pg-devices-tab forwards the merge-undo state to the detail (S29)", () => {
   );
 });
 
+// --- Phase 15: history back-fill (BKF-01..05; D-08, D-10, D-11) -------------
+
+test("pg-progress is a determinate progressbar over the chip track (D-08)", () => {
+  assert.match(PROGRESS, /role="progressbar"/, "the bar is a progressbar (D-08)");
+  assert.match(PROGRESS, /aria-valuemin="0"/, "valuemin is 0");
+  assert.match(PROGRESS, /aria-valuemax=/, "valuemax is bound");
+  assert.match(PROGRESS, /aria-valuenow=/, "valuenow is bound (omitted before the first day)");
+  assert.match(PROGRESS, /aria-valuetext=/, "valuetext names the day");
+  assert.match(PROGRESS, /var\(--pg-chip\)/, "the track background is --pg-chip");
+  assert.match(
+    PROGRESS,
+    /var\(--pg-control-border\)/,
+    "the track border is 1 px var(--pg-control-border)",
+  );
+  assert.match(PROGRESS, /var\(--pg-accent\)/, "the fill is var(--pg-accent)");
+  assert.match(PROGRESS, /progressFraction|progressText/, "the bar reads the pure helpers");
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      PROGRESS,
+    ),
+    "pg-progress must use Lit text bindings only (T-15-16)",
+  );
+});
+
+test("pg-backfill-card renders nothing in none and emits its own state events (D-11)", () => {
+  assert.match(
+    BACKFILL_CARD,
+    /backfillCardState\(this\.block, this\.state\)/,
+    "the card derives its state through the pure rule",
+  );
+  assert.match(
+    BACKFILL_CARD,
+    /if \(card === "none"\) \{\s*return nothing;/,
+    "none renders nothing (no empty card slot)",
+  );
+  for (const ev of [
+    "pg-backfill-cancel",
+    "pg-backfill-review",
+    "pg-backfill-retry",
+    "pg-backfill-rerun",
+    "pg-backfill-remove-open",
+  ]) {
+    assert.ok(BACKFILL_CARD.includes(ev), `the card emits ${ev}`);
+  }
+  assert.match(
+    BACKFILL_CARD,
+    /new CustomEvent\(name, \{ bubbles: true, composed: true \}\)/,
+    "the card's events bubble and compose",
+  );
+  assert.match(BACKFILL_CARD, /if \(this\.offline\) \{\s*return;/, "nothing fires while offline");
+  assert.match(BACKFILL_CARD, /t\(lang, "bkf\.chip\.stale"\)/, "the Stale chip renders");
+  assert.match(BACKFILL_CARD, /t\(lang, "bkf\.chip\.unverified"\)/, "the Not verified chip renders");
+  assert.match(BACKFILL_CARD, /bkf\.card\.entity_missing/, "the entity note renders");
+  assert.match(
+    BACKFILL_CARD,
+    /\.disabled=\$\{this\.offline \|\| missing\}/,
+    "both actions disable with entity_missing",
+  );
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      BACKFILL_CARD,
+    ),
+    "pg-backfill-card must use Lit text bindings only (T-15-16)",
+  );
+});
+
+test("pg-backfill-dialog extends PgDialog with the decided footer hooks (D-10)", () => {
+  assert.match(BACKFILL_DIALOG, /extends PgDialog/, "the preview dialog extends PgDialog");
+  assert.match(
+    BACKFILL_DIALOG,
+    /protected cancelVariant\(\): ButtonVariant \{\s*return "outlined";\s*\}/,
+    "the cancel is outlined",
+  );
+  assert.match(
+    BACKFILL_DIALOG,
+    /protected cancelLabelKey\(\): StringKey \{\s*return "bkf\.dlg\.close";\s*\}/,
+    "the cancel is Close / bkf.dlg.close",
+  );
+  assert.match(BACKFILL_DIALOG, /"bkf\.dlg\.write"/, "the submit is bkf.dlg.write");
+  assert.match(BACKFILL_DIALOG, /"bkf\.dlg\.writing"/, "the submit shows bkf.dlg.writing in flight");
+  assert.match(BACKFILL_DIALOG, /bkf\.dlg\.running_body/, "the running body renders");
+  assert.match(
+    BACKFILL_DIALOG,
+    /writeDisabledReason\(preview, this\._ack\)/,
+    "the submit follows writeDisabledReason",
+  );
+  assert.match(
+    BACKFILL_DIALOG,
+    /return \{ acknowledge: this\._ack \};/,
+    "submitDetail carries the acknowledgement boolean",
+  );
+  assert.match(BACKFILL_DIALOG, /validationChip\(this\.device\)/, "the validation chip is the device's");
+  assert.match(BACKFILL_DIALOG, /preview\.unvalidated/, "the estimate notice and ack are unvalidated-only");
+  assert.match(BACKFILL_DIALOG, /preview\.plug_warning/, "the plug notice is gated on the warning");
+  assert.match(BACKFILL_DIALOG, /bkf\.dlg\.gap_hours/, "a gap day reads {n} h skipped");
+  assert.match(BACKFILL_DIALOG, /bkf\.dlg\.no_data/, "a day without any kept hour reads No data");
+  assert.match(BACKFILL_DIALOG, /scope="col"/, "the per-day table headers carry scope");
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      BACKFILL_DIALOG,
+    ),
+    "pg-backfill-dialog must use Lit text bindings only (T-15-16)",
+  );
+});
+
+test("pg-backfill-remove-dialog is the filled-danger confirm with the safe default (D-11)", () => {
+  assert.match(BACKFILL_REMOVE, /extends PgDialog/, "the remove dialog extends PgDialog");
+  assert.match(
+    BACKFILL_REMOVE,
+    /protected submitVariant\(\): ButtonVariant \{\s*return "filled-danger";\s*\}/,
+    "the submit is filled-danger",
+  );
+  assert.match(
+    BACKFILL_REMOVE,
+    /protected cancelLabelKey\(\): StringKey \{\s*return "bkf\.rm\.cancel";\s*\}/,
+    "the cancel is Keep history / bkf.rm.cancel",
+  );
+  assert.match(BACKFILL_REMOVE, /"bkf\.rm\.cta"/, "the submit is bkf.rm.cta");
+  assert.match(BACKFILL_REMOVE, /"bkf\.rm\.pending"/, "the submit shows bkf.rm.pending in flight");
+  assert.match(BACKFILL_REMOVE, /bkf\.rm\.body/, "the body renders");
+  assert.match(BACKFILL_REMOVE, /_focusInitial/, "the dialog focuses its cancel on open");
+  assert.match(
+    BACKFILL_REMOVE,
+    /querySelector\(\s*"\.footer pg-button",?\s*\)/,
+    "the initial focus is the footer cancel (the safe default)",
+  );
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      BACKFILL_REMOVE,
+    ),
+    "pg-backfill-remove-dialog must use Lit text bindings only (T-15-16)",
+  );
+});
+
+test("pg-device-detail offers Back-fill history… after Compare for every kind (D-07)", () => {
+  assert.match(DEVICE_DETAIL, /data-action="backfill"/, "the back-fill button exists (D-07)");
+  assert.match(DEVICE_DETAIL, /t\(lang, "bkf\.open"\)/, "the button label is bkf.open");
+  assert.match(
+    DEVICE_DETAIL,
+    /new CustomEvent\("pg-backfill-open", \{ bubbles: true, composed: true \}\)/,
+    "the button emits pg-backfill-open (D-07)",
+  );
+  assert.match(
+    DEVICE_DETAIL,
+    /\.disabled=\$\{this\.disabled \|\| this\.offline\}/,
+    "disabled while the pane is disabled or offline (D-07)",
+  );
+  // Order: Compare, then Add a candidate…, then Back-fill history….
+  const compareAt = DEVICE_DETAIL.indexOf('t(lang, "action.compare")');
+  const mergeAt = DEVICE_DETAIL.indexOf('t(lang, "mrg.dev.open")');
+  const backfillAt = DEVICE_DETAIL.indexOf('data-action="backfill"');
+  assert.ok(
+    compareAt >= 0 && mergeAt > compareAt && backfillAt > mergeAt,
+    "the order is Compare, Add a candidate…, Back-fill history… (D-07)",
+  );
+  // The button is not behind the program-only merge gate (programs allowed too).
+  const mergeClick = DEVICE_DETAIL.indexOf("@click=${() => this._emitMergeOpen()}");
+  const between = DEVICE_DETAIL.slice(mergeClick, backfillAt);
+  assert.ok(
+    mergeClick >= 0 && !between.includes('kind === "program"'),
+    "the back-fill button is not gated on a non-program kind (D-07)",
+  );
+  assert.match(DEVICE_DETAIL, /focusBackfillOpen/, "the open-button focus helper exists (D-07)");
+  assert.match(DEVICE_DETAIL, /focusBackfillCard/, "the card focus helper exists (D-11)");
+});
+
+test("pg-device-detail renders the back-fill card between the merge cards and Validation (D-11)", () => {
+  assert.match(
+    DEVICE_DETAIL,
+    /backfillCardState\(this\.backfill, this\.backfillState\)/,
+    "the slot derives from the pure rule",
+  );
+  assert.match(DEVICE_DETAIL, /<pg-backfill-card/, "the detail renders the card");
+  const mergeUndoAt = DEVICE_DETAIL.indexOf("pg-merge-applied-card");
+  const cardAt = DEVICE_DETAIL.indexOf("<pg-backfill-card");
+  const valAt = DEVICE_DETAIL.indexOf("this._validationCard(lang)");
+  assert.ok(
+    mergeUndoAt >= 0 && cardAt > mergeUndoAt && valAt > cardAt,
+    "the card sits after the merge cards and before Validation (D-11)",
+  );
+  assert.match(DEVICE_DETAIL, /\.block=\$\{this\.backfill\}/, "the card reads the back-fill block");
+  assert.match(DEVICE_DETAIL, /backfillPending/, "the detail declares a backfillPending property");
+});
+
+// Plan 15-05: the device detail is rendered only inside pg-devices-tab, so the
+// tab must forward the back-fill properties or the card never renders (D-11).
+test("pg-devices-tab forwards the back-fill state, block and pending to the detail (D-11)", () => {
+  assert.match(
+    DEVICES_TAB,
+    /backfillState: \{ attribute: false \}/,
+    "the tab declares backfillState",
+  );
+  assert.match(
+    DEVICES_TAB,
+    /backfillPending: \{ attribute: false \}/,
+    "the tab declares backfillPending",
+  );
+  assert.match(
+    DEVICES_TAB,
+    /\.backfill=\$\{this\.detail\.backfill \?\? \{ record: null, running: false \}\}/,
+    "the tab forwards the detail's back-fill block with the null fallback",
+  );
+  assert.match(
+    DEVICES_TAB,
+    /\.backfillState=\$\{this\.backfillState\}/,
+    "the tab forwards the back-fill state",
+  );
+  assert.match(
+    DEVICES_TAB,
+    /\.backfillPending=\$\{this\.backfillPending\}/,
+    "the tab forwards the pending flag",
+  );
+});
+
+
+// Plan 16-05 (Phase 16, SHARE-04; D-01, D-09, D-15, D-16; UI-SPEC S35-S39): the
+// File preview card. Source-text pins: the element cannot be imported under
+// node --test (no DOM), the rendering is gated by 16-11's live-DOM matrix.
+test("pg-share-preview-card derives every state through the pure rules (D-15)", () => {
+  assert.match(SHARE_PREVIEW, /customElements\.get\("pg-share-preview-card"\)/, "guarded definition");
+  assert.match(SHARE_PREVIEW, /shareViewState\(state\)/, "the view state comes from shareViewState");
+  assert.match(SHARE_PREVIEW, /buildButton\(/, "the build button comes from buildButton");
+  assert.match(SHARE_PREVIEW, /downloadReason\(/, "the Download reason comes from downloadReason");
+  assert.match(
+    SHARE_PREVIEW,
+    /buildButton\("building", build !== null, this\._settled\(state\)\)/,
+    "building keeps the fill of the settled state before the press (S35)",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /if \(view === "empty"\) \{\s*return nothing;/,
+    "an empty profile renders no preview card (S32)",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /build !== null && !stale \? this\._shaBlock\(lang, state, build\) : nothing/,
+    "the SHA group renders only with a build that is not stale (S38)",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /build !== null && stale \? this\._staleNotice\(lang, state\) : nothing/,
+    "the stale notice takes the SHA group's place (S38)",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /aria-describedby=\$\{stale \? "stale-notice" : nothing\}/,
+    "the table points at the stale notice while stale (S38)",
+  );
+  assert.match(SHARE_PREVIEW, /id="stale-notice"/, "the stale notice carries the id the table references");
+  assert.match(
+    SHARE_PREVIEW,
+    /\.stale-fig \.cnt,\s*\.stale-fig \.size \{\s*color: var\(--pg-text-2\);/,
+    "stale figures render in --pg-text-2",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /const canDownload =\s*!this\.offline &&\s*!building &&\s*!this\.downloadPending &&\s*view === "ready";/,
+    "Download is enabled only in ready, online, with no build and no download running",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /t\(lang, this\.downloadPending \? "share\.dl\.pending" : "share\.dl\.cta"\)/,
+    "the Download label reads Preparing download… while a download runs",
+  );
+  assert.match(SHARE_PREVIEW, /exportFileName\(build\.build_id\)/, "the download note names the file");
+  assert.match(SHARE_PREVIEW, /role="status"/, "the status line is a status region");
+  for (const ev of ["pg-share-build", "pg-share-download", "pg-share-copied"]) {
+    assert.ok(SHARE_PREVIEW.includes(ev), `the card emits ${ev}`);
+  }
+  assert.match(
+    SHARE_PREVIEW,
+    /new CustomEvent\(name, \{ detail, bubbles: true, composed: true \}\)/,
+    "the events bubble and compose",
+  );
+  assert.match(SHARE_PREVIEW, /focusBuild\(\): void/, "the root can focus the build button");
+});
+
+test("pg-share-preview-card table rows come from the manifest with na for a missing figure (S36)", () => {
+  assert.match(SHARE_PREVIEW, /sections\.map\(/, "rows follow the manifest order the server sends");
+  assert.match(
+    SHARE_PREVIEW,
+    /key === "share\.sec\.unknown"\s*\? t\(lang, key, \{ id: section\.id \}\)/,
+    "an unknown section id prints share.sec.unknown with its id",
+  );
+  assert.match(SHARE_PREVIEW, /formatBytes\(lang, section\.bytes\)/, "sizes use formatBytes (common.na when missing)");
+  for (const base of [
+    "share.count.devices",
+    "share.count.candidates",
+    "share.count.runs",
+    "share.count.results",
+    "share.count.values",
+  ]) {
+    assert.ok(SHARE_PREVIEW.includes(`"${base}"`), `${base} plural family is used`);
+  }
+  assert.match(SHARE_PREVIEW, /new Intl\.NumberFormat\(lang\)\.format\(n\)/, "large counts use grouped digits");
+  assert.match(SHARE_PREVIEW, /Number\.isFinite\(value\)/, "a missing figure is never counted as 0");
+  for (const role of ["table", "row", "columnheader", "cell"]) {
+    assert.ok(SHARE_PREVIEW.includes(`role="${role}"`), `explicit role ${role}`);
+  }
+  assert.match(SHARE_PREVIEW, /grid-template-columns: minmax\(0, 1fr\) auto auto;/, "three columns from CW 540");
+  assert.match(SHARE_PREVIEW, /@container content \(max-width: 539px\)/, "below CW 540 each row is a block");
+  assert.match(SHARE_PREVIEW, /min-width: 0;/, "the table keeps min-width 0");
+  assert.match(SHARE_PREVIEW, /t\(lang, "share\.size_note"\)/, "the size note sits under the table");
+});
+
+test("pg-share-preview-card never softens the time-content notices (D-01, T-16-41)", () => {
+  assert.match(
+    SHARE_PREVIEW,
+    /<pg-notice \.label=\$\{t\(lang, "share\.hour_notice"\)\}><\/pg-notice>/,
+    "the hour notice is a plain pg-notice",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /\$\{hasWindow\s*\? html`<pg-notice \.label=\$\{t\(lang, "share\.window_note"\)\}><\/pg-notice>`\s*: nothing\}/,
+    "the window note renders only when the built manifest has the window section",
+  );
+  const notices = SHARE_PREVIEW.slice(
+    SHARE_PREVIEW.indexOf('<div class="notices">'),
+    SHARE_PREVIEW.indexOf("</div>`}", SHARE_PREVIEW.indexOf('<div class="notices">')),
+  );
+  assert.ok(notices.includes("share.hour_notice"), "the notices block was located");
+  assert.ok(
+    !/@click|<details|aria-expanded|@keydown|hidden|<pg-button/.test(notices),
+    "the notices carry no dismiss, collapse or toggle control",
+  );
+});
+
+test("pg-share-preview-card SHA is monospace, eight groups with no whitespace, copied through a Range (S37)", () => {
+  assert.match(
+    SHARE_PREVIEW,
+    /font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;/,
+    "the SHA uses the declared monospace stack",
+  );
+  assert.match(SHARE_PREVIEW, /font-size: 14px;\s*font-weight: 400;/, "Body size and weight, no new size");
+  assert.match(SHARE_PREVIEW, /user-select: all;/, "one tap selects the whole value");
+  assert.match(SHARE_PREVIEW, /font-variant-numeric: tabular-nums;/, "tabular figures");
+  assert.match(
+    SHARE_PREVIEW,
+    /<dd class="sha">\$\{shaGroups\(build\.build_id\)\.map\(\(group\) => html`<span class="sha-group">\$\{group\}<\/span>`\)\}<\/dd>/,
+    "the eight group spans sit directly in the value with no whitespace between them",
+  );
+  assert.match(
+    SHARE_PREVIEW,
+    /\.sha-group \{\s*display: inline-block;\s*margin-inline-end: 8px;/,
+    "groups are inline blocks so the value wraps at group boundaries",
+  );
+  const copy = block(SHARE_PREVIEW, "private _copyBySelection()");
+  assert.match(copy, /document\.createRange\(\)/, "the fallback builds a Range");
+  assert.match(copy, /range\.selectNodeContents\(el\)/, "the Range covers the SHA element");
+  assert.match(copy, /selection\.removeAllRanges\(\)/, "the old selection is cleared");
+  assert.match(copy, /selection\.addRange\(range\)/, "the Range is applied");
+  assert.match(copy, /document\.execCommand\("copy"\)/, "the legacy copy command runs after the selection");
+  assert.ok(
+    !SHARE_PREVIEW.includes("select" + "AllChildren"),
+    "the select-all-children helper is not used (shadow-tree behaviour, review L398)",
+  );
+  const onCopy = block(SHARE_PREVIEW, "private _onCopy = async");
+  assert.match(onCopy, /clipboard\.writeText\(sha\)/, "the raw 64 characters go to the clipboard");
+  assert.match(onCopy, /if \(!ok\) \{\s*ok = this\._copyBySelection\(\);/, "the selection fallback follows a missing or rejected clipboard");
+  assert.match(onCopy, /this\._emit\("pg-share-copied", \{ ok \}\)/, "the outcome is emitted for the toast");
+});
+
+test("pg-share-preview-card renders names and numbers as text bindings only (T-16-09, T-16-11)", () => {
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(SHARE_PREVIEW),
+    "pg-share-preview-card must use Lit text bindings only",
+  );
+  assert.ok(
+    !/(?<![-\w$.])(href|src|style)\s*=\s*("[^"]*\$\{|\$\{)/.test(SHARE_PREVIEW),
+    "no data-driven href, src or style attribute binding",
+  );
+  assert.ok(
+    !/\banonym/i.test(SHARE_PREVIEW),
+    "the preview never calls the file anonymous",
+  );
+});
+
+// Plan 16-05, Task 2: the consent card, the categories card, the page host and
+// the four-tab strip sizing.
+const NO_UNSAFE_SINK =
+  /(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/;
+const DATA_DRIVEN_ATTRIBUTE = /(?<![-\w$.])(href|src|style)\s*=\s*("[^"]*\$\{|\$\{)/;
+
+/** The body of the CSS block opened by the first `{` after `marker`, by brace
+ *  counting (so a nested at-rule reads whole). */
+function cssBlock(source: string, marker: RegExp): string {
+  const match = marker.exec(source);
+  assert.ok(match !== null, `css block not found: ${marker}`);
+  const open = source.indexOf("{", match.index);
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === "{") {
+      depth += 1;
+    } else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(open + 1, i).replace(/\s+/g, " ").trim();
+      }
+    }
+  }
+  assert.fail(`css block not closed: ${marker}`);
+}
+
+test("pg-share-consent-card is one native checkbox, off unless the server says on (SHARE-03, D-14)", () => {
+  assert.match(SHARE_CONSENT, /customElements\.get\("pg-share-consent-card"\)/, "guarded definition");
+  assert.match(SHARE_CONSENT, /type="checkbox"/, "a native checkbox");
+  assert.equal((SHARE_CONSENT.match(/type="checkbox"/g) ?? []).length, 1, "exactly one checkbox");
+  assert.match(SHARE_CONSENT, /\.checked=\$\{this\.window === true\}/, "unchecked unless the server value is true");
+  assert.match(SHARE_CONSENT, /aria-describedby="consent-body"/, "the body describes the checkbox");
+  assert.match(SHARE_CONSENT, /id="consent-body"/, "the described body exists");
+  assert.match(SHARE_CONSENT, /t\(lang, "share\.consent\.label"\)/, "the one-line scope text is the label");
+  assert.match(SHARE_CONSENT, /t\(lang, "share\.consent\.body"\)/, "the body is rendered");
+  assert.match(SHARE_CONSENT, /t\(lang, "share\.consent\.heading"\)/, "the heading is rendered");
+  assert.match(
+    SHARE_CONSENT,
+    /aria-disabled=\$\{this\._locked\(\) \? "true" : nothing\}/,
+    "in flight and offline the box is aria-disabled, not disabled (it stays focusable)",
+  );
+  assert.ok(!/\?disabled=|\.disabled=/.test(SHARE_CONSENT), "the checkbox is never natively disabled");
+  assert.match(
+    SHARE_CONSENT,
+    /this\.pending\s*\? html`<p class="saving pg-label">\$\{t\(lang, "share\.consent\.saving"\)\}<\/p>`/,
+    "share.consent.saving shows only while a write runs",
+  );
+  assert.match(
+    SHARE_CONSENT,
+    /new CustomEvent\("pg-share-consent", \{\s*detail: \{ window: input\.checked \},\s*bubbles: true,\s*composed: true,/,
+    "the toggle emits pg-share-consent with the new value",
+  );
+  assert.match(SHARE_CONSENT, /if \(this\._locked\(\)\) \{\s*event\.preventDefault\(\);/, "a locked row swallows the toggle");
+  assert.match(
+    block(SHARE_CONSENT, "protected updated()"),
+    /input\.checked = this\.window === true;/,
+    "the box shows the server value after every render (a refused write reverts)",
+  );
+  assert.ok(!/confirm/i.test(SHARE_CONSENT.replace(/\/\/.*$/gm, "")), "no confirm dialog (reversible, sends nothing)");
+});
+
+test("pg-share-consent-card row keeps the pg-merge-dialog geometry (S33)", () => {
+  const row = cssBlock(SHARE_CONSENT, /\.row \{/);
+  assert.match(row, /min-height: 44px;/, "the row is at least 44 px and grows");
+  assert.match(row, /padding: 8px 12px;/, "the shipped row padding");
+  assert.ok(!/(?<![-\w])height:/.test(row), "the row has no fixed height");
+  const input = cssBlock(SHARE_CONSENT, /\.row input \{/);
+  assert.match(input, /inline-size: 44px;/, "44 px hit area (inline)");
+  assert.match(input, /block-size: 44px;/, "44 px hit area (block)");
+  const mark = cssBlock(SHARE_CONSENT, /\.mark \{/);
+  assert.match(mark, /inline-size: 18px;/, "18 px mark");
+  assert.match(mark, /border-radius: 4px;/, "4 px radius");
+  assert.match(SHARE_CONSENT, /overflow-wrap: anywhere;/, "the label wraps, never truncates");
+  assert.ok(!NO_UNSAFE_SINK.test(SHARE_CONSENT), "text bindings only");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(SHARE_CONSENT), "no data-driven href, src or style");
+});
+
+test("pg-share-categories-card lists the server rows with a CATEGORIES-ordered select (D-12, S34)", () => {
+  const C = SHARE_CATEGORIES_CARD;
+  assert.match(C, /customElements\.get\("pg-share-categories-card"\)/, "guarded definition");
+  assert.match(C, /import \{ SHARE_CATEGORIES, type ShareRow \} from "\.\.\/lib\/api\.ts";/, "the options come from SHARE_CATEGORIES");
+  assert.match(
+    C,
+    /\$\{SHARE_CATEGORIES\.map\(\s*\(code\) => html`<option value=\$\{code\} \?selected=\$\{row\.category === code\}>\$\{t\(lang, `share\.category\.\$\{code\}` as StringKey\)\}<\/option>`/,
+    "one option per SHARE_CATEGORIES code, in order, labelled share.category.<code>",
+  );
+  assert.match(
+    C,
+    /<option value=\$\{row\.category\} selected disabled>/,
+    "an out-of-enum code adds one selected, disabled option",
+  );
+  assert.match(C, /"share\.category\.unrecognised", \{ code \}/, "the extra option reads share.category.unrecognised with the code");
+  assert.match(C, /\$\{rows\.map\(\(row\) => this\._row\(lang, row\)\)\}/, "rows render in the order the server sends");
+  assert.ok(!/\.sort\(|\.reverse\(/.test(C), "no client re-sort");
+  assert.match(C, /if \(rows\.length === 0\) \{\s*return nothing;/, "no rows, no card");
+  assert.match(C, /row\.category_source === "llm"\s*\? html`<pg-button/, "Confirm only on llm rows");
+  assert.equal((C.match(/share\.cat\.confirm"/g) ?? []).length, 1, "one Confirm label site");
+  assert.match(C, /t\(lang, this\.pending \? "share\.cat\.saving" : "share\.cat\.confirm"\)/, "Confirm reads Saving… while a write runs");
+  assert.match(C, /\.ariaLabel=\$\{t\(lang, "share\.cat\.confirm_aria", \{/, "Confirm carries the full aria-label");
+  assert.match(C, /aria-label=\$\{t\(lang, "share\.cat\.select_aria", \{ name \}\)\}/, "the select carries share.cat.select_aria");
+  assert.match(C, /\?disabled=\$\{locked\}/, "every select locks while a write runs or offline");
+  assert.match(C, /\.disabled=\$\{locked\}/, "Confirm is aria-disabled while a write runs or offline");
+  assert.match(C, /return this\.pending === true \|\| this\.offline === true;/, "the lock is pending or offline");
+  assert.match(C, /row\.name \?\? t\(lang, "candidate\.unnamed"\)/, "a missing name prints candidate.unnamed");
+  assert.match(C, /t\(lang, "common\.na"\)/, "a missing n_runs prints common.na");
+  assert.match(C, /tn\(lang, "row\.runs", row\.n_runs\)/, "the run count reads row.runs.one / .other");
+  assert.match(C, /tn\(lang, "share\.cat\.unknown", summary\.unknown\)/, "the unknown notice switches .one / .other");
+  assert.match(C, /categorySummary\(rows\)/, "the summary counts come from the pure rule");
+  assert.match(
+    C,
+    /detail: \{\s*kind: row\.kind,\s*id: row\.id,\s*category,\s*expect: row\.expect,\s*confirm,\s*\}/,
+    "the event carries kind, id, category, expect and confirm",
+  );
+  assert.ok(C.includes("pg-share-category"), "the card emits pg-share-category");
+  assert.match(C, /this\._emit\(row, row\.category, true\)/, "Confirm writes the shown category with confirm true");
+  assert.match(C, /this\._emit\(row, select\.value, false\)/, "a changed select writes at once with confirm false");
+  assert.match(C, /focusCategorySelect\(kind: string, id: string\): void/, "the root can focus a row's select");
+});
+
+test("pg-share-categories-card keeps the user's choice while locked (MR !39 round 2 #10)", () => {
+  const updated = block(SHARE_CATEGORIES_CARD, "protected updated()");
+  assert.match(
+    updated,
+    /protected updated\(\): void \{\s*if \(this\._locked\(\)\) \{\s*return;\s*\}/,
+    "a pending write keeps the user's choice; the revert runs once unlocked (MR !39 round 2 #10)",
+  );
+  assert.ok(
+    updated.indexOf("select.value = row.category;") > updated.indexOf("return;"),
+    "the revert to the server category sits after the locked early return",
+  );
+});
+
+test("pg-share-categories-card layout: three-column grid from CW 540, stacked and wrapping below (S34)", () => {
+  const C = SHARE_CATEGORIES_CARD;
+  assert.match(
+    C,
+    /grid-template-columns: minmax\(0, 1fr\) minmax\(176px, 240px\) auto;/,
+    "name, select (176 px is 4 x 44) and Confirm",
+  );
+  assert.match(C, /@container content \(min-width: 540px\)/, "the wide threshold is CW 540 on the content box");
+  assert.match(C, /column-gap: 16px;/, "16 px column gap");
+  assert.match(C, /grid-template-columns: subgrid;/, "rows share the columns so the selects line up");
+  assert.match(C, /overflow-wrap: anywhere;/, "names wrap");
+  assert.match(C, /unicode-bidi: isolate;/, "names are bidi-isolated");
+  assert.match(C, /padding-block: 16px;/, "16 px padding block per row");
+  assert.match(C, /border-bottom: 1px solid var\(--pg-divider\);/, "1 px divider between rows");
+  assert.ok(!/overflow-y|overflow: auto|max-height/.test(C), "no inner scroll");
+  assert.match(C, /\.\.\/styles\/fields\.ts/, "the select uses the shared field styles");
+  assert.ok(!NO_UNSAFE_SINK.test(C), "text bindings only (T-16-09)");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(C), "no data-driven href, src or style (T-16-11)");
+});
+
+test("pg-share-tab renders the cards in the UI-SPEC order inside a 720 px single column (D-13, S32)", () => {
+  const T = SHARE_TAB;
+  assert.match(T, /customElements\.get\("pg-share-tab"\)/, "guarded definition");
+  assert.match(T, /max-width: 720px;/, "the page column is capped at 720 px");
+  assert.match(T, /container-type: inline-size;/, "the host measures its own width");
+  const intro = T.indexOf("this._renderIntro(lang)}");
+  const consent = T.indexOf("<pg-share-consent-card");
+  const categories = T.indexOf("<pg-share-categories-card");
+  const preview = T.indexOf("<pg-share-preview-card");
+  assert.ok(intro > 0 && intro < consent && consent < categories && categories < preview, "intro, consent, categories, preview");
+  assert.match(T, /<h2 class="title pg-display">\$\{t\(lang, "share\.heading"\)\}<\/h2>/, "share.heading is the page h2 in the display role");
+  const order = [
+    "share.included.sig",
+    "share.included.traces",
+    "share.included.validation",
+    "share.included.hour",
+    "share.included.phase",
+    "share.included.window",
+  ].map((key) => T.indexOf(`"${key}"`));
+  assert.ok(order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1])), "the six included lines in order, the hour and phase lines named");
+  assert.match(T, /t\(lang, "share\.intro"\)/, "the intro sentence");
+  assert.match(T, /t\(lang, "share\.included\.heading"\)/, "the included heading");
+  assert.match(T, /t\(lang, "share\.excluded"\)/, "the never-line");
+  assert.match(T, /list-style: disc;/, "a plain disc list");
+  assert.match(T, /\.included li \+ li \{\s*margin-top: 4px;/, "4 px between items");
+  assert.match(T, /gap: 32px;/, "cards are 32 px apart");
+  assert.match(T, /state\.empty\s*\? html`<section class="state">/, "empty replaces the categories and preview cards");
+  assert.match(T, /\(state\.rows \?\? \[\]\)\.length > 0/, "no categories card without rows");
+  assert.match(T, /\.window=\$\{state\.consent\?\.window === true\}/, "the consent card reflects the server value");
+});
+
+test("pg-share-tab state blocks, placeholders and busy rule (S32)", () => {
+  const T = SHARE_TAB;
+  assert.match(T, /height: 120px;/, "the intro placeholder is 120 px");
+  assert.match(T, /height: 64px;/, "the consent placeholder is 64 px");
+  assert.match(T, /background: var\(--pg-chip\);/, "static --pg-chip placeholders");
+  assert.ok(!/animation|transition|@keyframes/.test(T), "no shimmer, no animation");
+  assert.match(T, /class="skeleton" aria-busy="true"/, "the first read is aria-busy");
+  assert.match(T, /t\(lang, "common\.loading"\)/, "the hidden loading text");
+  assert.match(T, /"share\.error\.heading"/, "the error heading");
+  assert.match(T, /"share\.error\.body"/, "the error body");
+  assert.match(T, /"error\.retry"/, "Try again");
+  assert.match(T, /new CustomEvent\("pg-share-retry", \{ bubbles: true, composed: true \}\)/, "Try again emits pg-share-retry");
+  assert.match(T, /"error\.not_loaded"/, "the not-loaded block");
+  assert.match(T, /"forbidden\.heading"/, "the forbidden heading");
+  assert.match(T, /"share\.forbidden\.body"/, "the forbidden body");
+  assert.match(T, /"share\.empty\.heading"/, "the empty heading");
+  assert.match(T, /"share\.empty\.body"/, "the empty body");
+  assert.match(T, /padding: 48px 0;/, "state blocks are 48 px padded");
+  assert.match(T, /aria-busy=\$\{busy \? "true" : nothing\}/, "a re-read keeps the old content under aria-busy");
+  assert.match(T, /focusBuild\(\): void/, "focus forwarding to the build button");
+  assert.match(T, /focusCategorySelect\(kind: string, id: string\): void/, "focus forwarding to a category select");
+  assert.ok(!NO_UNSAFE_SINK.test(T), "text bindings only");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(T), "no data-driven href, src or style");
+});
+
+test("pg-share-upload-card: the occupants tick is unchecked by default, local only and cleared when the form goes (UPL-01, S44)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(U, /customElements\.get\("pg-share-upload-card"\)/, "guarded definition");
+  assert.match(U, /_tick: \{ state: true \}/, "the tick is a private reactive field, not a property the root sets");
+  assert.match(U, /this\._tick = false;\s*\}/, "unchecked by default");
+  assert.equal((U.match(/type="checkbox"/g) ?? []).length, 2, "two checkboxes: the occupants tick (in the form) and the weekly schedule (states C and D)");
+  assert.match(
+    block(U, "private _renderForm(lang: Lang, state: ShareState, renewal: boolean) {"),
+    /type="checkbox"/,
+    "the occupants tick lives in the consent form",
+  );
+  assert.match(U, /\.checked=\$\{ticked\}/, "the box shows the local tick, never a server value");
+  assert.match(U, /t\(lang, "share\.upload\.tick"\)/, "the label is D-04's declaration");
+  assert.ok(!/localStorage|sessionStorage|indexedDB|document\.cookie/.test(U), "never stored or remembered");
+  // Cleared as soon as the form is not shown: after a consent (state C) and a
+  // withdrawal (the form returns unticked).
+  assert.match(
+    block(U, "protected willUpdate(changed: PropertyValues): void {"),
+    /if \(changed\.has\("state"\) && !this\._formShown\(\)\) \{\s*this\._tick = false;/,
+    "the tick resets once the card leaves the consent form",
+  );
+  assert.match(
+    block(U, "private _formShown(): boolean {"),
+    /view === "off" \|\| view === "renewal"/,
+    "the form is shown in states A and B only",
+  );
+  assert.match(
+    block(U, "private _onTickChange = (event: Event): void => {"),
+    /if \(this\._locked\(\)\) \{\s*input\.checked = this\._tick;\s*return;\s*\}\s*this\._tick = input\.checked;/,
+    "a locked tick keeps the user's choice, an unlocked one stores it locally",
+  );
+  assert.match(
+    block(U, "protected updated(): void {"),
+    /tick\.checked = this\._tick === true;/,
+    "the box shows the local tick after every unlocked render",
+  );
+});
+
+test("pg-share-upload-card: Give consent is aria-disabled with its reason until ticked, and fires once (S44)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(U, /variant="outlined"/, "outlined, never filled (UI-SPEC Focal Points)");
+  assert.ok(!/variant="filled/.test(U), "this card adds no filled control");
+  assert.match(U, /\.disabled=\$\{locked \|\| !ticked\}/, "disabled while locked or until the tick is set");
+  assert.match(
+    U,
+    /this\.pending\s*\? t\(lang, "share\.upload\.saving"\)\s*: ticked\s*\? ""\s*: t\(lang, "share\.upload\.consent\.reason"\)/,
+    "the line under the button: Saving in flight, nothing once ticked, the reason until then",
+  );
+  assert.match(
+    U,
+    /renewal \? "share\.upload\.reconsent\.cta" : "share\.upload\.consent\.cta"/,
+    "Give consent, or Give consent again in the renewal state",
+  );
+  assert.match(
+    U,
+    /aria-disabled=\$\{locked \? "true" : nothing\}/,
+    "the tick is aria-disabled in flight and offline, not disabled",
+  );
+  assert.ok(!/\?disabled=|\.disabled=\$\{locked\}/.test(U), "the tick is never natively disabled");
+  const consent = block(U, "private _onConsent = (): void => {");
+  assert.match(consent, /if \(this\._locked\(\) \|\| this\._tick !== true\) \{\s*return;/, "an unticked or locked press does nothing");
+  assert.equal(
+    (U.match(/new CustomEvent\("pg-share-upload-consent"/g) ?? []).length,
+    1,
+    "one event, emitted from one place",
+  );
+  assert.match(
+    consent,
+    /new CustomEvent\("pg-share-upload-consent", \{\s*bubbles: true,\s*composed: true,\s*\}\)/,
+    "bubbling, composed, no detail: the root reads the facts it rendered",
+  );
+  // The data-flow lines: the host and the CURRENT power window setting.
+  assert.match(U, /t\(lang, "share\.upload\.dest", \{ host \}\)/, "the host is a text-bound placeholder");
+  assert.match(U, /state\.consent\?\.window === true\s*\? "share\.upload\.scope\.on"\s*: "share\.upload\.scope\.off"/, "the scope line follows the current window setting");
+  assert.match(U, /t\(lang, "share\.upload\.off\.body"\)/, "state A's body");
+});
+
+test("pg-share-upload-card: heading takes focus, status shows the 8-character ID with its hint (D-11, D-24, S47)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(U, /<h3 class="heading pg-heading" tabindex="-1">/, "the card heading is a programmatic focus target");
+  assert.match(U, /focusHeading\(\): void \{\s*\(this\.renderRoot\.querySelector\("h3"\)/, "focusHeading focuses the h3");
+  assert.match(U, /id8/, "only the 8-character ID is rendered");
+  assert.ok(!/donor_id|sharing_id/.test(U), "the full sharing ID never reaches the card");
+  assert.match(U, /user-select: all;/, "selectable in one gesture");
+  assert.match(U, /ui-monospace, SFMono-Regular, Menlo, Consolas, monospace/, "the declared monospace exception");
+  assert.match(U, /\.hint \{\s*display: block;\s*margin-block-start: 4px;/, "the hint sits 4 px under the ID");
+  assert.match(U, /overflow-wrap: anywhere;/, "server values wrap, never truncate");
+  assert.match(U, /unicode-bidi: isolate;/, "values are bidi-isolated");
+  assert.ok(!/animation|transition|@keyframes/.test(U), "no animation");
+  assert.ok(!NO_UNSAFE_SINK.test(U), "text bindings only (T-17-06)");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(U), "no data-driven href, src or style");
+});
+
+test("pg-share-upload-card status block renders the S47 rows from statusRows, not a live region (UPL-03)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(U, /import \{[^}]*statusRows[^}]*\} from "\.\.\/lib\/share-view\.ts";/, "the rows come from the pure rule");
+  assert.match(U, /statusRows\(upload\)/, "one rule decides the rows and their omissions");
+  assert.match(U, /<h4 class="sub-heading pg-heading">\$\{t\(lang, "share\.upload\.status\.heading"\)\}<\/h4>/, "the Status heading");
+  assert.match(U, /<dt class="pg-term">\$\{t\(lang, row\.term\)\}<\/dt>/, "terms are Label-strong .pg-term");
+  assert.match(U, /\.status \{[^}]*gap: 8px;/s, "8 px between rows");
+  assert.match(U, /\.status dd \{[^}]*margin: 4px 0 0;/s, "term above value, 4 px, below CW 540");
+  assert.match(U, /@container content \(min-width: 540px\)/, "two columns from CW 540");
+  assert.match(U, /grid-template-columns: minmax\(120px, 200px\) minmax\(0, 1fr\);/, "the UI-SPEC column geometry");
+  assert.match(U, /font-variant-numeric: tabular-nums;/, "counts, sizes and times use tabular figures");
+  assert.ok(!/aria-live|role="status"|role="alert"/.test(U), "the status block is not a live region (S47)");
+  // Values: times in the HA zone, sizes through formatBytes, a missing figure is common.na.
+  assert.match(U, /formatWhen\(row\.value\.ms, this\.tz, lang\)/, "times through formatWhen in the Home Assistant zone");
+  assert.match(U, /formatBytes\(lang, row\.value\.bytes\)/, "sizes through formatBytes");
+  assert.match(U, /\?\? t\(lang, "common\.na"\)/, "a missing time or figure prints common.na, never 0");
+  assert.match(U, /case "attempt":/, "the attempt row composes {when}: {outcome}");
+  assert.match(U, /t\(lang, "share\.upload\.status\.attempt", \{ when, outcome \}\)/, "share.upload.status.attempt with its two placeholders");
+  assert.match(U, /t\(lang, row\.value\.outcome, \{ code: row\.value\.code \}\)/, "the outcome word carries the server's code as a text binding");
+  assert.match(U, /class="mono">\$\{row\.value\.sha8 \?\? t\(lang, "common\.na"\)\}/, "the short SHA is monospace");
+  assert.match(U, /new Intl\.NumberFormat\(lang\)|String\(row\.value\.n\)/, "the failure count is plain digits");
+  assert.match(U, /declare tz: string;/, "the HA time zone is a property the tab passes down");
+  assert.match(U, /tz: \{ type: String \}/, "tz is a declared property");
+});
+
+test("pg-share-upload-card status: the full sharing ID never appears and the hint sits under the ID (D-11, D-24)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(U, /case "id":/, "the ID row is its own value kind");
+  assert.match(U, /class="mono">\$\{row\.value\.id8\}<\/span>/, "id8 renders in monospace");
+  assert.ok(!/donor_id|sharing_id/.test(U), "no full ID field is read");
+  const id = U.indexOf("row.value.id8");
+  const hint = U.indexOf('"share.upload.status.id.hint"');
+  assert.ok(id > 0 && hint > id, "the removal hint directly follows the ID");
+  assert.match(U, /\.hint \{\s*display: block;\s*margin-block-start: 4px;\s*color: var\(--pg-text-2\);/, "the hint is a Label line 4 px under the ID in the secondary text colour");
+  assert.match(U, /unicode-bidi: isolate;/, "a hostile host or ID is bidi-isolated");
+  assert.ok(!NO_UNSAFE_SINK.test(U), "a hostile host or ID renders literally: text bindings only");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(U), "no data-driven href, src or style");
+});
+
+test("pg-share-tab passes the Home Assistant time zone to the upload card (S47)", () => {
+  assert.match(SHARE_TAB, /tz: \{ type: String \}/, "the tab declares the zone");
+  assert.match(SHARE_TAB, /<pg-share-upload-card[\s\S]*?\.tz=\$\{this\.tz\}/, "and passes it to card 6");
+  assert.match(PANEL_SRC, /\.tz=\$\{this\.hass\.config\.time_zone\}\s*\n\s*\.busy=\$\{this\._shareBusy\}/, "the panel passes hass.config.time_zone, not the browser's");
+});
+
+test("pg-share-tab renders card 6 below the file preview and forwards focus to its heading (S43)", () => {
+  const T = SHARE_TAB;
+  assert.match(T, /import "\.\/pg-share-upload-card\.ts";/, "the card is imported");
+  const preview = T.indexOf("<pg-share-preview-card");
+  const upload = T.indexOf("<pg-share-upload-card");
+  assert.ok(preview > 0 && upload > preview, "card 6 sits below the File preview card");
+  assert.match(T, /<pg-share-upload-card[\s\S]*?\.state=\$\{state\}[\s\S]*?\.pending=\$\{this\.uploadPending === true\}[\s\S]*?\.offline=\$\{this\.offline === true\}/, "the card reads the server state, the write flag and the offline flag");
+  const focus = block(T, "async focusUploadHeading(): Promise<void> {");
+  assert.match(focus, /await card\?\.updateComplete;\s*card\?\.focusHeading\(\);/, "the tab awaits the card's own render before it focuses the heading");
+  assert.match(T, /focusBuild\(\): void/, "focusBuild forwarding is unchanged");
+});
+
+test("pg-share-tab intro text is the reworded share.intro (matrix 80)", () => {
+  assert.match(SHARE_TAB, /t\(lang, "share\.intro"\)/, "the intro sentence is the table string");
+  assert.ok(!/Nothing is sent anywhere/.test(SHARE_TAB), "no stale claim inline");
+});
+
+test("panel: a consent echoes the panel's facts, passes the host unchanged and focuses the heading after three renders (T-17-08)", () => {
+  const consent = block(PANEL_SRC, "private _onUploadConsent = async (): Promise<void> => {");
+  assert.match(consent, /consent_text_version: CONSENT_TEXT_VERSION,/, "the panel's own consent-text version");
+  assert.match(consent, /schema_version: current\.upload\.schema_version,/, "the schema version from the read model");
+  assert.match(consent, /host: current\.upload\.endpoint_host,/, "the host from the read model, unchanged even when null");
+  assert.match(consent, /result\.refused\.code === "consent_mismatch"/, "a mismatch is told apart");
+  assert.match(consent, /this\._uploadRaiseBanner\("banner\.upload_consent_mismatch", \{\}, true\)/, "the mismatch banner carries the reload action");
+  assert.match(consent, /this\._shareFail\(result\.refused\.code\);/, "another refusal is the action-error banner with its code");
+  assert.match(consent, /this\._shareFail\(rawCode\(err\)\);/, "an error is the action-error banner with its code");
+  assert.match(consent, /t\(this\._lang, "toast\.upload_consented"\)/, "the consent toast");
+  assert.match(consent, /void this\._focusUploadHeading\(\);/, "focus moves to the card heading");
+  assert.match(consent, /this\._uploadBanner = null;/, "every write clears the earlier upload banner");
+  const focus = block(PANEL_SRC, "private async _focusUploadHeading(): Promise<void> {");
+  assert.match(
+    focus,
+    /await this\.updateComplete;\s*const tab = this\._shareTabEl\(\);\s*await tab\?\.updateComplete;\s*await tab\?\.focusUploadHeading\(\);/,
+    "panel render, tab render, then the tab forwards to the card (the _focusShareBuild shape)",
+  );
+  assert.match(PANEL_SRC, /@pg-share-upload-consent=\$\{this\._onUploadConsent\}/, "the event is wired");
+  assert.match(
+    block(PANEL_SRC, "private _leaveShareTab(): void {"),
+    /this\._uploadBanner = null;/,
+    "leaving the Share tab clears the upload banner",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _renderBanners(lang: Lang) {"),
+    /const uploadBanner = this\._tab === "share" && this\._uploadBanner !== null;/,
+    "the upload banner renders on the Share tab only",
+  );
+});
+
+test("pg-share-upload-card: Withdraw consent is outlined, in B, C and D only, with its permanent note, one press and no dialog (UPL-03, D-04, S48)", () => {
+  const U = SHARE_UPLOAD;
+  const withdraw = block(U, "private _renderWithdraw(lang: Lang) {");
+  assert.match(withdraw, /variant="outlined"/, "outlined, the same variant as Give consent");
+  assert.ok(!/variant="filled/.test(withdraw), "never filled, never danger");
+  assert.match(withdraw, /t\(lang, "share\.upload\.withdraw\.cta"\)/, "the label");
+  assert.match(
+    withdraw,
+    /\.description=\$\{t\(lang, "share\.upload\.withdraw\.note"\)\}/,
+    "the note is the permanent description: it tells the donor to note the ID before the press",
+  );
+  assert.match(withdraw, /\.disabled=\$\{this\._locked\(\)\}/, "aria-disabled and focusable while a write is in flight or offline");
+  assert.match(
+    withdraw,
+    /this\.revokePending\s*\? html`<p class="saving pg-label">\$\{t\(lang, "share\.upload\.saving"\)\}<\/p>`\s*: nothing/,
+    "Saving… under the button while the revoke runs",
+  );
+  assert.match(
+    U,
+    /\$\{view === "off" \? nothing : this\._renderWithdraw\(lang\)\}/,
+    "rendered in B, C and D, absent in A",
+  );
+  assert.ok(
+    U.indexOf("this._renderStatus(lang, state.upload)") < U.indexOf("this._renderWithdraw(lang)}"),
+    "below everything else in the card",
+  );
+  assert.match(
+    U,
+    /revokePending: \{ type: Boolean \}/,
+    "a separate in-flight flag for the revoke",
+  );
+  assert.match(
+    block(U, "private _locked(): boolean {"),
+    /this\.pending === true \|\| this\.revokePending === true \|\| this\.offline === true/,
+    "one lock for every control of the card",
+  );
+  const press = block(U, "private _onRevoke = (): void => {");
+  assert.match(press, /if \(this\._locked\(\)\) \{\s*return;\s*\}/, "a locked press does nothing");
+  assert.match(
+    press,
+    /new CustomEvent\("pg-share-upload-revoke", \{\s*bubbles: true,\s*composed: true,\s*\}\)/,
+    "bubbling, composed, no detail",
+  );
+  assert.equal(
+    (U.match(/new CustomEvent\("pg-share-upload-revoke"/g) ?? []).length,
+    1,
+    "one event, emitted from one place: one press, one write",
+  );
+  assert.ok(!/pg-confirm-dialog|pg-dialog|<dialog|confirm\(/.test(U), "no confirmation dialog of any kind (D-04)");
+  assert.match(U, /\.\/pg-button\.ts/, "reuses pg-button");
+});
+
+test("pg-share-upload-card: state B shows the neutral renewal notice, the form, the paused status and Withdraw, and no Upload now or schedule (D-07, S43, T-17-17)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(U, /import "\.\/pg-notice\.ts";/, "reuses pg-notice");
+  const renewal = block(U, "private _renderRenewal(lang: Lang, state: ShareState) {");
+  assert.match(
+    renewal,
+    /renewalItems\(state\.upload, state\.consent\?\.window === true\)/,
+    "the items come from the pure rule, the scope item from the CURRENT power window",
+  );
+  assert.match(renewal, /if \(items\.length === 0\) \{\s*return nothing;\s*\}/, "an empty list renders no notice at all");
+  assert.match(renewal, /<pg-notice/, "one neutral pg-notice (information icon, no dismiss control)");
+  assert.match(renewal, /t\(lang, "share\.upload\.renew\.title"\)/, "line 1: the title");
+  assert.match(renewal, /t\(lang, "share\.upload\.renew\.body"\)/, "line 2: the body");
+  assert.match(renewal, /<ul class="renew-list">/, "a list, one item per changed code");
+  assert.match(renewal, /items\.map\(/, "one li per item");
+  assert.match(renewal, /t\(lang, item\.key, this\._itemParams\(lang, item\.params\)\)/, "every value is a text binding");
+  assert.match(
+    block(U, "private _itemParams(lang: Lang, params: Record<string, string>): Record<string, string> {"),
+    /params\.host === ""\s*\? \{ \.\.\.params, host: t\(lang, "common\.na"\) \}\s*: params/,
+    "a missing host prints common.na, never an empty value",
+  );
+  assert.ok(!/<pg-button|@click|dismiss/i.test(renewal), "no dismiss control, no button: it informs");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(renewal), "text bindings only");
+  // The notice takes the place of the off-state body: it renders before the form
+  // and only in the renewal state.
+  assert.match(
+    U,
+    /\$\{view === "renewal"\s*\? html`\$\{this\._renderRenewal\(lang, state\)\}\s*\$\{this\._renderForm\(lang, state, true\)\}`\s*: nothing\}/,
+    "state B: notice, then the form with Give consent again",
+  );
+  assert.match(U, /t\(lang, "share\.upload\.off\.body"\)/, "the off body stays state A's");
+  // Upload now and the schedule are absent in B (an absent control cannot be pressed past the pause).
+  assert.ok(!/share\.upload\.now\./.test(renewal), "no Upload profile now text in the renewal notice");
+  assert.match(
+    U,
+    /\$\{view === "renewal"\s*\? html`\$\{this\._renderRenewal\(lang, state\)\}\s*\$\{this\._renderForm\(lang, state, true\)\}`\s*: nothing\}/,
+    "state B renders the notice and the form only, never the controls of state C",
+  );
+  assert.match(
+    block(U, "private _renderNow(lang: Lang, state: ShareState) {"),
+    /if \(!now\.rendered\) \{\s*return nothing;\s*\}/,
+    "uploadNowState says rendered: false in A and B, so the button is absent",
+  );
+  assert.ok(!/share\.upload\.schedule\./.test(renewal), "no schedule text in the renewal notice");
+  assert.ok(
+    !/renew-placeholder|now-slot|upload-slot/i.test(U),
+    "no placeholder element for the controls 17-09 adds",
+  );
+  const css = cssBlock(U, /\.renew-list \{/);
+  assert.match(css, /padding-inline-start: 20px;/, "list indent 20 px");
+  assert.match(U, /\.renew-list li \+ li \{\s*margin-top: 4px;/, "4 px between items");
+  assert.match(U, /\.renew-title \{[^}]*font-weight: 500;/, "the title is Body 14/500");
+  assert.match(U, /overflow-wrap: anywhere;/, "items wrap, no truncation");
+  assert.ok(!/text-overflow|height: \d+px;/.test(css), "no truncation, no fixed height");
+});
+
+test("pg-share-upload-card: state D shows status, the weekly checkbox and Withdraw, with no form (S43, IN-03)", () => {
+  const U = SHARE_UPLOAD;
+  assert.match(
+    block(U, "private _formShown(): boolean {"),
+    /view === "off" \|\| view === "renewal"/,
+    "no consent form in C or D",
+  );
+  assert.match(U, /\$\{view === "off" \? nothing : this\._renderStatus\(lang, state\.upload\)\}/, "status in B, C and D");
+  assert.match(U, /\$\{view === "off" \? nothing : this\._renderWithdraw\(lang\)\}/, "Withdraw in B, C and D");
+  assert.equal(
+    (U.match(/view === "empty"/g) ?? []).length,
+    1,
+    "state D has exactly one branch of its own: the weekly checkbox, so the schedule can be switched off while the profile is empty",
+  );
+});
+
+test("pg-share-tab: an empty profile with an upload consent renders card 6 alone, never card 5; without a consent neither (S43, layout)", () => {
+  const T = SHARE_TAB;
+  assert.match(T, /state\.empty\s*\? html`<section class="state">/, "the inline empty ternary stays (review 8d880fc)");
+  assert.ok(!/private _renderEmpty|private _renderPopulatedBody/.test(T), "the ternary was not moved into a helper");
+  const empty = T.indexOf('state.empty\n        ? html`<section class="state">');
+  const populated = T.indexOf(": html`${(state.rows ?? []).length > 0");
+  assert.ok(empty > 0 && populated > empty, "the empty branch precedes the populated branch");
+  const emptyBranch = T.slice(empty, populated);
+  assert.match(
+    emptyBranch,
+    /<\/section>\s*\$\{uploadCardState\(state\) === "empty"\s*\? this\._renderUploadCard\(lang, state\)\s*: nothing\}/,
+    "card 6 follows the empty block inside the same branch, only for state D",
+  );
+  assert.ok(!/pg-share-privacy-card/.test(emptyBranch), "no data-use card in the empty state");
+  assert.match(T, /uploadCardState/, "the tab uses the one state rule");
+  assert.match(
+    block(T, "private _renderUploadCard(lang: Lang, state: ShareState) {"),
+    /<pg-share-upload-card[\s\S]*?\.state=\$\{state\}[\s\S]*?\.pending=\$\{this\.uploadPending === true\}[\s\S]*?\.revokePending=\$\{this\.uploadRevokePending === true\}[\s\S]*?\.offline=\$\{this\.offline === true\}/,
+    "one card element template, shared by the populated and the empty branch",
+  );
+});
+
+test("pg-share-consent-card: the Power window card always renders the upload note and takes no upload state (S49, review 8d880fc)", () => {
+  const C = SHARE_CONSENT;
+  assert.match(C, /import "\.\/pg-notice\.ts";/, "reuses pg-notice");
+  const render = block(C, "protected render() {");
+  assert.match(
+    render,
+    /\n {8}<pg-notice class="upload-note" \.label=\$\{t\(lang, "share\.consent\.upload_note"\)\}><\/pg-notice>\n/,
+    "a bare child of the group in render(), on its own line, not inside any ${...} conditional",
+  );
+  const noteAt = render.indexOf("share.consent.upload_note");
+  const bodyAt = render.indexOf('id="consent-body"');
+  const savingAt = render.indexOf("share.consent.saving");
+  assert.ok(bodyAt > 0 && noteAt > bodyAt && savingAt > noteAt, "below the body, above the saving line");
+  // No upload-state property: the card's content cannot depend on the consent.
+  const props = C.slice(C.indexOf("static properties = {"), C.indexOf("static styles"));
+  assert.ok(!/upload/i.test(props), "the card declares no upload-state property");
+  assert.ok(!/state\./.test(render), "render reads no read-model state, only its four properties");
+  assert.ok(!/upload/i.test(render.replace(/share\.consent\.upload_note/g, "").replace(/class="upload-note"/g, "")), "nothing in render depends on an upload value");
+  assert.match(C, /pg-notice\.upload-note \{\s*margin-block-start: 8px;/, "16 px from the body: the group's 8 px gap plus 8 px");
+  assert.ok(!/confirm/i.test(C.replace(/\/\/.*$/gm, "")), "no confirm outside // line comments (the existing no-dialog check)");
+  assert.ok(!/anonym/i.test(C), "no anonymity wording");
+});
+
+const PRIVACY_ROWS = [
+  "controller",
+  "purpose",
+  "data",
+  "recipient",
+  "country",
+  "conn",
+  "retention",
+  "rights",
+  "deletion",
+  "basis",
+] as const;
+
+test("pg-share-privacy-card: ten rows in the S42 order, each value its share.priv.* string, never collapsed (SHARE-05, D-01, D-02, D-12, D-24)", () => {
+  const P = SHARE_PRIVACY;
+  assert.match(P, /customElements\.get\("pg-share-privacy-card"\)/, "guarded definition");
+  assert.match(P, /lang: \{ type: String \}/, "property lang");
+  assert.match(P, /state: \{ attribute: false \}/, "property state");
+  assert.match(P, /<h3 class="heading pg-heading">\$\{t\(lang, "share\.priv\.heading"\)\}<\/h3>/, "the card heading");
+  assert.match(P, /t\(lang, "share\.priv\.lead"\)/, "the lead");
+  // One term key and one value key per row, in the contract order: controller,
+  // purpose, data, recipient, hosting country, connection data, retention, rights,
+  // removal on request, legal basis.
+  const termAt = PRIVACY_ROWS.map((id) => P.indexOf(`"share.priv.${id}.term"`));
+  assert.ok(
+    termAt.every((at, i) => at > 0 && (i === 0 || at > termAt[i - 1]!)),
+    "the ten terms exist, in the S42 order",
+  );
+  for (const id of PRIVACY_ROWS) {
+    assert.equal(
+      (P.match(new RegExp(`"share\\.priv\\.${id}"`, "g")) ?? []).length,
+      1,
+      `share.priv.${id}: one value site`,
+    );
+  }
+  assert.equal((P.match(/<dt class="pg-term">/g) ?? []).length, 1, "one dt template, mapped over the rows");
+  assert.match(P, /<dd class="value pg-body">/, "each value is Body");
+  assert.match(P, /PRIVACY_ROWS\.map\(|ROWS\.map\(/, "the ten rows are one list mapped to dt/dd pairs");
+  // Never collapsed, dismissible or a disclosure; no controls but the link.
+  assert.ok(!/<button|<pg-button|<details|<summary|dismiss|aria-expanded|<dialog|@click/i.test(P), "static: no button, no details, no dismiss control");
+  // Values are consent-relevant: Body in --pg-text, never muted.
+  assert.match(cssBlock(P, /\.value \{/), /color: var\(--pg-text\);/, "values in --pg-text");
+  assert.ok(!/--pg-text-2/.test(cssBlock(P, /\.value \{/)), "values are never muted");
+  // Long German text wraps; no fixed heights; the dl stacks below CW 540.
+  assert.match(cssBlock(P, /\.value \{/), /overflow-wrap: anywhere;/, "values wrap anywhere");
+  assert.match(P, /@container content \(min-width: 540px\)/, "two columns from CW 540");
+  assert.match(P, /grid-template-columns: minmax\(120px, 200px\) minmax\(0, 1fr\);/, "the S42 column geometry");
+  assert.match(cssBlock(P, /\.facts \{/), /gap: 16px;/, "16 px between entries (values are multi-sentence)");
+  assert.ok(!/(?<!min-)height: \d+px;|text-overflow/.test(P), "no fixed heights, no truncation");
+  assert.ok(!NO_UNSAFE_SINK.test(P), "text bindings only");
+  assert.ok(!/anonym/i.test(P), "no anonymity wording");
+});
+
+test("pg-share-privacy-card: facts come from privacyFact, an empty or unset one prints common.na, the mailbox is text (D-03, SHARE-05)", () => {
+  const P = SHARE_PRIVACY;
+  assert.match(P, /from "\.\.\/lib\/privacy-facts\.ts"/, "the facts come from privacy-facts.ts");
+  for (const fact of ["controllerName", "controllerAddress", "mailbox", "country"]) {
+    assert.match(P, new RegExp(`privacyFact\\(PRIVACY_FACTS\\.${fact}\\)`), `${fact} through privacyFact`);
+  }
+  assert.match(P, /state\?\.upload\.endpoint_host/, "the host comes from the server read model");
+  assert.match(P, /\?\? na/, "a fact that is empty or unset falls back to common.na");
+  assert.match(P, /const na = t\(lang, "common\.na"\);/, "the fallback is the table string");
+  assert.ok(!/UNSET-OWNER-VALUE|UNSET_FACT/.test(P), "the placeholder itself is never rendered or compared here");
+  assert.ok(!/mailto:/.test(P), "the mailbox is text, not a link");
+  assert.match(
+    P,
+    /name,\s*address,\s*mailbox,\s*country,\s*host/,
+    "{name}, {address}, {mailbox}, {country} and {host} are filled as text bindings",
+  );
+});
+
+test("pg-share-privacy-card: the link is a literal static anchor chosen by language, in its own 44 px block (OQ-7, S42, T-17-35)", () => {
+  const P = SHARE_PRIVACY;
+  const DE = "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.de.md";
+  const EN = "https://github.com/hrabbach/ha-powerguesser/blob/main/docs/PRIVACY.md";
+  assert.equal((P.match(/<a\s/g) ?? []).length, 2, "two literal anchor branches, nothing else");
+  assert.equal((P.match(new RegExp(`href="${DE.replace(/\./g, "\\.")}"`, "g")) ?? []).length, 1, "the German document, once");
+  assert.equal((P.match(new RegExp(`href="${EN.replace(/\./g, "\\.")}"`, "g")) ?? []).length, 1, "the English document, once");
+  assert.equal((P.match(/https?:\/\//g) ?? []).length, 2, "no other URL in the source");
+  assert.match(P, /lang\.startsWith\("de"\)/, "the language picks the branch");
+  assert.equal((P.match(/target="_blank"/g) ?? []).length, 2, "opens in a new tab");
+  assert.equal((P.match(/rel="noopener noreferrer"/g) ?? []).length, 2, "noopener noreferrer");
+  assert.equal((P.match(/const label = t\(lang, "share\.priv\.link"\);/g) ?? []).length, 1, "the label is the table string, with its non-colour cue");
+  assert.equal((P.match(/>\$\{label\}<\/a\s*>/g) ?? []).length, 2, "both anchors carry that label");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(P), "never a bound href");
+  assert.ok(!/\.href\s*=|setAttribute\(\s*["\x27]href/.test(P), "never assigned programmatically");
+  const link = cssBlock(P, /\.link \{/);
+  assert.match(link, /min-height: 44px;/, "a 44 px minimum block");
+  assert.match(link, /display: inline-flex;/, "inline-flex");
+  assert.match(link, /align-items: center;/, "centred label");
+  assert.match(link, /padding-inline: 16px;/, "text button geometry");
+  assert.match(link, /color: var\(--pg-accent\);/, "accent label");
+  assert.match(link, /overflow-wrap: anywhere;/, "the German label wraps, the block grows");
+  assert.match(P, /\.link:hover,\s*\.link:focus-visible \{\s*text-decoration: underline;/, "underline on hover and focus");
+  assert.match(P, /@media \(forced-colors: active\)\s*\{\s*\.link \{\s*text-decoration: underline;/, "an underline in forced colours");
+  assert.match(P, /\.link:focus-visible \{[^}]*outline: 2px solid var\(--pg-accent\);[^}]*outline-offset: 4px;/, "the 2 px focus ring");
+});
+
+test("pg-share-tab: the data-use card sits directly above the upload card, never in the empty state (SHARE-05, S42)", () => {
+  const T = SHARE_TAB;
+  assert.match(T, /import "\.\/pg-share-privacy-card\.ts";/, "the card is imported");
+  assert.match(
+    T,
+    /<pg-share-privacy-card\s+\.lang=\$\{lang\}\s+\.state=\$\{state\}\s*><\/pg-share-privacy-card>\s*\$\{this\._renderUploadCard\(lang, state\)\}`\}/,
+    "card 5 directly above card 6 in the populated branch",
+  );
+  const empty = T.indexOf(`state.empty\n        ? html\`<section class="state">`);
+  const populated = T.indexOf(": html`${(state.rows ?? []).length > 0");
+  assert.ok(empty > 0 && populated > empty && !T.slice(empty, populated).includes("pg-share-privacy-card"), "no data-use card in the empty branch");
+});
+
+test("pg-share-tab passes the revoke flag to the upload card (UPL-03, S48)", () => {
+  assert.match(SHARE_TAB, /uploadRevokePending: \{ type: Boolean \}/, "the tab declares the flag");
+  assert.match(
+    SHARE_TAB,
+    /<pg-share-upload-card[\s\S]*?\.revokePending=\$\{this\.uploadRevokePending === true\}/,
+    "and passes it to card 6",
+  );
+});
+
+test("panel: Withdraw consent is one write, applies the answer, re-reads, toasts and focuses the heading (UPL-03, D-04, S48)", () => {
+  const revoke = block(PANEL_SRC, "private _onUploadRevoke = async (): Promise<void> => {");
+  assert.match(revoke, /await uploadRevoke\(this\.hass\)/, "one revoke write, no confirmation step before it");
+  assert.equal((revoke.match(/uploadRevoke\(/g) ?? []).length, 1, "one write per press");
+  assert.match(
+    revoke,
+    /if \(\s*this\._uploadConsentPending \|\|\s*this\._uploadRevokePending \|\|\s*this\.hass\.connected !== true \|\|\s*current === null\s*\) \{\s*return;/,
+    "a second write is refused while one is in flight, and while offline",
+  );
+  assert.match(revoke, /this\._shareClearFailures\(\);\s*this\._uploadBanner = null;/, "earlier banners are cleared");
+  assert.match(
+    revoke,
+    /this\._shareState = \{ \.\.\.\(this\._shareState \?\? current\), upload: result\.upload \};/,
+    "an accepted answer is applied at once, so the card shows its off state even if the re-read fails",
+  );
+  assert.match(revoke, /this\._shareFail\(result\.refused\.code\);/, "a typed refusal shows error.generic with its code");
+  assert.match(revoke, /this\._shareFail\(rawCode\(err\)\);/, "an error shows error.generic with its code");
+  assert.ok(
+    revoke.indexOf("_loadShareState(") < revoke.indexOf("this._uploadRevokePending = false"),
+    "the state is re-read (consent still shown after an error) before the lock lifts",
+  );
+  assert.match(revoke, /t\(this\._lang, "toast\.upload_withdrawn"\)/, "the withdrawn toast");
+  assert.match(revoke, /void this\._focusUploadHeading\(\);/, "focus moves to the card heading");
+  assert.match(
+    revoke,
+    /if \(ok\) \{\s*this\._showToastText\(t\(this\._lang, "toast\.upload_withdrawn"\)\);\s*void this\._focusUploadHeading\(\);/,
+    "toast and focus only on success",
+  );
+  assert.match(PANEL_SRC, /@pg-share-upload-revoke=\$\{this\._onUploadRevoke\}/, "the event is wired");
+  assert.match(PANEL_SRC, /\.uploadRevokePending=\$\{this\._uploadRevokePending\}/, "the flag is passed down");
+  assert.ok(
+    !/id8|sharing/i.test(revoke.replace(/\/\/.*$/gm, "")),
+    "the handler never keeps or shows the ID: it is gone with the consent",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _onUploadConsent = async (): Promise<void> => {"),
+    /this\._uploadRevokePending \|\|/,
+    "a consent is refused while a withdrawal is in flight",
+  );
+});
+
+test("pg-share-upload-card: Upload profile now follows uploadNowState, outlined, one press, one event, no detail (UPL-01, S45, T-17-28)", () => {
+  const U = SHARE_UPLOAD;
+  const now = block(U, "private _renderNow(lang: Lang, state: ShareState) {");
+  assert.match(
+    now,
+    /uploadNowState\(state, shareViewState\(state\), this\.offline !== true\)/,
+    "the one S45 precedence rule decides everything: state, preview, connection",
+  );
+  assert.match(now, /variant="outlined"/, "no filled control is added by this phase");
+  assert.ok(!/variant="filled/.test(now), "never filled, never danger");
+  assert.match(
+    now,
+    /t\(lang, pending \? "share\.upload\.now\.pending" : "share\.upload\.now\.cta"\)/,
+    "the label reads Uploading… while in flight",
+  );
+  assert.match(
+    now,
+    /\.description=\$\{description\}/,
+    "the reason, the note or the in-flight line sits under the button as its description",
+  );
+  assert.match(now, /\.disabled=\$\{this\._locked\(\) \|\| !now\.enabled \|\| pending\}/, "aria-disabled and focusable, never hidden");
+  assert.match(now, /host/, "the host is a text-bound placeholder");
+  assert.match(now, /build_id\.slice\(0, 8\)/, "the note names the first 8 characters of the build id");
+  assert.match(
+    U,
+    /\$\{this\._renderNow\(lang, state\)\}/,
+    "rendered in the card between the status block and Withdraw",
+  );
+  assert.ok(
+    U.indexOf("this._renderStatus(lang, state.upload)") < U.indexOf("this._renderNow(lang, state)}") &&
+      U.indexOf("this._renderNow(lang, state)}") < U.indexOf("this._renderWithdraw(lang)}"),
+    "order: status, Upload profile now, (schedule,) Withdraw consent",
+  );
+  const press = block(U, "private _onNow = (): void => {");
+  assert.match(press, /if \(this\._locked\(\)\) \{\s*return;\s*\}/, "a locked press does nothing");
+  assert.match(
+    press,
+    /uploadNowState\(state, shareViewState\(state\), this\.offline !== true\)\.enabled/,
+    "a press the rule disables does nothing either",
+  );
+  assert.match(
+    press,
+    /new CustomEvent\("pg-share-upload-now", \{\s*bubbles: true,\s*composed: true,\s*\}\)/,
+    "bubbling, composed, no detail: the root reads the shown build id",
+  );
+  assert.equal(
+    (U.match(/new CustomEvent\("pg-share-upload-now"/g) ?? []).length,
+    1,
+    "one event, one place: one press, one write",
+  );
+  assert.match(U, /nowPending: \{ type: Boolean \}/, "a separate in-flight flag for the write");
+  assert.match(
+    block(U, "private _locked(): boolean {"),
+    /this\.nowPending === true/,
+    "a write in flight locks the whole card",
+  );
+  assert.ok(!/fetch\(|XMLHttpRequest|sendBeacon|WebSocket/.test(U), "the card makes no request of its own");
+});
+
+test("pg-share-upload-card: the weekly checkbox is state C only, shows the server value, describes itself with the body and emits one event (UPL-02, S46)", () => {
+  const U = SHARE_UPLOAD;
+  const schedule = block(U, "private _renderSchedule(lang: Lang, state: ShareState) {");
+  assert.match(schedule, /type="checkbox"/, "a native checkbox");
+  assert.match(
+    schedule,
+    /state\.upload\.consent\?\.schedule === true/,
+    "the box shows the server's value: unchecked after a consent and a re-consent",
+  );
+  assert.match(schedule, /aria-describedby="schedule-body"/, "the body describes the checkbox");
+  assert.match(schedule, /id="schedule-body"/, "the described element exists");
+  assert.match(schedule, /t\(lang, "share\.upload\.schedule\.label"\)/, "the label");
+  assert.match(
+    schedule,
+    /<p class="body pg-body" id="schedule-body">\$\{t\(lang, "share\.upload\.schedule\.body"\)\}<\/p>/,
+    "the body is Body text in --pg-text (the .body class), never muted",
+  );
+  assert.match(
+    schedule,
+    /this\.schedulePending\s*\? html`<p class="saving pg-label">\$\{t\(lang, "share\.upload\.saving"\)\}<\/p>`\s*: nothing/,
+    "Saving… under the body while the write runs",
+  );
+  assert.match(schedule, /aria-disabled=\$\{this\._locked\(\) \? "true" : nothing\}/, "aria-disabled and focusable while locked or offline");
+  assert.match(
+    U,
+    /\$\{view === "on" \|\| view === "empty" \? this\._renderSchedule\(lang, state\) : nothing\}/,
+    "states C and D (a consent-relevant switch stays reachable): not A or B",
+  );
+  assert.ok(
+    U.indexOf("this._renderNow(lang, state)}") < U.indexOf("this._renderSchedule(lang, state) : nothing}") &&
+      U.indexOf("this._renderSchedule(lang, state) : nothing}") < U.indexOf("this._renderWithdraw(lang)}"),
+    "order: Upload profile now, the schedule row, Withdraw consent",
+  );
+  const change = block(U, "private _onScheduleChange = (event: Event): void => {");
+  assert.match(
+    change,
+    /if \(this\._locked\(\)\) \{\s*input\.checked = this\.state\?\.upload\.consent\?\.schedule === true;\s*return;\s*\}/,
+    "a locked press keeps the server value",
+  );
+  assert.match(
+    change,
+    /new CustomEvent\("pg-share-upload-schedule", \{\s*detail: \{ enabled: input\.checked \},\s*bubbles: true,\s*composed: true,\s*\}\)/,
+    "one event with the toggled value",
+  );
+  assert.equal(
+    (U.match(/new CustomEvent\("pg-share-upload-schedule"/g) ?? []).length,
+    1,
+    "one event, one place: one change, one write",
+  );
+  assert.match(
+    block(U, "private _onScheduleClick = (event: Event): void => {"),
+    /if \(this\._locked\(\)\) \{\s*event\.preventDefault\(\);/,
+    "a locked click is swallowed",
+  );
+  assert.match(U, /schedulePending: \{ type: Boolean \}/, "a separate in-flight flag for the write");
+  assert.match(
+    block(U, "private _locked(): boolean {"),
+    /this\.schedulePending === true/,
+    "a schedule write locks the whole card",
+  );
+  // The occupants tick and the schedule box are told apart: the tick sync must
+  // never write the tick's local value into the schedule box.
+  const updated = block(U, "protected updated(): void {");
+  assert.match(updated, /input\.tick/, "the tick is addressed by its own class");
+  assert.match(updated, /input\.schedule/, "the schedule box is synced to the server value, by its own class");
+  assert.match(
+    updated,
+    /schedule\.checked = this\.state\?\.upload\.consent\?\.schedule === true;/,
+    "after an unlocked render the box shows the server value (a failed write reverts)",
+  );
+  assert.ok(!/localStorage|sessionStorage|indexedDB/.test(U), "never stored");
+});
+
+test("panel: the weekly checkbox is one write, applies the answer, re-reads, toasts the next time or the off note and reports a failure (UPL-02, S46)", () => {
+  const sched = block(PANEL_SRC, "private _onUploadSchedule = async (event: Event): Promise<void> => {");
+  assert.match(
+    sched,
+    /if \(\s*this\._uploadSchedulePending \|\|[\s\S]*?this\.hass\.connected !== true \|\|\s*current === null\s*\) \{\s*return;/,
+    "refused while a write is in flight and while offline",
+  );
+  assert.match(
+    sched,
+    /\(event as CustomEvent<\{ enabled\?: boolean \}>\)\.detail\?\.enabled === true/,
+    "the toggled value comes from the event",
+  );
+  assert.equal((sched.match(/uploadSchedule\(/g) ?? []).length, 1, "one write per change");
+  assert.match(sched, /this\._uploadSchedulePending = true;/, "the checkbox locks while it runs");
+  assert.match(
+    sched,
+    /this\._shareState = \{ \.\.\.\(this\._shareState \?\? current\), upload: result\.upload \};/,
+    "an accepted answer is applied at once",
+  );
+  assert.match(sched, /this\._shareFail\(result\.refused\.code\);/, "a typed refusal shows error.generic with its code");
+  assert.match(sched, /this\._shareFail\(rawCode\(err\)\);/, "an error shows error.generic with its code");
+  assert.ok(
+    sched.indexOf("this._uploadSchedulePending = true") < sched.indexOf("uploadSchedule(") &&
+      sched.indexOf("uploadSchedule(") < sched.indexOf("_loadShareState(") &&
+      sched.indexOf("_loadShareState(") < sched.indexOf("this._uploadSchedulePending = false"),
+    "lock, write, re-read, unlock",
+  );
+  assert.match(sched, /toast\.upload_schedule_on/, "the on toast");
+  assert.match(sched, /toast\.upload_schedule_off/, "the off toast");
+  assert.match(
+    sched,
+    /formatWhen\(\s*this\._shareState\?\.upload\.status\?\.next_at_ms,\s*this\.hass\.config\.time_zone,\s*lang,\s*\)/,
+    "{when} is the server's next time in the Home Assistant zone",
+  );
+  assert.match(sched, /common\.na/, "a missing time prints common.na, never an empty value");
+  assert.match(
+    sched,
+    /if \(ok\) \{[\s\S]*?toast\.upload_schedule_on/,
+    "the toast only follows an accepted write",
+  );
+  assert.ok(!/Dialog|dialog|confirm/.test(sched), "one action each way, no second confirmation");
+  assert.ok(!/focus\(/.test(sched), "focus stays on the checkbox: nothing moves it");
+  assert.match(PANEL_SRC, /@pg-share-upload-schedule=\$\{this\._onUploadSchedule\}/, "the event is wired");
+  assert.match(PANEL_SRC, /\.uploadSchedulePending=\$\{this\._uploadSchedulePending\}/, "the flag is passed down");
+  assert.match(
+    block(PANEL_SRC, "private _onUploadNow = async"),
+    /this\._uploadSchedulePending/,
+    "Upload now is refused while a schedule write runs (the card is locked too)",
+  );
+});
+
+test("pg-share-tab: Upload now's in-flight flag reaches card 6 and the event is not re-emitted (S45)", () => {
+  const T = SHARE_TAB;
+  assert.match(T, /uploadNowPending: \{ type: Boolean \}/, "property");
+  assert.match(
+    block(T, "private _renderUploadCard(lang: Lang, state: ShareState) {"),
+    /\.nowPending=\$\{this\.uploadNowPending === true\}/,
+    "passed down",
+  );
+});
+
+test("panel: Upload profile now sends exactly the shown build, latches the attempt on server values and never compares the browser clock (UPL-01, T-17-28, T-17-44, review 8d880fc)", () => {
+  const now = block(PANEL_SRC, "private _onUploadNow = async (): Promise<void> => {");
+  assert.match(
+    now,
+    /if \(\s*this\._uploadNowPending \|\|[\s\S]*?this\.hass\.connected !== true \|\|\s*current === null \|\|\s*current\.build === null\s*\) \{\s*return;/,
+    "refused while a write is in flight, while offline and with no shown build",
+  );
+  assert.match(now, /const buildId = current\.build\.build_id;/, "the build id the user saw is captured before the write");
+  assert.match(now, /await uploadNow\(this\.hass, buildId\)/, "one write carrying exactly that build id");
+  assert.equal((now.match(/uploadNow\(/g) ?? []).length, 1, "one write per press");
+  assert.match(
+    now,
+    /this\._uploadAttempt = \{\s*prevAttemptMs: current\.upload\.status\?\.last_attempt_ms \?\? null,\s*accepted: false,\s*\};/,
+    "the latch records the server's own last attempt time",
+  );
+  assert.ok(
+    now.indexOf("this._uploadAttempt = {") < now.indexOf("await uploadNow("),
+    "the latch is set before the write",
+  );
+  assert.match(now, /this\._uploadBanner = null;/, "an earlier banner is cleared by the next press");
+  assert.match(
+    now,
+    /\} else \{\s*this\._uploadAttempt = null;[\s\S]*?uploadRefusalKey\(code\)/,
+    "a typed refusal clears the latch and maps its code through uploadRefusalKey",
+  );
+  assert.match(
+    now,
+    /\} catch \(err\) \{\s*this\._uploadAttempt = null;\s*this\._shareFail\(rawCode\(err\)\);/,
+    "a websocket error clears the latch and shows error.generic",
+  );
+  assert.match(now, /this\._scheduleSharePoll\(\)/, "an accepted press starts the 3 s poll");
+  assert.ok(!/Date\.now\(\)/.test(now), "no browser clock in the handler");
+  assert.ok(!/last_attempt_ms\s*[<>]/.test(PANEL_SRC), "no ordering comparison of the server's attempt time with anything");
+  assert.match(PANEL_SRC, /@pg-share-upload-now=\$\{this\._onUploadNow\}/, "the event is wired");
+  assert.match(PANEL_SRC, /\.uploadNowPending=\$\{this\._uploadNowPending\}/, "the flag is passed down");
+  assert.match(
+    PANEL_SRC,
+    /private _uploadAttempt: UploadAttempt \| null = null;/,
+    "the latch field: in memory only",
+  );
+});
+
+test("panel: the upload latch settles once on a committed read, shows the toast or the focused banner and clears (T-17-44)", () => {
+  const read = block(PANEL_SRC, "private async _loadShareState(");
+  assert.match(
+    read,
+    /this\._shareSettle\(result\.state\);\s*this\._uploadSettle\(result\.state\);/,
+    "settled inside the committed branch only",
+  );
+  const settle = block(PANEL_SRC, "private _uploadSettle(state: ShareState): void {");
+  assert.match(settle, /if \(attempt === null\) \{\s*return;\s*\}/, "no latch, no panel output (a scheduled outcome stays silent)");
+  assert.match(settle, /uploadAttemptVerdict\(attempt, upload\)/, "a running job is not an outcome and settling needs a changed server value, both decided by the one pure rule");
+  assert.match(settle, /verdict === "wait"/, "a waiting verdict keeps the latch");
+  assert.ok(
+    settle.indexOf("this._uploadAttempt = null") < settle.indexOf("uploadOutcomeMessage("),
+    "the latch is cleared before the outcome is shown, so it shows once",
+  );
+  assert.match(settle, /uploadOutcomeMessage\(status, upload\.endpoint_host, this\._lang\)/, "one mapping function");
+  assert.match(settle, /this\._showToastText\(t\(this\._lang, message\.key, message\.params\)\)/, "a toast for ok and deferred");
+  assert.match(settle, /this\._uploadRaiseBanner\(message\.key, message\.params, false\)/, "a focused danger banner for a failure");
+  assert.ok(!/Date\.now\(\)/.test(settle), "no browser clock");
+  const revoke = block(PANEL_SRC, "private _onUploadRevoke = async");
+  assert.match(
+    revoke,
+    /this\._shareClearFailures\(\);\s*this\._uploadBanner = null;\s*this\._uploadAttempt = null;/,
+    "withdrawing clears the latch next to the banner",
+  );
+  const leave = block(PANEL_SRC, "private _leaveShareTab(): void {");
+  assert.match(leave, /this\._uploadBanner = null;\s*this\._uploadAttempt = null;/, "leaving the tab clears the latch with the banner");
+});
+
+test("pg-tabs holds four tabs: narrow tabs size to their label, desktop tabs are unchanged (UI-SPEC tab strip row)", () => {
+  const base = cssBlock(TABS, /\.tab \{/);
+  assert.match(base, /padding: 0 8px;/, "the narrow base padding is 8 px");
+  assert.match(base, /flex: 1 1 auto;/, "tabs size to their label and share the rest");
+  assert.match(base, /min-width: 0;/, "no minimum width below 600 px");
+  assert.ok(!/flex: 1 1 0;/.test(base), "the equal-width rule is gone");
+  const wide = cssBlock(TABS, /@container \(min-width: 600px\) \{\s*\.tab \{/);
+  assert.match(wide, /flex: 0 0 auto;/, "from 600 px a tab is its own width");
+  assert.match(wide, /min-width: 120px;/, "from 600 px a tab is 120 px minimum");
+  assert.match(wide, /padding: 0 16px;/, "from 600 px the 16 px padding is restated (the base is 8 px now)");
+  assert.equal((TABS.match(/padding: 0 16px;/g) ?? []).length, 1, "the desktop padding exists once, in the 600 px rule");
+  assert.ok(!TABS.includes("text-overflow: ellipsis"), "no ellipsis");
+});
