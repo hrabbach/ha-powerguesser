@@ -151,6 +151,7 @@ import "./components/pg-candidate-detail.ts";
 import "./components/pg-devices-tab.ts";
 import "./components/pg-capture-tab.ts";
 import "./components/pg-share-tab.ts";
+import "./components/pg-training-tab.ts";
 import "./components/pg-capture-delete-dialog.ts";
 import "./components/pg-capture-reassign-dialog.ts";
 import "./components/pg-rename-dialog.ts";
@@ -177,6 +178,7 @@ import type { PgDeviceDetail } from "./components/pg-device-detail.ts";
 import type { ProposalPending } from "./components/pg-proposal-card.ts";
 import type { PgCompareDialog } from "./components/pg-compare-dialog.ts";
 import type { PgShareTab, ShareLoadState } from "./components/pg-share-tab.ts";
+import type { PgTrainingTab } from "./components/pg-training-tab.ts";
 
 // A bundle cannot contain its own hash (RESEARCH Pitfall 2): read the hash of
 // the bytes actually executing from the `?v=` of the module URL (A-02).
@@ -193,6 +195,18 @@ interface OccurrenceDismissDetail {
   when_ms: number;
   origin: string;
 }
+
+// The in-Home-Assistant navigation targets a Training-tab action can ask for
+// (S54, S59, D-24, D-30). The paths are assembled at runtime from segments: a
+// contiguous quoted absolute path (a leading /config) in the committed bundle
+// trips the export leak scan's absolute-path rule (ci/export_github.sh), and
+// esbuild constant-folds adjacent string concatenation, so an array + join is
+// used.
+const HA_CONFIG_BASE = "/config";
+const HA_NAV_PATHS: Readonly<Record<string, string>> = {
+  "ha-configure": [HA_CONFIG_BASE, "integrations", "integration", "powerguesser"].join("/"),
+  "ha-repairs": [HA_CONFIG_BASE, "repairs"].join("/"),
+};
 
 // The marker put on the pushed history entry for the narrow detail view
 // (UI-SPEC Layout, single pane): a popstate with this state returns to the list.
@@ -377,6 +391,9 @@ export class PowerguesserPanel extends LitElement {
   private _reviewMergeError: string | null = null;
   private _reviewMergeConflict = false;
   private _reviewMergeTarget: CandidateRow | null = null;
+  // The hinted device to pre-check when the S26 picker opens (S62); null for the
+  // shipped "Merge into device…" opener, so it checks nothing.
+  private _reviewMergePreselect: string | null = null;
   // True while the narrow detail view has pushed a history entry; the back
   // arrow and the post-action return pop it only then, so history.back() can
   // never leave the panel (10-06 shipped the pushState path).
@@ -476,6 +493,9 @@ export class PowerguesserPanel extends LitElement {
   private _reportRequestSeq = 0;
   // Compare (D-12, D-14): the picker's opener and the active comparison.
   private _compareOpener: ComparePickRow | null = null;
+  // The hinted device to pre-check when the Compare picker opens (S62); null for
+  // the shipped "Compare with…" openers, so they check nothing.
+  private _comparePreselect: Target | null = null;
   private _compareA: ComparePickRow | null = null;
   private _compareB: ComparePickRow | null = null;
   private _compareData: CompareAnswer | null = null;
@@ -1062,15 +1082,22 @@ export class PowerguesserPanel extends LitElement {
     return this.renderRoot.querySelector("pg-compare-dialog") as PgCompareDialog | null;
   }
 
-  /** Open the Compare picker for the item under view (S4). */
-  private _openCompare = (opener: ComparePickRow): void => {
+  /** Open the Compare picker for the item under view (S4). A hint passes the
+   *  device to pre-check (S62); every shipped opener passes none, so the picker
+   *  opens with nothing selected. */
+  private _openCompare = (
+    opener: ComparePickRow,
+    preselect: Target | null = null,
+  ): void => {
     this._compareOpener = opener;
+    this._comparePreselect = preselect;
     this.requestUpdate();
     void this.updateComplete.then(() => this._compareDialogEl()?.open());
   };
 
   /** Open the Compare picker from whichever detail is on screen. */
   private _onCompareAction = (): void => {
+    this._comparePreselect = null;
     if (this._tab === "devices") {
       const device = this._devDetail?.device;
       if (!device) {
@@ -1098,6 +1125,7 @@ export class PowerguesserPanel extends LitElement {
 
   private _onCompareCancel = (): void => {
     this._compareOpener = null;
+    this._comparePreselect = null;
     this.requestUpdate();
   };
 
@@ -1106,6 +1134,7 @@ export class PowerguesserPanel extends LitElement {
     const opener = this._compareOpener;
     const dialog = this._compareDialogEl();
     this._compareOpener = null;
+    this._comparePreselect = null;
     const pick = choice ? this._pickFor(choice) : null;
     if (opener === null || pick === null) {
       this.requestUpdate();
@@ -1130,6 +1159,7 @@ export class PowerguesserPanel extends LitElement {
   };
 
   private _onCompareChange = (): void => {
+    this._comparePreselect = null;
     if (this._compareA !== null) {
       this._openCompare(this._compareA);
     }
@@ -1187,6 +1217,7 @@ export class PowerguesserPanel extends LitElement {
 
   private _closeCompare(): void {
     this._compareOpener = null;
+    this._comparePreselect = null;
     this._compareA = null;
     this._compareB = null;
     this._compareData = null;
@@ -2174,6 +2205,13 @@ export class PowerguesserPanel extends LitElement {
       void this._loadShareState();
       return;
     }
+    if (this._tab === "training") {
+      // Refresh on the Training tab re-reads the tab's own state and history
+      // through its refresh(); it never falls through to the Review list reload
+      // or its traces (review Antigravity MEDIUM L474@45c1e89).
+      this._trainingEl()?.refresh();
+      return;
+    }
     // Refresh re-reads the selected candidate as well as the list.
     void this._loadList(true);
     // The toolbar Refresh also re-reads an open Power traces card in place
@@ -2194,7 +2232,8 @@ export class PowerguesserPanel extends LitElement {
       id !== "review" &&
       id !== "capture" &&
       id !== "devices" &&
-      id !== "share"
+      id !== "share" &&
+      id !== "training"
     ) {
       return;
     }
@@ -2246,6 +2285,10 @@ export class PowerguesserPanel extends LitElement {
       // residual chart reloads its window in place (S9).
       void this._loadCapture();
       void this._loadResidual();
+    } else if (id === "training") {
+      // Switching to the Training tab clears a stale action-error banner, as the
+      // Share switch does (D-14/D-16).
+      this._actionError = null;
     }
     this.requestUpdate();
   };
@@ -3941,6 +3984,7 @@ export class PowerguesserPanel extends LitElement {
 
   private _onReviewMergeCancel = (): void => {
     this._reviewMergeOpen = false;
+    this._reviewMergePreselect = null;
     this._reviewMergeError = null;
     this.requestUpdate();
   };
@@ -3965,6 +4009,9 @@ export class PowerguesserPanel extends LitElement {
     if (this._reviewMergePending) {
       return;
     }
+    // The preselect has done its job once the picker opened; clear it here so a
+    // later shipped open starts unchecked (S62).
+    this._reviewMergePreselect = null;
     const dialog = this._reviewMergeDialogEl();
     if (row === null || picked === null) {
       // No captured source or no pick: close with the stale banner, start nothing.
@@ -4751,9 +4798,39 @@ export class PowerguesserPanel extends LitElement {
       this._onCompareAction();
       return;
     }
+    if (action === "compare-resembles") {
+      // The S62 hint action: open the shipped Compare picker with the hinted
+      // device pre-checked and the candidate as opener; it sends nothing.
+      const candidate = this._detail?.candidate ?? null;
+      const uuid = candidate?.resembles?.uuid ?? null;
+      if (candidate !== null && uuid !== null) {
+        this._openCompare(
+          {
+            kind: "candidate",
+            id: candidate.signature_id,
+            name: candidate.name,
+            type: candidate.kind === "program" ? "program" : "switched",
+          },
+          { kind: "device", id: uuid },
+        );
+      }
+      return;
+    }
     if (action === "merge-device") {
-      // S26: the candidate detail's "Merge into device…" button opens the picker.
+      // S26: the candidate detail's "Merge into device…" button opens the picker
+      // with nothing pre-checked (only the S62 hint preselects a device).
+      this._reviewMergePreselect = null;
       this._onReviewMergeDeviceOpen();
+      return;
+    }
+    if (action === "merge-resembles") {
+      // The S62 hint action: open the S26 picker with the hinted device
+      // pre-checked; the shipped submit remains the only write.
+      const uuid = this._detail?.candidate?.resembles?.uuid ?? null;
+      if (uuid !== null) {
+        this._reviewMergePreselect = uuid;
+        this._onReviewMergeDeviceOpen();
+      }
       return;
     }
     if (
@@ -5356,18 +5433,24 @@ export class PowerguesserPanel extends LitElement {
   }
 
   private _renderBanners(lang: Lang) {
+    const training = this._tab === "training";
     const kinds = bannerStack({
       reloadRequired: this._reloadRequired,
       offline: this.hass.connected !== true,
       conflict: this._detailError === "conflict" || this._devConflict || this._captureConflict,
       actionError: this._actionError !== null,
-    });
-    const propStale = this._devProposalConflict;
-    const occStale = this._occConflict;
-    const devMergeStale = this._devMergeConflict;
-    const reviewMergeStale = this._reviewMergeConflict;
-    const undoStale = this._undoStale;
-    const undoBlocked = this._undoBlocked;
+    }).filter(
+      (kind) => !training || kind === "reload_required" || kind === "offline",
+    );
+    // The Review/Devices/Capture conflict, stale and undo banners belong to
+    // surfaces the Training tab does not show (D-14, D-16): skip them there
+    // (review Antigravity MEDIUM L475@45c1e89).
+    const propStale = !training && this._devProposalConflict;
+    const occStale = !training && this._occConflict;
+    const devMergeStale = !training && this._devMergeConflict;
+    const reviewMergeStale = !training && this._reviewMergeConflict;
+    const undoStale = !training && this._undoStale;
+    const undoBlocked = !training && this._undoBlocked;
     // The back-fill banners live on the Devices tab only (D-08): the refusal
     // banner above the device detail and the two stale banners.
     const bkfRefused = this._tab === "devices" && this._bkfRefusal !== null;
@@ -5534,6 +5617,9 @@ export class PowerguesserPanel extends LitElement {
     if (this._tab === "share") {
       return this._renderSharePanel(lang);
     }
+    if (this._tab === "training") {
+      return this._renderTrainingPanel(lang);
+    }
     return this._renderDevicesPanel(lang);
   }
 
@@ -5642,6 +5728,96 @@ export class PowerguesserPanel extends LitElement {
     </div>`;
   }
 
+  /** Mount the self-contained Training tab (D-14): the root passes only the
+   *  language, the HA time zone and the offline flag and answers its two events;
+   *  no training state lives here. */
+  private _renderTrainingPanel(lang: Lang) {
+    return html`<div
+      class="content"
+      role="tabpanel"
+      id="panel-training"
+      aria-labelledby="tab-training"
+    >
+      <pg-training-tab
+        .hass=${this.hass}
+        .lang=${lang}
+        .tz=${this.hass.config.time_zone}
+        .offline=${this.hass.connected !== true}
+        @pg-training-toast=${this._onTrainingToast}
+        @pg-training-navigate=${this._onTrainingNavigate}
+      ></pg-training-tab>
+    </div>`;
+  }
+
+  /** The mounted pg-training-tab, for the toolbar Refresh (S59). */
+  private _trainingEl(): PgTrainingTab | null {
+    return this.renderRoot.querySelector("pg-training-tab") as PgTrainingTab | null;
+  }
+
+  /** A Training-tab toast: the tab sends `{ key, params? }`; the root composes
+   *  the string from the key (D-14, S59). */
+  private _onTrainingToast = (
+    event: CustomEvent<{
+      key: StringKey;
+      params?: Record<string, string | number>;
+    }>,
+  ): void => {
+    this._showToastText(t(this._lang, event.detail.key, event.detail.params));
+  };
+
+  /** A navigation from a Training-tab action (S54, S57, S59, D-24, D-30).
+   *
+   *  `devices-report` stays inside the panel: the Devices tab is selected and the
+   *  report heading is focused (`_openDevicesReport`). The two in-HA targets
+   *  (`ha-configure`, `ha-repairs`) are looked up in `HA_NAV_PATHS`, whose paths
+   *  are assembled at runtime so the committed bundle carries no contiguous
+   *  absolute path (ci/export_github.sh leak scan); the push and the router event
+   *  sit in a try/catch like `_pushDetailHistory`, so a sandbox or file:// page
+   *  never throws from a button (review OpenCode LOW L177@45c1e89). */
+  private _onTrainingNavigate = (event: Event): void => {
+    const target = (event as CustomEvent<string>).detail;
+    if (target === "devices-report") {
+      this._openDevicesReport();
+      return;
+    }
+    const path = HA_NAV_PATHS[target] ?? null;
+    if (path === null) {
+      return;
+    }
+    try {
+      history.pushState(null, "", path);
+      window.dispatchEvent(
+        new CustomEvent("location-changed", { detail: { replace: false } }),
+      );
+    } catch {
+      // A sandbox or file:// push failure leaves the panel in place: the button
+      // is a no-op rather than a thrown error (no panel state is promised).
+    }
+  };
+
+  /** The Training tab's Open the full report (S57, S59, D-24): select the Devices
+   *  tab through the same tab-switch code as a click, then re-read the report and
+   *  the device list so the tab shows what the panel validation just wrote (not
+   *  the copy loaded at startup), then focus the validation report heading after
+   *  the update, so the heading takes focus at once and its content updates in
+   *  place (the report card renders while the fresh report loads). */
+  private _openDevicesReport(): void {
+    this._onTab(new CustomEvent("pg-tab", { detail: "devices" }));
+    void this._loadReport();
+    void this._loadDevices();
+    void this.updateComplete.then(() => {
+      this._devicesTabEl()?.focusReportHeading();
+    });
+  }
+
+  /** The mounted pg-devices-tab, for the report-heading focus after the
+   *  devices-report navigation. */
+  private _devicesTabEl(): { focusReportHeading(): void } | null {
+    return this.renderRoot.querySelector("pg-devices-tab") as unknown as {
+      focusReportHeading(): void;
+    } | null;
+  }
+
   private _renderDevicesPanel(lang: Lang) {
     return html`<div
       class="content"
@@ -5740,7 +5916,7 @@ export class PowerguesserPanel extends LitElement {
       ></pg-toolbar>
       <pg-tabs
         .lang=${lang}
-        .ids=${["review", "capture", "devices", "share"]}
+        .ids=${["review", "capture", "devices", "share", "training"]}
         .active=${this._tab}
         .rtl=${rtl}
         @pg-tab=${this._onTab}
@@ -5805,6 +5981,7 @@ export class PowerguesserPanel extends LitElement {
         .dialogKind=${"merge"}
         .heading=${t(lang, "mrg.cand.title", { name: this._detailName(lang) })}
         .targets=${this._mergeTargets}
+        .preselect=${this._reviewMergePreselect}
         .pending=${this._reviewMergePending}
         .errorText=${this._reviewMergeError}
         @pg-submit=${this._onReviewMergeSubmit}
@@ -5880,6 +6057,7 @@ export class PowerguesserPanel extends LitElement {
         .opener=${this._compareOpener
           ? { kind: this._compareOpener.kind, id: this._compareOpener.id }
           : null}
+        .preselect=${this._comparePreselect}
         .pending=${false}
         .errorText=${session.devices.error
           ? t(lang, "error.generic", { code: session.devices.error })

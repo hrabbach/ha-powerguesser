@@ -15,7 +15,8 @@ import hashlib
 import logging
 from pathlib import Path
 import sqlite3
-from typing import Any
+import time
+from typing import Any, NamedTuple
 
 import voluptuous as vol
 
@@ -33,6 +34,12 @@ from .engine.capture.constants import LIVE_MAX_OPEN_S, TRACE_PAD_S
 from .engine.learning.evidence import EVIDENCE_VERSION
 from .engine.learning.identity import similar_dismissed
 from .engine.learning.prompts import CATEGORIES
+from .engine.learning.resemblance import (
+    HINT_MIN_RUNS,
+    HintDevice,
+    resembling_device,
+    state_pairs,
+)
 from .engine.reader import gross_bounds, open_readonly
 from .engine.trace import (
     RESIDUAL_BUCKETS,
@@ -61,6 +68,8 @@ from .panel_views import (
     device_detail,
     device_row,
     evidence_payload,
+    learning_history_view,
+    learning_state_view,
     preview_view,
     report_view,
 )
@@ -214,6 +223,25 @@ SHARE_CODES = frozenset(
         "upload_busy",
         "stale_build",
         "consent_mismatch",
+    }
+)
+
+# Phase 20 (Plan 20-01, D-10): the closed set of learning refusal codes the panel's
+# Training tab can name. The shared gate (`async_request_run`) raises a
+# ``ServiceValidationError`` whose ``translation_key`` IS one of these words
+# (``already_running``, ``no_endpoint``, ``no_consent``, ``insufficient_data``; the
+# month-cap pre-flight adds ``cap_reached`` in 20-02); any other key answers
+# ``invalid_request``. Only an integer ``days_remaining`` is ever forwarded (T-20-04),
+# and messages are fixed text, never ``str(exception)``. The vocabulary is a costly
+# panel/API contract Phase 22 retargets without changing (D-10).
+LEARN_CODES = frozenset(
+    {
+        "no_endpoint",
+        "no_consent",
+        "insufficient_data",
+        "already_running",
+        "cap_reached",
+        "invalid_request",
     }
 )
 
@@ -572,6 +600,73 @@ async def _run_share(
         connection.send_result(msg["id"], {"ok": True, **payload})
 
 
+def _learn_code(err: ServiceValidationError) -> str:
+    """Map a learning ``ServiceValidationError`` to a closed-set code (D-10).
+
+    The shared gate raises the ``translation_key`` AS the code; a key outside
+    ``LEARN_CODES`` (or a missing one, which coerces to ``invalid_request``) answers
+    ``invalid_request``, so an unexpected refusal can never name a code the panel
+    does not know. Fixed text only, never ``str(exception)`` (T-20-04).
+    """
+    key = getattr(err, "translation_key", None) or ""
+    return key if key in LEARN_CODES else "invalid_request"
+
+
+def _learn_details(err: ServiceValidationError) -> dict[str, int]:
+    """The one numeric refusal placeholder an insufficient_data refusal may name.
+
+    Only an integer ``days_remaining`` leaves the server, read through ``int()`` in a
+    try/except like :func:`_capture_refusal_details`: a non-numeric value (``"abc"``)
+    or a missing one is dropped rather than coerced (T-20-04).
+    """
+    placeholders = getattr(err, "translation_placeholders", None) or {}
+    value = placeholders.get("days_remaining")
+    if value is None:
+        return {}
+    try:
+        return {"days_remaining": int(value)}
+    except (TypeError, ValueError):
+        return {}
+
+
+async def _run_learning(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[Mapping[str, Any] | None]],
+) -> None:
+    """Run one learning action and answer ``{ok, ...}`` or ``{ok: false, refused}``.
+
+    The same shape as :func:`_run_backfill`: a typed ``ServiceValidationError``
+    becomes a refusal carrying a closed-set ``code`` and integer ``details`` only; any
+    other ``ValueError``/``KeyError``/``TypeError`` is ``invalid_request``; no loaded
+    entry is ``not_loaded``. Success merges the action's own mapping beside
+    ``ok: true``. Never ``str(exception)`` (T-20-04).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        result = await action(hub)
+    except ServiceValidationError as err:
+        connection.send_result(
+            msg["id"],
+            {
+                "ok": False,
+                "refused": {"code": _learn_code(err), "details": _learn_details(err)},
+            },
+        )
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(
+            msg["id"],
+            {"ok": False, "refused": {"code": "invalid_request", "details": {}}},
+        )
+    else:
+        payload = dict(result) if isinstance(result, Mapping) else {}
+        connection.send_result(msg["id"], {"ok": True, **payload})
+
+
 def _target_payload(target: Any) -> dict[str, Any] | None:
     """A capture open-state target as ``{kind, id, name|null}`` (S7)."""
     if not isinstance(target, Mapping):
@@ -583,11 +678,69 @@ def _target_payload(target: Any) -> dict[str, Any] | None:
     }
 
 
+# The sentinel that tells candidate_row to build the hint pool itself (the
+# single-row review/candidate path); the list path threads one pool per request.
+_POOL_UNSET: Any = object()
+
+
+class HintPool(NamedTuple):
+    """The request's hint input: the confirmed devices and the linked signatures."""
+
+    devices: tuple[HintDevice, ...]
+    linked: frozenset[str]
+
+
+def hint_pool(hub: Any) -> HintPool:
+    """Build the hint pool once per request (D-06).
+
+    Confirmed, switched, merge-free devices with a usable active artefact and
+    their stored rhythm, plus the set of signatures held by any device record
+    (the "linked" test, research Pitfall 4). The names are the displayed names
+    (``_safe_name``: placeholder filter and cap) so the (d, name, uuid)
+    tie-break orders by what the chip shows and a placeholder reads as null.
+    """
+    devices = getattr(hub, "devices", None)
+    entries = devices.hint_pool_entries() if devices is not None else []
+    learning = getattr(hub, "learning", None)
+    pool: list[HintDevice] = []
+    for entry in entries:
+        dev_uuid = str(entry.get("uuid") or "")
+        artefact = entry.get("artefact")
+        states = state_pairs(
+            artefact.get("states") if isinstance(artefact, Mapping) else None
+        )
+        rhythm = None
+        if learning is not None:
+            evidence = learning.device_evidence(dev_uuid)
+            if isinstance(evidence, Mapping):
+                stored = evidence.get("rhythm")
+                if isinstance(stored, Mapping):
+                    rhythm = stored
+        pool.append(
+            HintDevice(
+                uuid=dev_uuid,
+                name=_safe_name(entry.get("name")) or "",
+                states=tuple(states),
+                rhythm=rhythm,
+            )
+        )
+    linked = (
+        frozenset(devices.linked_signature_ids()) if devices is not None else frozenset()
+    )
+    return HintPool(tuple(pool), linked)
+
+
+# candidate_row takes a ``hint_pool`` argument that shadows the builder's name;
+# this module-level alias lets the row build the pool itself on the sentinel path.
+_build_hint_pool = hint_pool
+
+
 def candidate_row(
     hub: Any,
     cand: Mapping[str, Any],
     decisions: Mapping[str, Any],
     records: Sequence[Mapping[str, Any]] | None = None,
+    hint_pool: Any = _POOL_UNSET,
 ) -> dict[str, Any]:
     """Build one review/list (and review/candidate) row (D-08, SC2).
 
@@ -651,8 +804,41 @@ def candidate_row(
     overlaps = None
     if overlaps_sig:
         devices = getattr(hub, "devices", None)
-        owner = devices.owner_name(str(overlaps_sig)) if devices is not None else None
-        overlaps = {"device": _plain_name(owner)}
+        if devices is not None:
+            overlaps = {
+                "device": _plain_name(devices.owner_name(str(overlaps_sig))),
+                "uuid": devices.owner_uuid(str(overlaps_sig)),
+            }
+        else:
+            overlaps = {"device": None, "uuid": None}
+
+    # MRG-08 (D-06, D-12): a switched candidate with at least HINT_MIN_RUNS
+    # filtered runs gets one resemblance candidate from the confirmed-device
+    # pool; every other case carries null. The hint is a read-time signal only:
+    # it never enters ``expect`` (MRG-09).
+    kind = str(cand.get("kind") or "")
+    resembles = None
+    if kind == "switched" and runs is not None and runs >= HINT_MIN_RUNS:
+        pool = hint_pool if hint_pool is not _POOL_UNSET else _build_hint_pool(hub)
+        if pool.devices and sig not in pool.linked:
+            stored_rhythm = evidence.get("rhythm") if isinstance(evidence, Mapping) else None
+            cand_rhythm = stored_rhythm if isinstance(stored_rhythm, Mapping) else None
+            found = resembling_device(
+                state_pairs(cand.get("states")), cand_rhythm, pool.devices
+            )
+            if found is not None:
+                # ``resembling_device`` drew the uuid from this very frozen
+                # pool, so the lookup is total: a StopIteration here is a real
+                # inconsistency, not a state to paper over with a None fallback.
+                chosen = next(
+                    entry for entry in pool.devices if entry.uuid == found["uuid"]
+                )
+                resembles = {
+                    "uuid": found["uuid"],
+                    "device": chosen.name or None,
+                    "this": found["this"],
+                    "other": found["other"],
+                }
 
     # S30 (D-02): a candidate that came back from a merge carries its outcome on
     # its review record; a missing or non-mapping value reads null (a hand-edited
@@ -686,6 +872,7 @@ def candidate_row(
         "confirmable": str(cand.get("kind") or "") in ("switched", "program"),
         "aliases_count": aliases_count,
         "overlaps": overlaps,
+        "resembles": resembles,
         "similar_dismissed": bool(
             origin == "capture" and similar_dismissed(cand, decisions) is not None
         ),
@@ -741,9 +928,22 @@ async def ws_review_list(
     # every row: each row's run count needs it, and a per-row read would re-copy
     # the store up to MAX_LIST_ROWS times (review round 4, #2).
     records = review_actions.dismissal_records(hub)
+    # MRG-08 (D-06, D-13): the hint pool is built once per request, after the
+    # MAX_LIST_ROWS cut, and threaded into every row. One DEBUG line reports the
+    # request's own cost for the beta (counts and milliseconds only, never a name
+    # or a figure; T-20-04 convention).
+    started = time.perf_counter()
+    pool = _build_hint_pool(hub)
     rows = [
-        candidate_row(hub, cand, decisions, records) for cand in visible[:MAX_LIST_ROWS]
+        candidate_row(hub, cand, decisions, records, hint_pool=pool)
+        for cand in visible[:MAX_LIST_ROWS]
     ]
+    _LOGGER.debug(
+        "review/list: %d rows, %d hint devices, %.1f ms",
+        len(rows),
+        len(pool.devices),
+        (time.perf_counter() - started) * 1000.0,
+    )
     devices = hub.devices
     # S26 (D-09, D-10): every CONFIRMED SWITCHED device is a merge target, in the
     # server's name order (``confirmed_entries``); a program device is absent
@@ -2298,6 +2498,112 @@ async def ws_share_upload_schedule(
     await _run_share(hass, connection, msg, action)
 
 
+@admin_command({vol.Required("type"): "powerguesser/learning/start"})
+async def ws_learning_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a learning run through the shared gate and answer the live state (TRAIN-01).
+
+    The schema accepts no field besides ``type``, so a start can never carry a
+    consent value (D-12); the handler only calls ``async_request_run("panel")``, the
+    same gate the button, the service and the schedule use (D-20). A refused start
+    answers ``{ok: false, refused: {code, details}}`` from the closed LEARN_CODES set.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await hub.learning.async_request_run("panel")
+        return {"state": learning_state_view(hub)}
+
+    await _run_learning(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/learning/state"})
+async def ws_learning_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the Training tab's memory-only read model (D-05).
+
+    No executor job, no Store read and no write: the month figures come from the
+    supervisor's non-mutating read.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"state": learning_state_view(hub)}
+
+    await _run_learning(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/learning/history"})
+async def ws_learning_history(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the last finished runs, newest first (TRAIN-06)."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"runs": learning_history_view(hub)}
+
+    await _run_learning(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/learning/cancel"})
+async def ws_learning_cancel(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Cancel a learning run and answer once the job slot is free (TRAIN-04, D-04, D-37).
+
+    The schema accepts no field besides ``type`` (D-12). The answer is built from
+    ``async_cancel_run``'s CancelAnswer: ``cancelled`` is true once the run has ended and
+    the slot is free, ``requested`` is true when an armed cancel waits for a still-pending
+    start (D-37), and both are false when there was nothing to cancel (no run, a refused
+    start or another job holding the slot). The handler only calls the supervisor's own
+    cancel; it never calls ``async_stop`` and never sets ``_stopped`` (D-09). A refused
+    start answers ``{ok: false, refused}`` from the closed LEARN_CODES set through
+    ``_run_learning``.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        answer = await hub.learning.async_cancel_run()
+        return {
+            "cancelled": answer == "cancelled",
+            "requested": answer == "requested",
+            "state": learning_state_view(hub),
+        }
+
+    await _run_learning(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/validation/run"})
+async def ws_validation_run(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a validation run from the panel (TRAIN-08, D-25).
+
+    The schema accepts no field besides ``type`` (T-20-24). The action refuses
+    ``already_running`` synchronously before answering (like
+    ``async_start_exclusive_stage``): while any job holds the shared slot or the
+    supervisor is stopped the slot lease is refused, so repeated presses cannot
+    stack worker jobs (T-20-25). Otherwise it starts ``async_run_validation`` as a
+    background task and answers the live state at once through ``_run_learning``
+    (whose ``already_running`` is in LEARN_CODES); it never awaits the worker.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await hub.validation.async_start_run()
+        return {"state": learning_state_view(hub)}
+
+    await _run_learning(hass, connection, msg, action)
+
+
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register every ``powerguesser/*`` command.
@@ -2346,6 +2652,11 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_share_upload_now)
     websocket_api.async_register_command(hass, ws_share_upload_revoke)
     websocket_api.async_register_command(hass, ws_share_upload_schedule)
+    websocket_api.async_register_command(hass, ws_learning_start)
+    websocket_api.async_register_command(hass, ws_learning_state)
+    websocket_api.async_register_command(hass, ws_learning_history)
+    websocket_api.async_register_command(hass, ws_learning_cancel)
+    websocket_api.async_register_command(hass, ws_validation_run)
 
 
 async def async_setup_panel(hass: HomeAssistant, entry: Any) -> None:

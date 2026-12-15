@@ -46,6 +46,7 @@ from custom_components.powerguesser.const import (
     DEFAULT_UPLOAD_ENDPOINT,
     DISMISSALS_STORE_KEY,
     DOMAIN,
+    RUN_HISTORY_STORE_KEY,
     SHARE_UPLOAD_STORE_KEY,
 )
 from custom_components.powerguesser.engine.capture.config import DEFAULT_CONFIG
@@ -54,10 +55,11 @@ from tests.conftest import async_set_power
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "upgrade"
 
-# The six stored shapes: the four older releases, 0.4.0 (the first tag with the
-# device-proposal surface, research Pattern 7) and 0.5.0 (the first tag with the
-# occurrence-dismissal Store).
-TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1", "0.4.0", "0.5.0"]
+# The seven stored shapes: the four older releases, 0.4.0 (the first tag with the
+# device-proposal surface, research Pattern 7), 0.5.0 (the first tag with the
+# occurrence-dismissal Store) and 0.6.1 (the first fixture to record non-default
+# entry options and a share consent, Phase 21 D-17).
+TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1", "0.4.0", "0.5.0", "0.6.1"]
 # The four older folders, produced by one generator file.
 OLDER_TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1"]
 
@@ -69,6 +71,7 @@ COMMITS = {
     "0.3.1": "fbce4a28d06c98dd56f1bec7bc64eee17ebbf3c9",
     "0.4.0": "1e89052fdbe45d25897e9d31bd0999d818589374",
     "0.5.0": "4dbb67c6511c3dfbca5e9e2a43b6054112ebe1ba",
+    "0.6.1": "6fd64135fba7933cb1a7ec16878e12697a20bf42",
 }
 
 # The SHA-256 the four older fixtures recorded for the generator that produced
@@ -83,15 +86,17 @@ _FIXTURE_GENERATOR_SHA256 = (
 )
 # 0.4.0 was produced by the current generator, which added the proposal step, so
 # it records its own hash; 0.5.0 was produced after the guarded dismissal step
-# (7c) was added, so it records a third.
+# (7c) was added, so it records a third; 0.6.1 was produced after the guarded
+# consent/options step (7d) was added, so it records a fourth.
 _FIXTURE_GENERATOR_SHA256_BY_TAG = {
     **{tag: _FIXTURE_GENERATOR_SHA256 for tag in OLDER_TAGS},
     "0.4.0": "7bde57f14fda545a405a7ac9d828c02af80b415f1ff7c496bc62143e0f21edd2",
     "0.5.0": "95b99ddefa19a9fb5a897e464d953ab8c4c1afcf84ba894d8e91716b0d94812c",
+    "0.6.1": "c2c3f5221f4ca175bf6767b09b7c5f9cfb1fdbfdbfe28afd837c0181b9236bbb",
 }
 
 # Tags whose released code writes evidence (0.2.0 has none).
-EVIDENCE_TAGS = ("0.2.2", "0.2.3", "0.3.1", "0.4.0", "0.5.0")
+EVIDENCE_TAGS = ("0.2.2", "0.2.3", "0.3.1", "0.4.0", "0.5.0", "0.6.1")
 
 # Recorded key paths this tree adds to a store, per tag (D-10 additive keys).
 # The captures store, the two capture keys of the learning store and the
@@ -122,6 +127,9 @@ ADDED_KEYS: dict[str, set[tuple[str, ...]]] = {
     # Any key this tree adds beyond the three device paths below is named here
     # with its phase, and only when the recorded store lacks it.
     "0.5.0": set(),
+    # 0.6.1 already writes every store this tree keeps, including the Phase 17
+    # share_upload Store; the device paths are the same three as 0.5.0.
+    "0.6.1": set(),
 }
 
 GRID_S = 30
@@ -303,6 +311,14 @@ SWEEP_FIELDS = (
     "holdout_window_ms",
 )
 
+
+def _keyed_by(
+    records: list[dict[str, Any]], key: str
+) -> dict[str, dict[str, Any]]:
+    """A list of store records as a mapping keyed by one id field (D-17)."""
+    return {str(rec[key]): rec for rec in records}
+
+
 _OPEN_INDEX: dict[str, int | None] = {}
 
 
@@ -477,19 +493,19 @@ async def test_old_data_loads_unchanged(
 
 
 # --------------------------------------------------------------------------
-# the four shapes are the four the research names, and each one is the shape
+# the seven shapes are the seven the research names, and each one is the shape
 # its own tag wrote (so a fixture from the wrong code cannot pass)
 # --------------------------------------------------------------------------
 
 
-def test_fixture_folders_are_the_six_shapes() -> None:
-    """The committed folders are exactly the six stored shapes."""
+def test_fixture_folders_are_the_seven_shapes() -> None:
+    """The committed folders are exactly the seven stored shapes."""
     folders = sorted(
         p.name
         for p in FIXTURE_ROOT.iterdir()
         if p.is_dir() and p.name != "__pycache__"
     )
-    assert len(folders) == 6
+    assert len(folders) == 7
     assert folders == sorted(TAGS)
 
 
@@ -497,14 +513,18 @@ def test_fixtures_share_one_generator() -> None:
     """The four older fixtures record one generator SHA-256 (one generator made
     them); 0.4.0 records its own, because the current generator added the
     pending-proposal step that produced it; 0.5.0 records a third, because the
-    generator then gained the guarded dismissal step. The three differ."""
+    generator then gained the guarded dismissal step; 0.6.1 records a fourth,
+    because the generator then gained the guarded consent/options step. The four
+    differ."""
     older = {_load(tag, "meta.json")["generator_sha256"] for tag in OLDER_TAGS}
     assert older == {_FIXTURE_GENERATOR_SHA256}
     zero_four = _load("0.4.0", "meta.json")["generator_sha256"]
     assert zero_four == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.4.0"]
     zero_five = _load("0.5.0", "meta.json")["generator_sha256"]
     assert zero_five == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.5.0"]
-    assert len({_FIXTURE_GENERATOR_SHA256, zero_four, zero_five}) == 3
+    zero_six_one = _load("0.6.1", "meta.json")["generator_sha256"]
+    assert zero_six_one == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.6.1"]
+    assert len({_FIXTURE_GENERATOR_SHA256, zero_four, zero_five, zero_six_one}) == 4
 
 
 def test_fixture_shapes_are_what_the_tag_wrote() -> None:
@@ -512,7 +532,9 @@ def test_fixture_shapes_are_what_the_tag_wrote() -> None:
     no captures store; 0.2.3 and 0.3.1 have a captures store; 0.4.0 has a
     captures store, evidence v2, no dismissal store and one pending proposal;
     0.5.0 has a captures store, evidence v2, a dismissals store holding exactly
-    the one tombstone "fixture-dismissal" and one pending proposal."""
+    the one tombstone "fixture-dismissal" and one pending proposal; 0.6.1 has all
+    of 0.5.0's shapes plus a share_upload Store holding a consent and non-empty
+    entry options (Phase 21 D-17)."""
     for tag in TAGS:
         stores = _load(tag, "stores.json")
         candidates = stores[CANDIDATES_STORE_KEY]["data"]["candidates"]
@@ -548,6 +570,25 @@ def test_fixture_shapes_are_what_the_tag_wrote() -> None:
                 if rec.get("pending_proposal")
             ]
             assert len(pending) == 1, tag
+        elif tag == "0.6.1":
+            assert all(c["evidence"]["v"] == 2 for c in candidates), tag
+            assert CAPTURES_STORE_KEY in stores, tag
+            assert DISMISSALS_STORE_KEY in stores, tag
+            dismissals = stores[DISMISSALS_STORE_KEY]["data"]["dismissals"]
+            assert [d["id"] for d in dismissals] == ["fixture-dismissal"], tag
+            device_records = stores["powerguesser.devices"]["data"]["devices"]
+            pending = [
+                rec
+                for rec in device_records.values()
+                if rec.get("pending_proposal")
+            ]
+            assert len(pending) == 1, tag
+            # Phase 21 D-17: the first fixture with a share consent and settings.
+            assert SHARE_UPLOAD_STORE_KEY in stores, tag
+            consent = stores[SHARE_UPLOAD_STORE_KEY]["data"]["consent"]
+            assert consent is not None, tag
+            assert consent["donor_id"], tag
+            assert _load(tag, "entry.json")["options"], tag
         else:
             assert all(c["evidence"]["v"] == 1 for c in candidates), tag
             assert CAPTURES_STORE_KEY in stores, tag
@@ -912,6 +953,31 @@ async def test_backfill_store_absent_after_upgrade(
         assert backfill.record_view(uuid) is None
 
 
+@pytest.mark.parametrize("tag", TAGS)
+async def test_learning_runs_store_absent_after_upgrade(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    tag: str,
+) -> None:
+    """No recorded release wrote a learning-runs Store, and loading writes none (D-35).
+
+    The new history is not seeded from the old single ``last_attempt`` on upgrade, so
+    it starts empty on every recorded tag.
+    """
+    assert RUN_HISTORY_STORE_KEY not in _load(tag, "stores.json")
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    store = hass_storage.get(RUN_HISTORY_STORE_KEY)
+    assert not (store or {}).get("data", {}).get("runs"), store
+    await _force_saves(hass, entry)
+    store = hass_storage.get(RUN_HISTORY_STORE_KEY)
+    assert not (store or {}).get("data", {}).get("runs"), store
+
+
 # --------------------------------------------------------------------------
 # (4b) the Phase 17 sharing settings start safe on every recorded tag (SC2)
 # --------------------------------------------------------------------------
@@ -929,23 +995,32 @@ async def test_share_defaults_after_upgrade(
     inprocess_worker: None,
     tag: str,
 ) -> None:
-    """Over every recorded tag's data sharing is off, no consent or back-fill
-    record exists, the options are unchanged and no upload request is made.
+    """Over every recorded tag's data the sharing state is what that tag wrote,
+    the options are unchanged and no upload request is made.
 
-    No recorded release wrote a share_upload Store. The share and back-fill state
-    are read only through the panel's websocket commands. After eight days of time
-    the upload endpoint is still unvisited: it is the only mock registered, and
-    the mock records only a request that matched a registered one, so a zero count
-    means exactly zero requests to it.
+    Every tag up to 0.5.0 wrote no share_upload Store; 0.6.1 is the first whose
+    generator recorded a consent against non-default options (Phase 21 D-17), so
+    HEAD reads that consent back field for field with no renewal. The share and
+    back-fill state are read only through the panel's websocket commands. After
+    eight days of time the upload endpoint is still unvisited: it is the only mock
+    registered, and the mock records only a request that matched a registered one,
+    so a zero count means exactly zero requests to it.
     """
     stores = _load(tag, "stores.json")
-    assert SHARE_UPLOAD_STORE_KEY not in stores
     recorded_options = _load(tag, "entry.json")["options"]
     recorded_devices = stores["powerguesser.devices"]["data"]["devices"]
     confirmed = [
         uuid for uuid, rec in recorded_devices.items() if rec.get("status") == "confirmed"
     ]
     assert confirmed, tag
+
+    recorded_consent = None
+    if tag == "0.6.1":
+        recorded_consent = stores[SHARE_UPLOAD_STORE_KEY]["data"]["consent"]
+        assert recorded_consent is not None, tag
+        assert recorded_options, tag
+    else:
+        assert SHARE_UPLOAD_STORE_KEY not in stores, tag
 
     aioclient_mock.post(DEFAULT_UPLOAD_ENDPOINT, status=204)
 
@@ -956,19 +1031,40 @@ async def test_share_defaults_after_upgrade(
         hass, hass_storage, energy_manager, std_prefs, freezer, tag
     )
 
-    # The options are what the tag recorded; the sharing options are not added.
+    # The options are what the tag recorded; the share keys are what it wrote.
     assert dict(entry.options) == recorded_options
-    assert CONF_SHARE_WINDOW not in entry.options
-    assert CONF_SHARE_ENDPOINT not in entry.options
+    if tag == "0.6.1":
+        assert entry.options[CONF_SHARE_WINDOW] is True
+        assert CONF_SHARE_ENDPOINT not in entry.options
+    else:
+        assert CONF_SHARE_WINDOW not in entry.options
+        assert CONF_SHARE_ENDPOINT not in entry.options
 
-    # Sharing is off: no consent, no status, so no next upload either.
+    # The share state is what the tag recorded: no consent up to 0.5.0, and the
+    # 0.6.1 consent read back unchanged, with no renewal and so no upload.
     share = await _ws_send(ws, {"type": "powerguesser/share/state"})
     assert share["success"], share
     assert share["result"]["ok"] is True, share
     upload = share["result"]["state"]["upload"]
-    assert upload["consent"] is None
-    assert upload["status"] is None
-    assert upload["renewal"] == []
+    if tag == "0.6.1":
+        # The consent HEAD reads is the recorded one: the view carries its
+        # derived fields, and the stored record is compared field for field below.
+        consent_view = upload["consent"]
+        assert consent_view is not None, upload
+        assert consent_view["id8"] == recorded_consent["donor_id"][:8]
+        assert consent_view["scope_window"] == recorded_consent["scope_window"]
+        assert consent_view["schedule"] == recorded_consent["schedule_allowed"]
+        assert consent_view["given_at_ms"] == _iso_to_ms(recorded_consent["given_at"])
+        # The recorded status is blank; it loads as a present, empty status.
+        status_view = upload["status"]
+        assert status_view is not None, upload
+        assert status_view["last_outcome"] is None
+        assert status_view["failures"] == 0
+        assert upload["renewal"] == []
+    else:
+        assert upload["consent"] is None
+        assert upload["status"] is None
+        assert upload["renewal"] == []
 
     # No back-fill record: the device detail answers an empty block, and the
     # state command answers conflict for a device with no job, preview or record.
@@ -982,15 +1078,153 @@ async def test_share_defaults_after_upgrade(
         assert state["success"] is False, state
         assert state["error"]["code"] == "conflict"
 
-    # Eight days of time make no upload request, and nothing is stored for it.
+    # Eight days of time make no upload request, and the share Store is unchanged.
     freezer.tick(timedelta(days=8))
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert aioclient_mock.call_count == 0
 
     await _force_saves(hass, entry)
-    assert SHARE_UPLOAD_STORE_KEY not in hass_storage
+    if tag == "0.6.1":
+        # The recorded consent and status are still the stored ones, field for field.
+        assert (
+            hass_storage[SHARE_UPLOAD_STORE_KEY]["data"]
+            == stores[SHARE_UPLOAD_STORE_KEY]["data"]
+        )
+    else:
+        assert SHARE_UPLOAD_STORE_KEY not in hass_storage
     assert aioclient_mock.call_count == 0
+
+
+# --------------------------------------------------------------------------
+# (4c) the 0.6.1 upgrade proves every setting and every store record survives,
+# keyed by id (Phase 21 D-17, REL-03 adjacency / empty / ordering)
+# --------------------------------------------------------------------------
+
+OPTION_TAG = "0.6.1"
+
+
+async def test_061_upgrade_keeps_every_option(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """Every option key the 0.6.1 code recorded is present on this tree with an
+    equal value, and no recorded key is dropped (D-17: every setting unchanged)."""
+    recorded_options = _load(OPTION_TAG, "entry.json")["options"]
+    assert recorded_options, "the 0.6.1 fixture records non-default options"
+
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, OPTION_TAG
+    )
+
+    missing = sorted(set(recorded_options) - set(entry.options))
+    assert not missing, f"options dropped by the upgrade: {missing}"
+    for key, value in recorded_options.items():
+        assert entry.options[key] == value, (key, value, entry.options[key])
+
+    # A forced save must not rewrite any of them either.
+    await _force_saves(hass, entry)
+    for key, value in recorded_options.items():
+        assert entry.options[key] == value, (key, value)
+
+
+async def test_061_store_records_survive_keyed_by_id(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """Candidates (by signature_id), device records (by uuid), captures (by
+    capture id) and dismissals (by their id) compare equal as id-keyed mappings
+    before and after setup, independent of storage order, and every store's
+    version and minor_version are unchanged (D-17)."""
+    tag = OPTION_TAG
+    recorded = _load(tag, "stores.json")
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    await _force_saves(hass, entry)
+    now = {
+        key: value
+        for key, value in hass_storage.items()
+        if key.startswith("powerguesser.")
+    }
+
+    # Every recorded store keeps its version and minor_version.
+    for key, store in recorded.items():
+        assert now[key]["version"] == store["version"], key
+        assert now[key]["minor_version"] == store["minor_version"], key
+
+    # Candidates, keyed by signature_id (the evidence block is recomputed, D-10).
+    rec_cands = _keyed_by(
+        recorded[CANDIDATES_STORE_KEY]["data"]["candidates"], "signature_id"
+    )
+    now_cands = _keyed_by(
+        now[CANDIDATES_STORE_KEY]["data"]["candidates"], "signature_id"
+    )
+    assert set(now_cands) == set(rec_cands)
+    for sig, rec in rec_cands.items():
+        for key, value in rec.items():
+            if key == "evidence":
+                continue
+            assert now_cands[sig][key] == value, (sig, key)
+
+    # Devices, keyed by uuid. The upgrade adds pending_merge, category_override
+    # and per-version merge where the recorded record lacks them (Plans 14-01,
+    # 16-09); every other recorded field is unchanged.
+    rec_devs = recorded["powerguesser.devices"]["data"]["devices"]
+    now_devs = now["powerguesser.devices"]["data"]["devices"]
+    assert set(now_devs) == set(rec_devs)
+    device_additions = _expected_device_additions(tag)
+    for uuid, rec in rec_devs.items():
+        base = ("powerguesser.devices", "data", "devices", str(uuid))
+        for key, value in rec.items():
+            if key == "versions":
+                for i, version in enumerate(value):
+                    for vkey, vvalue in version.items():
+                        vpath = base + ("versions", str(i), vkey)
+                        if vpath in device_additions:
+                            continue
+                        assert now_devs[uuid]["versions"][i][vkey] == vvalue, vpath
+                continue
+            if base + (key,) in device_additions:
+                continue
+            assert now_devs[uuid][key] == value, base + (key,)
+
+    # Captures, keyed by capture_id (the capture open at the restart is swept by
+    # exactly SWEEP_FIELDS, 08 D-08).
+    open_index = _open_capture_index(tag)
+    open_id = (
+        None
+        if open_index is None
+        else recorded[CAPTURES_STORE_KEY]["data"]["captures"][open_index]["capture_id"]
+    )
+    rec_caps = _keyed_by(
+        recorded[CAPTURES_STORE_KEY]["data"]["captures"], "capture_id"
+    )
+    now_caps = _keyed_by(now[CAPTURES_STORE_KEY]["data"]["captures"], "capture_id")
+    assert set(now_caps) == set(rec_caps)
+    for cid, rec in rec_caps.items():
+        for key, value in rec.items():
+            if cid == open_id and key in SWEEP_FIELDS:
+                continue
+            assert now_caps[cid][key] == value, (cid, key)
+
+    # Dismissals, keyed by their id.
+    rec_dis = _keyed_by(
+        recorded[DISMISSALS_STORE_KEY]["data"]["dismissals"], "id"
+    )
+    now_dis = _keyed_by(now[DISMISSALS_STORE_KEY]["data"]["dismissals"], "id")
+    assert now_dis == rec_dis
+
+    # The learning run history started empty (Phase 20 D-35): no other store is
+    # emptied, and this one is absent.
+    assert RUN_HISTORY_STORE_KEY not in recorded
+    assert not (now.get(RUN_HISTORY_STORE_KEY) or {}).get("data", {}).get("runs")
 
 
 # --------------------------------------------------------------------------

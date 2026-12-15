@@ -844,6 +844,9 @@
     "insufficient_data": {
       "message": "Learning needs at least 7 days of usable history; about {days_remaining} more days are needed."
     },
+    "cap_reached": {
+      "message": "The monthly PowerGuesser token or cost limit is already reached; learning can start again next month or after the limit is raised in the options."
+    },
     "preview_unavailable": {
       "message": "The preview cannot be built yet: {reason}."
     },

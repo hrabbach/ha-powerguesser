@@ -292,6 +292,73 @@ export function formatBytes(
  *
  *  The step is never ``n/a`` glued to a unit: a missing value returns null so
  *  the view prints `common.na` alone (the options flow prints a bare ``n/a``). */
+/** An elapsed time as ``m:ss`` below an hour, ``h:mm:ss`` from it (UI-SPEC S58).
+ *
+ *  Language-neutral and zero-padded, so a run's elapsed figure reads the same in
+ *  both languages. A null, undefined or non-finite input returns null (the view
+ *  prints `common.na`); a negative value (a clock skew) is clamped to 0 so it
+ *  never prints a negative time. The browser time zone is never read. */
+export function formatElapsed(
+  seconds: number | null | undefined,
+): string | null {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return null;
+  }
+  const total = Math.max(0, Math.floor(Number(seconds)));
+  const secs = String(total % 60).padStart(2, "0");
+  const mins = Math.floor(total / 60) % 60;
+  const hours = Math.floor(total / 3600);
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${secs}`;
+  }
+  return `${mins}:${secs}`;
+}
+
+/** A token or candidate count, grouped by the language (UI-SPEC S58; D-22).
+ *
+ *  An integer through `Intl.NumberFormat(lang, { maximumFractionDigits: 0 })`
+ *  with the locale's default grouping, so en reads ``12,340`` and de ``12.340``;
+ *  below 1000 it is plain digits. A null, undefined or non-finite input returns
+ *  null (the view prints `common.na`, never 0). The browser time zone is never
+ *  read. */
+export function formatCount(
+  lang: Lang,
+  n: number | null | undefined,
+): string | null {
+  if (n === null || n === undefined || !Number.isFinite(n)) {
+    return null;
+  }
+  return new Intl.NumberFormat(lang, { maximumFractionDigits: 0 }).format(
+    Number(n),
+  );
+}
+
+/** A cost as a bare number with the locale's decimal mark (UI-SPEC S58; D-22).
+ *
+ *  2 to 4 fraction digits, no grouping, no currency symbol and no unit: the
+ *  user's own price unit is stated by the header aria-label and the cell titles.
+ *  A null, undefined or non-finite input prints U+2014 ``—`` (the "cost is
+ *  unset" mark); a negative zero is normalised to ``0.00``. The browser time
+ *  zone is never read.
+ *
+ *  `Intl.NumberFormat` rounds half-expand here while the month-cost sensor
+ *  rounds Python half-even at 4 decimals, so the two can differ by 0.0001 only
+ *  at an exact binary half-way value — display only, never the stored figure. */
+export function formatCost(
+  lang: Lang,
+  value: number | null | undefined,
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return "\u2014";
+  }
+  const number = Number(value);
+  return new Intl.NumberFormat(lang, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+    useGrouping: false,
+  }).format(number === 0 ? 0 : number);
+}
+
 export function formatStep(stepW: number | null | undefined): string | null {
   if (stepW === null || stepW === undefined) {
     return null;

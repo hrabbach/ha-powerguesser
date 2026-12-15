@@ -17,11 +17,12 @@ is read after the run returns.
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.storage import Store
 import homeassistant.util.dt as dt_util
 
@@ -49,6 +50,12 @@ from .engine.validation.drift import (
 from .learning import LearningStageError
 from .review_store import resolve_session_target
 
+_LOGGER = logging.getLogger(__name__)
+
+# Phase 20 (TRAIN-08, D-24, T-20-26): the closed set of panel-validation failure
+# codes. Never exception text, only one of these two.
+_VALIDATION_FAILURE_CODES = ("validation_failed", "already_running")
+
 
 class ValidationManager:
     """Owns the shadow and validation Stores and drives the validate stage."""
@@ -73,6 +80,17 @@ class ValidationManager:
         # within one shadow set (D-17).
         self._history: dict[str, list[dict[str, Any]]] = {}
         self._holdout_drift: dict[str, dict[str, Any]] = {}
+        # Phase 20 (TRAIN-08, D-25, D-34): a panel-started run is tracked here so
+        # /validation/run can refuse a second press synchronously; last_failure is
+        # the in-memory {code, at_ms} of the last failed panel run, from the closed
+        # set _VALIDATION_FAILURE_CODES (never exception text, T-20-26). Both are
+        # memory only and lost on a reload.
+        self._panel_running = False
+        self.last_failure: dict[str, Any] | None = None
+
+    def is_running(self) -> bool:
+        """True while a panel-started validation run is in flight (D-25)."""
+        return self._panel_running
 
     @property
     def shadow_set(self) -> dict[str, Any] | None:
@@ -190,8 +208,96 @@ class ValidationManager:
             return "event_types_changed"
         return None
 
+    async def async_start_run(self) -> None:
+        """Start a panel validation run as a background task (TRAIN-08, D-25).
+
+        It refuses already_running while a panel run is in flight, then claims the
+        shared slot lease (which refuses already_running while any job holds the
+        slot or the supervisor is stopped), sets ``_panel_running`` and creates ONE
+        background task. The claim and the task creation are one atomic step: if
+        ``async_create_background_task`` raises (the entry is not LOADED, there is
+        no running loop), the lease is released and ``_panel_running`` cleared
+        before the error propagates, so nothing is left wedged and a later Start,
+        panel validation or exclusive stage is never refused already_running until
+        a reload (WR-01). It never awaits the worker.
+        """
+        if self._panel_running:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="already_running"
+            )
+        lease = self.hub.learning.async_claim_slot_lease()
+        self._panel_running = True
+        # The coroutine is built here, into a local: if
+        # ``async_create_background_task`` raises (the entry is not LOADED, no
+        # running loop) the coroutine was never scheduled, awaited or closed and
+        # Python warns "coroutine ... was never awaited" when it is collected, so
+        # the handler below closes it explicitly (review OpenCode LOW).
+        coro = self._async_panel_run(lease)
+        try:
+            # ``async_create_background_task`` may start the coroutine eagerly, so
+            # ``_panel_running`` is set first: a run that finishes inside this call
+            # clears it itself, and an ordering that set it only afterwards would
+            # leave it stuck True.
+            self.entry.async_create_background_task(
+                self.hass,
+                coro,
+                "powerguesser_validation_panel",
+            )
+        except BaseException:
+            # The claim is a fallible step: if creating the task raises (the entry
+            # is not LOADED, no running loop), release the lease and clear the flag
+            # so no path leaves the shared slot wedged — otherwise every later
+            # Start, panel validation and exclusive stage would answer
+            # already_running until a reload (WR-01). The coroutine the failed call
+            # never scheduled is closed, so it is not collected un-awaited.
+            self._panel_running = False
+            coro.close()
+            await self.hub.learning.async_release_slot_lease(lease)
+            raise
+
+    async def _async_panel_run(self, lease: object) -> None:
+        """Run a panel validation, record its failure in memory and release the lease.
+
+        The lease is released in the ``finally`` on EVERY exit — success, a worker
+        failure in either the validate or the validate_sessions stage, any other
+        exception, and an unload that cancels the run (T-20-36). The failure is
+        recorded and ``_panel_running`` cleared before the lease is released, so a
+        reader never sees the run gone without its ``last_failure`` (review OpenCode
+        L203@45c1e89). The code is clamped to the closed set (T-20-26): only
+        already_running is kept, anything else is validation_failed.
+        """
+        try:
+            await self.async_run_validation(trigger="panel", lease=lease)
+        except ServiceValidationError as err:
+            self.last_failure = {
+                "code": (
+                    "already_running"
+                    if getattr(err, "translation_key", None) == "already_running"
+                    else "validation_failed"
+                ),
+                "at_ms": int(round(dt_util.utcnow().timestamp() * 1000)),
+            }
+        except Exception:  # noqa: BLE001 - anything else is a validation failure
+            _LOGGER.exception("Panel validation run failed")
+            self.last_failure = {
+                "code": "validation_failed",
+                "at_ms": int(round(dt_util.utcnow().timestamp() * 1000)),
+            }
+        else:
+            self.last_failure = None
+        finally:
+            # Clear the running flag before the lease is released, so the run's
+            # last_failure is visible the instant the state stops reporting it and
+            # the queued follow-ups start only after.
+            self._panel_running = False
+            await self.hub.learning.async_release_slot_lease(lease)
+
     async def async_run_validation(
-        self, trigger: str = "service", *, synthetic_overlap: bool = False
+        self,
+        trigger: str = "service",
+        *,
+        synthetic_overlap: bool = False,
+        lease: object | None = None,
     ) -> dict[str, Any]:
         """Replay the stored shadow set over the holdout block and return the report.
 
@@ -222,7 +328,7 @@ class ValidationManager:
             # Only when device-target sessions exist does this branch run the
             # validate_sessions stage alone (no shadow, no validate) and attach
             # its sessions to the still-refused report.
-            await self._maybe_validate_sessions(stage_dir, report)
+            await self._maybe_validate_sessions(stage_dir, report, lease=lease)
             self._report = report
             # A refusal, including this one, clears every class result: a
             # no-shadow-set report never validates a class (T-05-11). The
@@ -261,7 +367,9 @@ class ValidationManager:
 
         job_path = await self.hass.async_add_executor_job(_prepare_job)
         try:
-            await self.hub.learning.async_run_exclusive_stage("validate", job_path)
+            await self.hub.learning.async_run_exclusive_stage(
+                "validate", job_path, lease=lease
+            )
         except LearningStageError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -278,7 +386,7 @@ class ValidationManager:
         # Plan 06-09 (REV-04, D-13): run the session validation stage and attach
         # its separate sessions list, on an ok and a refused report alike. No
         # device-target session leaves the report byte-identical.
-        await self._maybe_validate_sessions(stage_dir, report)
+        await self._maybe_validate_sessions(stage_dir, report, lease=lease)
         # Plan 05-06 (D-15, D-23): after an ok report, upsert every figure-
         # bearing plug error and every numeric class median into the holdout
         # history under the run's shadow set, evaluate the D-15 rule and
@@ -377,7 +485,7 @@ class ValidationManager:
         return out
 
     async def _maybe_validate_sessions(
-        self, stage_dir: Path, report: dict[str, Any]
+        self, stage_dir: Path, report: dict[str, Any], *, lease: object | None = None
     ) -> None:
         """Run the validate_sessions stage when device-target sessions exist.
 
@@ -429,7 +537,7 @@ class ValidationManager:
             return
         try:
             await self.hub.learning.async_run_exclusive_stage(
-                "validate_sessions", job_path
+                "validate_sessions", job_path, lease=lease
             )
         except LearningStageError as err:
             raise HomeAssistantError(

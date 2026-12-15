@@ -48,6 +48,14 @@ const CAPTURE_TARGET = readFileSync(
   new URL("../src/components/pg-capture-target.ts", import.meta.url),
   "utf8",
 );
+const CHIP = readFileSync(
+  new URL("../src/components/pg-chip.ts", import.meta.url),
+  "utf8",
+);
+const NOTICE = readFileSync(
+  new URL("../src/components/pg-notice.ts", import.meta.url),
+  "utf8",
+);
 
 /** The body of the block opened by `{` after `selector`, found by
  *  brace-counting to the matching `}`. Locating the brace by index (rather than
@@ -329,4 +337,70 @@ test("the tab strip is 48 px with 14/500 labels and a 4 px accent bar", () => {
     !TABS.includes("text-overflow: ellipsis"),
     "tab labels never ellipsize (S1 overflow)",
   );
+});
+
+// Phase 21 (S60, D-09): the chip and notice wrap hardening. A long German
+// combined chip must wrap inside its own border, and the detail's figures table
+// needs the notice's full text width. Both changes are additive: a one-line chip
+// stays 24 px and every shipped notice renders unchanged.
+test("pg-chip lets its label wrap inside the border without changing a one-line chip", () => {
+  const host = ruleBody(CHIP, ":host {");
+  assert.ok(hasDecl(host, "min-width: 0;"), "the host must be shrinkable (S60)");
+  assert.ok(hasDecl(host, "max-width: 100%;"), "the chip never exceeds the row");
+
+  const chip = ruleBody(CHIP, ".chip {");
+  assert.ok(
+    hasDecl(chip, "overflow-wrap: anywhere;"),
+    "an unbroken name breaks anywhere instead of overflowing",
+  );
+  assert.ok(hasDecl(chip, "text-align: start;"), "wrapped lines start at the inline start");
+
+  // The shipped geometry is unchanged: a one-line chip is still exactly 24 px.
+  assert.ok(hasDecl(chip, "min-height: 24px;"), "the 24 px height is unchanged");
+  assert.ok(hasDecl(chip, "padding: 0 8px;"), "the inline padding is unchanged");
+  assert.ok(hasDecl(chip, "border: 1px solid transparent;"), "the 1 px border is unchanged");
+  assert.ok(!chip.includes("padding-block"), "no vertical padding is added (S60)");
+  assert.ok(
+    hasDecl(ruleBody(CHIP, ".chip.preview"), "border-style: dashed;"),
+    "the preview variant is untouched",
+  );
+  assert.ok(
+    hasDecl(ruleBody(CHIP, ".chip.emphasis"), "border-color: var(--pg-accent);"),
+    "the emphasis variant is untouched",
+  );
+});
+
+test("the forced-colors chip border still targets the live .chip class", () => {
+  const block = ruleBody(CHIP, "@media (forced-colors: active)");
+  assert.ok(hasDecl(block, "border-color: CanvasText;"));
+  assert.ok(
+    /(^|[\s,])\.chip($|[\s,{])/.test(block),
+    "the forced-colors rule must list the live `.chip` class",
+  );
+});
+
+test("the chip text keeps the Label-strong line-height the wrapped glyphs rely on", () => {
+  // The chip is a `.pg-term` span; S60 wraps it with no vertical padding, so the
+  // glyphs stay inside the border only while that role's line-height is 1.5.
+  assert.ok(CHIP.includes("chip pg-term"), "the chip carries the .pg-term role");
+  assert.ok(
+    hasDecl(ruleBody(TOKENS, ".pg-term {"), "line-height: 1.5;"),
+    "the Label-strong role keeps line-height 1.5 (S60)",
+  );
+});
+
+test("pg-notice's text span takes the notice's free width, notice geometry unchanged", () => {
+  const span = ruleBody(NOTICE, ".notice > span");
+  assert.ok(hasDecl(span, "flex: 1 1 auto;"), "the text span fills the free width");
+  assert.ok(hasDecl(span, "min-width: 0;"), "slotted block content may shrink to fit");
+
+  // The shipped notice geometry is untouched, so existing notices look the same.
+  const notice = ruleBody(NOTICE, ".notice {");
+  assert.ok(hasDecl(notice, "padding: 16px;"), "the notice padding is unchanged");
+  assert.ok(hasDecl(notice, "gap: 12px;"), "the icon-to-text gap is unchanged");
+  assert.ok(
+    hasDecl(notice, "border-inline-start: 4px solid var(--pg-control-border);"),
+    "the notice bar is unchanged",
+  );
+  assert.ok(hasDecl(notice, "border-radius: 8px;"), "the notice radius is unchanged");
 });

@@ -15,8 +15,9 @@
 // registered, on zero combinations, or when the surface probed fewer cells than
 // it declares (with a 9-cell floor).
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { surfaces } from "./fixtures.ts";
@@ -24,7 +25,11 @@ import { startServer } from "./serve.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT_DIR = resolve(here, "../node_modules/.cache/audit");
-const SESSION = "pg11";
+/** Opt-in forced-colours pass (`--forced-colors`): a distinct gsd-browser
+ *  session would otherwise reuse a daemon bound to the default browser and
+ *  ignore `--cdp-url`. */
+const FORCED = process.argv.includes("--forced-colors");
+const SESSION = FORCED ? "pg11forced" : "pg11";
 const THEMES = ["light", "dark", "orange", "purple"];
 const LANGS = ["en", "de"];
 const WIDTHS = [
@@ -34,6 +39,122 @@ const WIDTHS = [
 const MIN_CELLS = 9; // global floor: every surface declares at least this many
 const MIN_LINES = 32;
 
+/** Opt-in forced-colours pass (`node frontend/dev/audit.mjs <surface>
+ *  --forced-colors`, D-09, matrix 118). gsd-browser offers no launch-flag option,
+ *  so the pass launches a Chrome with `--force-high-contrast` and drives it
+ *  through gsd-browser's `--cdp-url` attach; `matchMedia('(forced-colors:
+ *  active)').matches` is then true in the audited page (proven empirically). All
+ *  colours collapse to system colours, so one theme (light) per language at 320,
+ *  360 and 1280 px is enough. Every existing surface's default run is unchanged. */
+let chromeChild = null;
+/** The forced-colours browser's throwaway profile (`gsd-fc-*` under tmpdir()),
+ *  removed once the browser is killed. */
+let chromeProfile = null;
+const cdpArgs = [];
+
+/** The Chrome/Chromium binary for the forced-colours pass. */
+function resolveChrome() {
+  const candidates = [
+    process.env.GSD_FORCED_CHROME,
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter(Boolean);
+  for (const path of candidates) {
+    if (existsSync(path)) {
+      return path;
+    }
+  }
+  // The Playwright Chromium cache: chromium-<n>/chrome-<platform>/chrome[.exe].
+  const roots =
+    process.platform === "win32"
+      ? [join(process.env.LOCALAPPDATA ?? "", "ms-playwright")]
+      : process.platform === "darwin"
+        ? [join(process.env.HOME ?? "", "Library/Caches/ms-playwright")]
+        : [join(process.env.HOME ?? "", ".cache/ms-playwright")];
+  for (const root of roots) {
+    if (!existsSync(root)) {
+      continue;
+    }
+    for (const dir of readdirSync(root)) {
+      const bin =
+        process.platform === "win32"
+          ? join(root, dir, "chrome-win64", "chrome.exe")
+          : process.platform === "darwin"
+            ? join(root, dir, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium")
+            : join(root, dir, "chrome-linux", "chrome");
+      if (existsSync(bin)) {
+        return bin;
+      }
+    }
+  }
+  return null;
+}
+
+/** Launch the high-contrast Chrome and point every gsd-browser call at it.
+ *
+ *  The debugging port is Chrome's own choice (`--remote-debugging-port=0`, read
+ *  back from `DevToolsActivePort` in the fresh profile): a fixed 9222 could
+ *  attach to an unrelated browser that already holds it, while the new Chrome
+ *  fails to bind and the harness drives the wrong one (WR-01). A child that
+ *  errors or exits before the endpoint answers fails the run at once instead of
+ *  waiting out the whole poll. */
+async function startForcedBrowser() {
+  const chrome = resolveChrome();
+  if (chrome === null) {
+    throw new Error("forced-colors: no Chrome/Chromium found (set GSD_FORCED_CHROME)");
+  }
+  const profile = join(tmpdir(), `gsd-fc-${Date.now()}`);
+  chromeProfile = profile;
+  mkdirSync(profile, { recursive: true });
+  chromeChild = spawn(
+    chrome,
+    [
+      "--headless=new",
+      "--remote-debugging-port=0",
+      "--force-high-contrast",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-gpu",
+      `--user-data-dir=${profile}`,
+      "about:blank",
+    ],
+    { stdio: "ignore" },
+  );
+  let startupFailure = null;
+  chromeChild.once("error", (err) => {
+    startupFailure = `Chrome failed to start: ${err.message}`;
+  });
+  chromeChild.once("exit", (code, signal) => {
+    startupFailure = `Chrome exited before it was ready (code ${code}, signal ${signal})`;
+  });
+  const portFile = join(profile, "DevToolsActivePort");
+  for (let i = 0; i < 60; i += 1) {
+    if (startupFailure !== null) {
+      throw new Error(`forced-colors: ${startupFailure}`);
+    }
+    if (existsSync(portFile)) {
+      const port = Number(readFileSync(portFile, "utf8").split("\n")[0]);
+      if (Number.isInteger(port) && port > 0) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+          if (res.ok) {
+            cdpArgs.push("--cdp-url", `http://127.0.0.1:${port}`);
+            return;
+          }
+        } catch {
+          /* not up yet */
+        }
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error("forced-colors: the CDP endpoint never answered");
+}
+
 /** Run one gsd-browser command, resolving once its stdout parses as JSON.
  *
  * The CLI may keep a daemon alive after printing, so the child is killed as soon
@@ -42,7 +163,7 @@ function runBrowser(args, timeout = 120_000) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(
       "gsd-browser",
-      [...args, "--session", SESSION, "--no-narration-delay"],
+      [...args, "--session", SESSION, "--no-narration-delay", ...cdpArgs],
       { shell: process.platform === "win32" },
     );
     let stdout = "";
@@ -121,8 +242,17 @@ const declaredCells = new Set(
 ).size;
 const minCells = Math.max(MIN_CELLS, declaredCells);
 // A surface may declare its own widths (the merge surface's 360 / 768 / 1280 px);
-// every other surface keeps the default two.
-const surfaceWidths = surfaces[surface].widths ?? WIDTHS;
+// every other surface keeps the default two. The forced-colours pass collapses
+// every theme to system colours, so it runs one theme (light) at 320, 360 and
+// 1280 px per language, whatever the surface declares.
+const surfaceWidths = FORCED
+  ? [
+      [320, 640],
+      [360, 740],
+      [1280, 900],
+    ]
+  : (surfaces[surface].widths ?? WIDTHS);
+const themes = FORCED ? ["light"] : THEMES;
 
 let failures = 0;
 let lines = 0;
@@ -130,11 +260,24 @@ let combinations = 0;
 const cells = new Set();
 
 try {
-  for (const theme of THEMES) {
+  if (FORCED) {
+    await startForcedBrowser();
+    // Prove the emulation rather than assume it (the plan's owner rule): if the
+    // emulation did not take, every `forced`-gated check (matrix 118 and the
+    // hint-button border pass) would be skipped and the pass would still exit 0.
+    // Fail loudly instead of narrating the media query.
+    const probe = await runBrowser(["eval", "matchMedia('(forced-colors:active)').matches"]);
+    if (probe !== true) {
+      throw new Error(
+        `forced-colors: the emulation is not active (matchMedia = ${JSON.stringify(probe)})`,
+      );
+    }
+  }
+  for (const theme of themes) {
     for (const lang of LANGS) {
       for (const [width, height] of surfaceWidths) {
         combinations += 1;
-        const combo = `${theme}/${lang}/${width}`;
+        const combo = FORCED ? `forced/${lang}/${width}` : `${theme}/${lang}/${width}`;
         // One `cfg` parameter keeps the URL free of `&` (a cmd.exe separator on
         // the Windows shell shim gsd-browser is launched through). The last field
         // is the surface the page runs and posts back.
@@ -182,14 +325,72 @@ try {
           "screenshot",
           "--json",
           "--output",
-          resolve(OUT_DIR, `${surface}-${theme}-${lang}-${width}.jpeg`),
+          resolve(
+            OUT_DIR,
+            `${FORCED ? "forced-" : ""}${surface}-${theme}-${lang}-${width}.jpeg`,
+          ),
           "--full-page",
         ]);
       }
     }
   }
+  if (FORCED && surface === "resembles") {
+    // The plan asks for the row + detail block and both dialogs by eye: one extra
+    // page load per view, ending in that single state (`only`). The three states
+    // are declared by the resembles surface, so another surface's forced pass
+    // skips them rather than writing screenshots of what `onlyScenario` never
+    // matched (IN-02).
+    const shots = [
+      ["row-detail", 360, 740, "hint-resembles"],
+      ["compare-dialog", 1280, 900, "hint-compare-top"],
+      ["merge-dialog", 1280, 900, "hint-merge-top"],
+    ];
+    for (const [name, width, height, only] of shots) {
+      const cfg = [
+        "light",
+        "en",
+        String(width),
+        String(height),
+        width < 840 ? "1" : "0",
+        "0",
+        surface,
+        only,
+      ].join(",");
+      const index = server.reports.length;
+      await runBrowser(["set-viewport", "--width", String(width), "--height", String(height)]);
+      await runBrowser(["navigate", `${server.url}/?cfg=${cfg}`]);
+      await server.nextReport(index);
+      await runBrowser([
+        "screenshot",
+        "--json",
+        "--output",
+        resolve(OUT_DIR, `forced-${surface}-${name}.jpeg`),
+        "--full-page",
+      ]);
+      // eslint-disable-next-line no-console
+      console.log(`forced-colors screenshot: forced-${surface}-${name}.jpeg`);
+    }
+  }
 } finally {
   await server.close();
+  if (chromeChild !== null) {
+    try {
+      chromeChild.kill("SIGKILL");
+    } catch {
+      /* already gone */
+    }
+  }
+  if (chromeProfile !== null) {
+    // The throwaway browser profile is a full Chrome user-data-dir: leaving one
+    // behind on every forced-colours run fills tmpdir(). Windows may hold a file
+    // handle for a moment after the kill, so retry and never fail the verdict on
+    // a leftover directory.
+    try {
+      rmSync(chromeProfile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      /* the browser may still hold a handle; a leftover profile is not fatal */
+    }
+  }
 }
 
 // eslint-disable-next-line no-console

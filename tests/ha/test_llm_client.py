@@ -586,6 +586,116 @@ async def test_error_excerpt_redacts_key_straddling_cut(
     assert ECHO_KEY[:6] not in str(exc_info.value)
 
 
+async def test_on_attempt_start_called_per_attempt(
+    hass: HomeAssistant, aioclient_mock: Any
+) -> None:
+    """on_attempt_start fires synchronously before every send; an omitted callback changes nothing."""
+    base_url = "http://llm.test:4000/v1"
+    client = LlmClient(hass, base_url, "sk-test-secret")
+
+    order: list[str] = []
+    req_count = 0
+
+    def _responder(data: dict[str, Any]) -> dict[str, Any]:
+        nonlocal req_count
+        req_count += 1
+        order.append("post")
+        if req_count == 1:
+            return load_llm_cassette("client", "error_500")
+        return load_llm_cassette("client", "ok_with_cost_header")
+
+    mock_llm(aioclient_mock, base_url, _responder)
+
+    def _on_attempt_start() -> None:
+        order.append("start")
+
+    resp = await client.async_complete(
+        {"model": "m1"}, on_attempt_start=_on_attempt_start
+    )
+    assert resp.finish_reason == "stop"
+    assert req_count == 2
+    # Each callback fires right before the matching request.
+    assert order == ["start", "post", "start", "post"]
+
+    # An omitted callback changes nothing.
+    aioclient_mock.clear_requests()
+    req_count = 0
+    order.clear()
+    mock_llm(aioclient_mock, base_url, _responder)
+    resp2 = await client.async_complete({"model": "m1"})
+    assert resp2.finish_reason == "stop"
+    assert req_count == 2
+    assert order == ["post", "post"]
+
+
+async def test_on_attempt_end_fires_after_every_attempt(
+    hass: HomeAssistant, aioclient_mock: Any
+) -> None:
+    """on_attempt_end fires as soon as each send settles, before any retry back-off."""
+    base_url = "http://llm.test:4000/v1"
+    client = LlmClient(hass, base_url, "sk-test-secret")
+
+    order: list[str] = []
+    req_count = 0
+
+    def _responder(data: dict[str, Any]) -> dict[str, Any]:
+        nonlocal req_count
+        req_count += 1
+        order.append("post")
+        if req_count == 1:
+            return load_llm_cassette("client", "error_500")
+        return load_llm_cassette("client", "ok_with_cost_header")
+
+    mock_llm(aioclient_mock, base_url, _responder)
+
+    def _on_attempt_start() -> None:
+        order.append("start")
+
+    def _on_attempt_end() -> None:
+        order.append("end")
+
+    resp = await client.async_complete(
+        {"model": "m1"},
+        on_attempt_start=_on_attempt_start,
+        on_attempt_end=_on_attempt_end,
+    )
+    assert resp.finish_reason == "stop"
+    assert req_count == 2
+    # Each send is bracketed: the end of one attempt precedes the start of the next, so
+    # no window is left open across the back-off (review OpenCode MEDIUM round 2 L5901).
+    assert order == ["start", "post", "end", "start", "post", "end"]
+
+
+async def test_on_attempt_end_fires_on_a_connect_error(
+    hass: HomeAssistant, aioclient_mock: Any
+) -> None:
+    """A connect error also ends the attempt: on_attempt_end is called before the sleep."""
+    base_url = "http://llm.test:4000/v1"
+    client = LlmClient(hass, base_url, "sk-test-secret")
+
+    order: list[str] = []
+    req_count = 0
+
+    def _responder(data: dict[str, Any]) -> dict[str, Any]:
+        nonlocal req_count
+        req_count += 1
+        order.append("post")
+        if req_count == 1:
+            return {"exc": "connect"}
+        return load_llm_cassette("client", "ok_with_cost_header")
+
+    mock_llm(aioclient_mock, base_url, _responder)
+
+    resp = await client.async_complete(
+        {"model": "m1"},
+        on_attempt_start=lambda: order.append("start"),
+        on_attempt_end=lambda: order.append("end"),
+    )
+    assert resp.finish_reason == "stop"
+    assert req_count == 2
+    assert order == ["start", "post", "end", "start", "post", "end"]
+
+
 async def test_empty_key_redacts_nothing(
     hass: HomeAssistant, aioclient_mock: Any
 ) -> None:

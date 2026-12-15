@@ -272,6 +272,16 @@ function clickable(el: Element): HTMLElement {
   return el as HTMLElement;
 }
 
+/** Whether a `press` key is a native button activation key. Enter and Space
+ *  activate a `<button>` through the browser's own key handling; the synthetic
+ *  keydown/keyup pair a `ClickSpec` can dispatch never does. */
+function isButtonActivationKey(el: HTMLElement, key: string): boolean {
+  return (
+    el.tagName.toLowerCase() === "button" &&
+    (key === "Enter" || key === " " || key === "Space")
+  );
+}
+
 async function clickSpec(spec: ClickSpec): Promise<void> {
   const label =
     spec.key !== undefined ? t(lang, spec.key, spec.params) : spec.text;
@@ -311,10 +321,20 @@ async function clickSpec(spec: ClickSpec): Promise<void> {
   } else if (spec.press !== undefined) {
     const key = spec.press;
     const el = clickable(target);
-    for (const type of ["keydown", "keyup"]) {
-      el.dispatchEvent(
-        new KeyboardEvent(type, { key, bubbles: true, composed: true, cancelable: true }),
-      );
+    if (isButtonActivationKey(el, key)) {
+      // A native <button> activates on Enter/Space through the browser's own key
+      // handling, which untrusted `dispatchEvent` key events never trigger (pg-tabs
+      // carries its own @keydown handler; pg-button relies on the native button).
+      // Focus and activate it the way a real press does, so the keyboard-opened
+      // Compare dialog really opens (matrix 122).
+      el.focus();
+      el.click();
+    } else {
+      for (const type of ["keydown", "keyup"]) {
+        el.dispatchEvent(
+          new KeyboardEvent(type, { key, bubbles: true, composed: true, cancelable: true }),
+        );
+      }
     }
   } else {
     clickable(target).click();

@@ -8,6 +8,7 @@ time zone and the result echoes local and UTC times.
 
 import copy
 import json
+from datetime import datetime
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -120,29 +121,38 @@ async def _insert_grid_anomaly(
     await hass.async_block_till_done()
 
 
-async def test_refused_window_creates_no_record(
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-) -> None:
-    """Every refusal raises capture_<code> and leaves the Store untouched."""
-    entry, data = await _setup(hass, energy_manager, std_prefs)
-    on_ms, off_ms = data.kettle_runs[-1]
-    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
-    grid_rows = data.rows[ENTITY_GRID]
-    buf_first = grid_rows[0][0]
-    buf_last = grid_rows[-1][0]
+def _refusal_cases(on_ms: int, now_ms: int, buf_first: int) -> list[tuple[str, Any, Any]]:
+    """The plain refusal windows, shared by the happy-path test and the D-15 regression.
 
-    cases: list[tuple[str, Any, Any]] = [
+    ``now_ms`` is the only time-dependent input here and exactly one case uses it:
+    ``future_end`` deliberately reaches past it. Every other window is built from
+    the last synthetic run's ``on_ms`` and the buffer's first row, so the list
+    cannot change meaning with the hour it runs at (D-15).
+    """
+    too_long_start = on_ms - 6 * 3_600_000 - 1000
+    assert too_long_start >= buf_first, "the too-long window must stay inside the buffer"
+    return [
         ("invalid_window", _iso_utc(on_ms), _iso_utc(on_ms)),
         ("future_end", _iso_utc(on_ms), _iso_utc(now_ms + 60_000)),
-        ("window_too_long", _iso_utc(on_ms), _iso_utc(on_ms + 6 * 3_600_000 + 1000)),
+        ("window_too_long", _iso_utc(too_long_start), _iso_utc(on_ms)),
         ("too_short_for_rate", _iso_utc(on_ms), _iso_utc(on_ms + GRID_S * 1000)),
         ("outside_buffer", _iso_utc(buf_first - 3_600_000), _iso_utc(buf_first - 3_000_000)),
     ]
 
-    for code, start, end in cases:
+
+async def _run_refusal_list(
+    hass: HomeAssistant,
+    entry: Any,
+    data: Any,
+    hass_storage: dict[str, Any],
+    now_ms: int,
+) -> None:
+    """Run every refusal and assert each raises capture_<code> and writes nothing."""
+    on_ms, off_ms = data.kettle_runs[-1]
+    grid_rows = data.rows[ENTITY_GRID]
+    buf_first = grid_rows[0][0]
+
+    for code, start, end in _refusal_cases(on_ms, now_ms, buf_first):
         before = json.dumps(_stored_captures(hass_storage), sort_keys=True)
         with pytest.raises(ServiceValidationError) as err:
             await _capture(hass, start, end)
@@ -159,14 +169,53 @@ async def test_refused_window_creates_no_record(
     assert json.dumps(_stored_captures(hass_storage), sort_keys=True) == before
     _pin_grid(entry)
 
-    # across_gap: a NULL gross row inside the window.
-    slot = off_ms + 1_800_000
+    # across_gap: a NULL gross row inside the window, placed so the whole window
+    # ends at or before the last run's start: it never reaches the future, whatever
+    # the hour the suite runs at (D-15).
+    slot = on_ms - 1_800_000
+    assert slot - 300_000 >= buf_first, "the gap window must stay inside the buffer"
+    assert slot + 300_000 <= on_ms, "the gap window must end at or before the last run"
     await _insert_grid_anomaly(hass, entry, slot)
     before = json.dumps(_stored_captures(hass_storage), sort_keys=True)
     with pytest.raises(ServiceValidationError) as gap:
         await _capture(hass, _iso_utc(slot - 300_000), _iso_utc(slot + 300_000))
     assert gap.value.translation_key == "capture_across_gap"
     assert json.dumps(_stored_captures(hass_storage), sort_keys=True) == before
+
+
+async def test_refused_window_creates_no_record(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """Every refusal raises capture_<code> and leaves the Store untouched."""
+    entry, data = await _setup(hass, energy_manager, std_prefs)
+    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+    await _run_refusal_list(hass, entry, data, hass_storage, now_ms)
+
+
+async def test_refused_window_creates_no_record_after_local_midnight(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """D-15: the whole refusal list holds at 00:05 local, when the buffer ends at midnight.
+
+    The synthetic buffer ends at the HA time zone's local midnight, so just after
+    midnight the last kettle run is up to a day behind ``now``. This freezes that
+    hour and runs the same list as ``test_refused_window_creates_no_record``: before
+    the window was made independent of ``now`` the ``window_too_long`` case ended in
+    the future and was refused as ``capture_future_end`` — the 2026-12-14T23:00Z
+    shard failure that blocked an unrelated merge request.
+    """
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    freezer.move_to(datetime(2026, 6, 15, 0, 5, tzinfo=ZoneInfo("Europe/Berlin")))
+    entry, data = await _setup(hass, energy_manager, std_prefs)
+    now_ms = int(round(dt_util.utcnow().timestamp() * 1000))
+    await _run_refusal_list(hass, entry, data, hass_storage, now_ms)
 
 
 async def test_every_refusal_code_has_a_message() -> None:

@@ -61,6 +61,13 @@ export class PgButton extends LitElement {
 
       .btn {
         box-sizing: border-box;
+        /* The visible control fills its host so the host's hit geometry equals
+           the button a user sees (UI-SPEC Phase 20 BLOCKER, UI-REVIEW fix #1):
+           a consumer that stretches the host (flex: 1 1 auto / width: 100%)
+           must not leave a phantom tap zone beside the outlined pill, where a
+           tap would still hit the host and act. The host stays inline-block and
+           shrink-to-fits this button when it is not stretched. */
+        width: 100%;
         display: inline-flex;
         align-items: center;
         justify-content: center;

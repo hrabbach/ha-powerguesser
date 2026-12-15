@@ -356,6 +356,61 @@ async def test_generate_upgrade_fixture(
         )
         await hass.async_block_till_done()
 
+    # 7d. Non-default options and a share consent (Phase 21 D-17). The sharing
+    #     surface arrives with 0.6.0; the guard keeps the older trees regenerating
+    #     the same stores byte-for-byte. The options go in first: every learning
+    #     options-flow key this tree's own const module defines gets a valid
+    #     non-default value, except that the learning schedule stays off (so no
+    #     run starts during the flush) and the share endpoint keeps its default (a
+    #     custom value would have to pass this repo's fixture leak scan). The
+    #     phase-mapping keys (and invert_phases) are left out: a change to them
+    #     triggers a model rebuild that writes phase channels into the buffer,
+    #     whose rows then sit in the SQLite WAL and are missed by the buffer copy
+    #     below (IN-08). A fresh consent is then recorded against exactly those
+    #     options, so this tree and HEAD both read it with no renewal. The options
+    #     are fixed, so only the consent's random donor id and upload offset differ
+    #     between two runs.
+    share_upload = getattr(entry.runtime_data, "share_upload", None)
+    if share_upload is not None and hasattr(share_upload, "async_give_consent"):
+        import yarl
+        from custom_components.powerguesser import const as _const
+        from custom_components.powerguesser.engine.export.schema import (
+            SCHEMA_VERSION,
+        )
+        from custom_components.powerguesser.share_upload import resolve_endpoint
+
+        options: dict[str, Any] = {}
+        for _name, _value in (
+            ("CONF_SHARE_NAMES", True),
+            ("CONF_MAX_TOKENS", 64000),
+            ("CONF_RUN_INPUT_TOKENS", 400000),
+            ("CONF_RUN_OUTPUT_TOKENS", 320000),
+            ("CONF_MONTH_INPUT_TOKENS", 3000000),
+            ("CONF_MONTH_OUTPUT_TOKENS", 900000),
+            ("CONF_PRICE_INPUT", 3.0),
+            ("CONF_PRICE_OUTPUT", 15.0),
+            ("CONF_MONTH_COST_LIMIT", 25.0),
+            ("CONF_SCHEDULE", "off"),
+            ("CONF_SCHEDULE_WEEKDAY", "mon"),
+            ("CONF_SCHEDULE_TIME", "04:30:00"),
+            ("CONF_TRUNCATION_GUARD", False),
+            ("CONF_VALIDATE_AFTER_LEARNING", True),
+            ("CONF_SHARE_WINDOW", True),
+        ):
+            _key = getattr(_const, _name, None)
+            if _key is not None:
+                options[_key] = _value
+        hass.config_entries.async_update_entry(entry, options=options)
+        await hass.async_block_till_done()
+        url = resolve_endpoint(entry.options)
+        assert url is not None, "the default share endpoint must resolve"
+        await share_upload.async_give_consent(
+            consent_text_version=_const.CONSENT_TEXT_VERSION,
+            schema_version=SCHEMA_VERSION,
+            host=yarl.URL(url).host,
+        )
+        await hass.async_block_till_done()
+
     # 8. Captures (0.2.3 and later): one finished window capture over a kettle
     #    run, then one live capture left recording.
     if _has_captures(hass):
