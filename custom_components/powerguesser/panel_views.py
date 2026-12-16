@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util
 
 from . import review_actions
 from .capture import UNNAMED_CAPTURE_NAME
+from .const import CONF_SCHEDULE, DEFAULT_SCHEDULE
 from .engine.capture.earlier_runs import basis_days
 from .engine.learning.evidence import MIN_RHYTHM_RUNS
 from .engine.validation.constants import MIN_COVERED_HOLDOUT_DAYS, MIN_USABLE_DAYS
@@ -962,3 +963,119 @@ def compare_diff(
         else:
             out[key] = None
     return out
+
+
+# The closed set of progress stage codes the panel shows (D-17).
+_RUN_STAGES = ("prepare", "ask", "check", "save", "final")
+
+
+def learning_state_view(hub: Any) -> dict[str, Any]:
+    """The Training tab's live read model: memory only (D-05; T-20-34, T-20-08).
+
+    ``running_job`` comes from the coordinator's memory, the month figures from the
+    supervisor's non-mutating :meth:`LearningSupervisor._usage_snapshot` and the caps
+    from :meth:`LearningSupervisor._build_caps`. The ``run`` block is built from the
+    coordinator's ``run_progress`` (one of the five closed stage codes, D-17) and the
+    run's own frozen ``_run_caps``; ``elapsed_s`` is computed at read time from a single
+    clock read. Every value is a code, an int or null: no percentage, no time remaining,
+    no endpoint URL, model name or API key can reach the payload. No executor job runs,
+    no Store is read and nothing is written: the read path must never advance the stored
+    month key or reset a capped status (review consensus 3). ``cancelling`` comes from
+    ``_cancel_requested`` in memory (D-14): true while a user cancel is in flight,
+    including while an armed cancel waits for its still-pending start (D-37).
+    ``schedule`` carries the next scheduled run instant in the HA time zone, or
+    ``{on: false, next_ms: null}`` when the schedule is off (TRAIN-07). ``validation``
+    carries the in-memory last panel-validation failure code and timestamp, or null
+    (TRAIN-08, D-34). ``running_job`` reads the coordinator value or, while a panel
+    validation holds its slot lease, ``"validation"``.
+    """
+    learning = getattr(hub, "learning", None)
+    validation = getattr(hub, "validation", None)
+    run: dict[str, Any] | None = None
+    cancelling = False
+    schedule: dict[str, Any] = {"on": False, "next_ms": None}
+    if learning is None:
+        data: Mapping[str, Any] = {}
+        month = {"in_tokens": 0, "out_tokens": 0, "in_cap": 0, "out_cap": 0}
+    else:
+        data = getattr(getattr(learning, "coordinator", None), "data", None) or {}
+        usage = learning._usage_snapshot()
+        caps = learning._build_caps()
+        month = {
+            "in_tokens": int(usage.month_input),
+            "out_tokens": int(usage.month_output),
+            "in_cap": int(caps.month_input),
+            "out_cap": int(caps.month_output),
+        }
+        # Phase 20 (TRAIN-04, D-14, D-37): the memory-only cancel flag. True from the
+        # moment a user cancel is requested until the run has ended, including while an
+        # armed cancel waits for its still-pending start (cancelling true with
+        # running_job null); false otherwise, also after a refused start cleared the armed
+        # cancel. The flag only ever arises from a learning start or run, so the
+        # running_job/_start_pending guard is the slot reader.
+        cancelling = bool(getattr(learning, "_cancel_requested", False)) and (
+            data.get("running_job") == "learning"
+            or bool(getattr(learning, "_start_pending", False))
+        )
+        # One clock read per call feeds elapsed_s and the next-run value (TRAIN-07).
+        now = dt_util.utcnow()
+        now_ms = int(now.timestamp() * 1000)
+        options = getattr(getattr(learning, "entry", None), "options", None) or {}
+        schedule = {
+            "on": options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE) == "weekly",
+            "next_ms": learning.next_run_ms(now),
+        }
+        run_progress = data.get("run_progress")
+        if (
+            data.get("running_job") == "learning"
+            and isinstance(run_progress, Mapping)
+            and run_progress.get("stage") in _RUN_STAGES
+        ):
+            started_ms = _int_or_none(run_progress.get("started_ms"))
+            run_caps = getattr(learning, "_run_caps", None)
+            tokens_run = data.get("tokens_run") or {}
+            run = {
+                "stage": str(run_progress["stage"]),
+                "round": _int_or_none(run_progress.get("round")),
+                "started_ms": started_ms,
+                "elapsed_s": (
+                    max(0, (now_ms - started_ms) // 1000)
+                    if started_ms is not None
+                    else 0
+                ),
+                "in_tokens": int(tokens_run.get("input", 0)),
+                "out_tokens": int(tokens_run.get("output", 0)),
+                "in_cap": int(run_caps.run_input) if run_caps is not None else None,
+                "out_cap": int(run_caps.run_output) if run_caps is not None else None,
+            }
+    running_job = data.get("running_job")
+    is_panel_validation = getattr(validation, "is_running", None)
+    if running_job is None and callable(is_panel_validation) and is_panel_validation():
+        running_job = "validation"
+    last_failure = getattr(validation, "last_failure", None)
+    return {
+        "running_job": running_job,
+        "cancelling": cancelling,
+        "run": run,
+        "month": month,
+        "schedule": schedule,
+        "validation": {
+            "last_failure": (
+                dict(last_failure) if isinstance(last_failure, Mapping) else None
+            )
+        },
+    }
+
+
+def learning_history_view(hub: Any) -> list[dict[str, Any]]:
+    """The finished runs, newest first (TRAIN-06; D-06, D-09).
+
+    Each row is a new dict holding exactly the ten record keys, so no ``last_error``
+    text, endpoint URL, model name or API key can reach the payload (T-20-03). The
+    in-flight ``running`` record is excluded, so the read model never shows a run
+    that has not ended.
+    """
+    store = getattr(hub, "run_history", None)
+    if store is None:
+        return []
+    return [dict(record) for record in store.finished_runs()]

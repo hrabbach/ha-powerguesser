@@ -50,30 +50,38 @@ destination host, whether it is local or remote, the scheme, the model, the toke
 estimates, and whether entity names are included. A transport downgrade (for example HTTPS to
 HTTP) requires fresh consent.
 
-## What is new in 0.6.0 (Share)
+## What is new in 0.7.0 (Panel First)
 
-0.6.0 builds on 0.5.0 "Refine" and 0.4.0 "Teach & Review". It installs over 0.4.0 or later; restart
-Home Assistant after the update and do one hard browser refresh (Ctrl+Shift+R) so the panel picks up
-the new bundle.
+0.7.0 builds on 0.6.0 "Share". It installs over 0.4.0 or later, including 0.6.1; restart Home
+Assistant after the update and do one hard browser refresh (Ctrl+Shift+R) so the panel picks up the
+new bundle.
 
-- **Back-fill a device's past history** — a confirmed device used to count only from the moment you
-  confirmed it. **Back-fill history…** is opt-in per device: it replays the same detection over your
-  buffered data and shows a **preview** first (range, energy it would add, hours it skips, any plug
-  warning). Nothing is written until you press **Write back-filled history**. You can run it again
-  (the new range replaces the old one, never double-counts), remove exactly what was written, or
-  cancel a replay while it runs. Also available as the `powerguesser.backfill_device` action.
-- **Download a redacted profile file** — the **Share** tab builds a versioned profile bundle
-  (schema v1) of what PowerGuesser has learned, with no names, entity IDs, dates or location. A
-  preview shows the contents and the file's SHA-256. Building and downloading send nothing anywhere.
-  An optional **power window** setting (off by default) can add one stretch of whole-house power.
-  See [bundle-schema-v1.json](docs/bundle-schema-v1.json).
-- **Upload it to the PowerGuesser project, with your consent** — uploading is **off by default**,
-  needs **no account**, and has a consent of its own, separate from the LLM data-sharing notice. Upload
-  manually or weekly, and withdraw at any time. An upgrade never turns it on. See
-  [Privacy](docs/PRIVACY.md).
+- **Cheaper, scoped continuous integration** — a merge request runs only the CI jobs its own changes
+  affect, so a planning-only or docs-only merge request finishes in minutes, while a change to the
+  CI definition still runs everything. An always-run summary job prints the matched scope and fails
+  closed on a path outside every known area. Release, tag and scheduled pipelines run what they ran
+  before.
+- **Training controls in the panel** — the **Training** tab starts a learning run through the same
+  gates as the `powerguesser.learn` service; a refused start names the reason in words with the next
+  action. While a run is going the tab shows its stage, the elapsed time and the tokens used against
+  the run caps (no percentage, no time remaining), **Cancel** ends it cleanly and a second start
+  works without a restart, and the tab lists the last 20 runs with their outcome, tokens and cost,
+  the next scheduled run, and **Run validation**. The run history starts empty on this update.
+- **A resemblance hint on Review** — a switched candidate that is close to a confirmed device shows
+  **Resembles {device}**. **Compare with {device}** and **Merge into {device}…** open the existing
+  compare and merge dialogs with that device preselected; nothing is compared or merged until you
+  press **Show comparison** or **Start merge**, and the hint never merges on its own. It is shown at
+  most once per candidate, never as a percentage, and never for a program candidate, a retired or
+  merge-pending device or a candidate already linked to a device. See
+  [The PowerGuesser panel](docs/PANEL.md).
 
 Earlier releases added:
 
+- **0.6.0 Share** — **Back-fill history…** for a confirmed device (preview first, nothing written
+  until you press **Write back-filled history**, removable again), a redacted **profile file** built
+  on the **Share** tab (schema v1, see [bundle-schema-v1.json](docs/bundle-schema-v1.json)), and its
+  **consent-gated upload** to the PowerGuesser project (off by default, no account, withdraw at any
+  time; see [Privacy](docs/PRIVACY.md)).
 - **0.5.0 Refine** — **Accept update** / **Discard update** for a device update right in the Devices
   tab, **dismiss and restore single runs** (never deleting buffer samples), and **merge a candidate
   into a confirmed device** as a proposal you accept or discard, with a one-step **Undo merge**.
@@ -82,7 +90,7 @@ Earlier releases added:
   a weekday-by-hour heatmap and side-by-side compare, and a **devices view** with validation figures
   and drift status.
 
-See [The PowerGuesser panel](docs/PANEL.md) for the Review, Capture, Devices and Share tabs.
+See [The PowerGuesser panel](docs/PANEL.md) for the Review, Capture, Devices, Share and Training tabs.
 
 ## Accuracy
 

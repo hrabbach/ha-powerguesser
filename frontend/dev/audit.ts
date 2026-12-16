@@ -543,14 +543,24 @@ export function phoneLayoutReasons(): string[] {
   if (document.documentElement.scrollWidth > window.innerWidth + 1) {
     reasons.push(`phone: horizontal scroll ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
   }
-  // The tab strip: three equal tabs or a 64 px two-line strip, labels in one line.
+  // The tab strip: one 48 px row of whole labels, every tab at least 44 px wide
+  // with no clipped label (D-36).
   const tabs = allElements().filter((el) => el.getAttribute("role") === "tab");
   if (tabs.length > 0) {
     const strip = tabs[0].parentElement;
     if (strip) {
       const h = strip.getBoundingClientRect().height;
-      if (h > 64.5) {
-        reasons.push(`phone: tab strip ${h.toFixed(0)} px tall (> 64)`);
+      if (h > 48.5) {
+        reasons.push(`phone: tab strip ${h.toFixed(0)} px tall (> 48)`);
+      }
+    }
+    for (const tab of tabs) {
+      if (tab.getBoundingClientRect().width < 44) {
+        reasons.push(`phone: tab ${tab.getBoundingClientRect().width.toFixed(0)} px wide (< 44)`);
+      }
+      const el = tab as HTMLElement;
+      if (el.scrollWidth > el.clientWidth + 1) {
+        reasons.push(`phone: tab label clipped (${el.scrollWidth} > ${el.clientWidth})`);
       }
     }
   }
@@ -568,6 +578,90 @@ export function phoneLayoutReasons(): string[] {
     }
   }
   return reasons;
+}
+
+/** The tab strip's layout at every audited width (D-36, D-38): no tab overflows
+ *  the strip, the strip never scrolls, and every tab's minimum width tracks the
+ *  pg-tabs host (44 px flexible below 648 px, 120 px fixed from 648 px). In the
+ *  600-647 px band (the 640x450 band-probe cell) the host must land inside the
+ *  band and use the flexible layout, so the probe cannot silently stop covering
+ *  D-38. If a fix ever moves the 640 cell's host outside the band, add a
+ *  viewport whose host lands inside it to the surface rather than weakening this
+ *  reason. */
+export function tabStripReasons(): string[] {
+  const reasons: string[] = [];
+  const tabs = allElements().filter((el) => el.getAttribute("role") === "tab");
+  if (tabs.length === 0) {
+    return reasons;
+  }
+  const strip = tabs[0].parentElement;
+  if (!strip) {
+    return reasons;
+  }
+  const stripRect = strip.getBoundingClientRect();
+  const padEnd = Number.parseFloat(getComputedStyle(strip).paddingInlineEnd) || 0;
+  const contentRight = stripRect.right - padEnd;
+  for (const tab of tabs) {
+    const rect = tab.getBoundingClientRect();
+    if (rect.right > contentRight + 1) {
+      reasons.push(
+        `tabstrip: tab "${nodeText(tab).trim()}" overflows the strip (${rect.right.toFixed(0)} > ${contentRight.toFixed(0)})`,
+      );
+    }
+  }
+  if (strip.scrollWidth > strip.clientWidth) {
+    reasons.push(`tabstrip: strip scrolls (${strip.scrollWidth} > ${strip.clientWidth})`);
+  }
+  // The layout matches the pg-tabs host width: 44 px flexible below 648 px,
+  // 120 px fixed from 648 px (D-38).
+  const host = tabStripHost(strip);
+  const hostW = host ? host.getBoundingClientRect().width : Number.NaN;
+  if (Number.isFinite(hostW)) {
+    const wantMin = hostW >= 648 ? 120 : 44;
+    for (const tab of tabs) {
+      const minW = Number.parseFloat(getComputedStyle(tab).minWidth);
+      if (Number.isFinite(minW) && Math.abs(minW - wantMin) > 1) {
+        reasons.push(
+          `tabstrip: tab min-width ${minW} px != ${wantMin} px at host ${hostW.toFixed(0)}`,
+        );
+      }
+    }
+  }
+  // The D-38 band probe: a viewport between 600 and 700 px (the 640x450 cell)
+  // must land the host inside 600-647 px with the flexible, non-overflowing
+  // layout.
+  if (window.innerWidth >= 600 && window.innerWidth <= 700) {
+    const hostClient = host ? host.clientWidth : Number.NaN;
+    if (!(hostClient >= 600 && hostClient <= 647)) {
+      reasons.push(
+        `tab band: host ${Number.isFinite(hostClient) ? hostClient : "?"} px outside 600-647`,
+      );
+    } else {
+      for (const tab of tabs) {
+        const minW = Number.parseFloat(getComputedStyle(tab).minWidth);
+        if (Number.isFinite(minW) && Math.abs(minW - 44) > 1) {
+          reasons.push(`tab band: tab min-width ${minW} px is not the flexible 44 px`);
+        }
+      }
+    }
+  }
+  return reasons;
+}
+
+/** The `pg-tabs` host above a strip, across the shadow boundary. */
+function tabStripHost(strip: Element): Element | null {
+  let node: Element | null = strip;
+  while (node) {
+    if (node.tagName === "PG-TABS") {
+      return node;
+    }
+    const parent: Element | null = node.parentElement;
+    node =
+      parent ??
+      ((node.getRootNode() as Partial<ShadowRoot>).host as Element | undefined) ??
+      null;
+  }
+  return null;
 }
 
 /** The chart hosts whose SVG trees row 21 probes for flashes: the trace,
@@ -939,7 +1033,7 @@ const SELECT_ARROW_PX = 24;
  *    body padding, card padding and borders (294 at 360 px), nothing scrolls
  *    sideways, and from 600 px the page column is capped at 720 px and starts
  *    where the tab strip starts;
- *  - the four-tab strip shows four tabs, every label inside the viewport, no
+ *  - the five-tab strip shows five tabs, every label inside the viewport, no
  *    forced mid-word break, the selected bar visible;
  *  - no element of the SHA group, and no old SHA, is on the page while the
  *    preview is stale; the SHA is 64 characters in eight groups with no
@@ -1059,9 +1153,9 @@ export function shareSurfaceReasons(): string[] {
     reasons.push(`share: the page scrolls sideways (${tab.scrollWidth} > ${tab.clientWidth})`);
   }
 
-  // The four-tab strip (item 60).
-  if (strip.length !== 4) {
-    reasons.push(`share: the tab strip has ${strip.length} tabs, wanted 4`);
+  // The five-tab strip (item 60; D-13/D-36 added the fifth Training tab).
+  if (strip.length !== 5) {
+    reasons.push(`share: the tab strip has ${strip.length} tabs, wanted 5`);
   }
   for (const el of strip) {
     const rect = el.getBoundingClientRect();
@@ -1401,7 +1495,7 @@ export function shareSurfaceReasons(): string[] {
     }
   }
   if (scenario === "tab-keys" && record) {
-    const want = ["review", "share", "review", "share"];
+    const want = ["training", "review", "training", "review", "training", "share"];
     if (JSON.stringify(record.keyLog) !== JSON.stringify(want)) {
       reasons.push(`share: the tab key sequence selected ${JSON.stringify(record.keyLog)}, wanted ${JSON.stringify(want)}`);
     }
@@ -2182,6 +2276,746 @@ export function uploadSurfaceReasons(): string[] {
   return reasons;
 }
 
+/** True when `node` sits inside `ancestor`, across shadow boundaries. */
+function isWithin(node: Element, ancestor: Element): boolean {
+  let el: Element | null = node;
+  while (el) {
+    if (el === ancestor) {
+      return true;
+    }
+    const parent: Element | null = el.parentElement;
+    el =
+      parent ??
+      ((el.getRootNode() as Partial<ShadowRoot>).host as Element | undefined) ??
+      null;
+  }
+  return false;
+}
+
+/** The `role="alert"` elements inside `ancestor`, across shadow boundaries. */
+function alertsUnder(ancestor: Element): number {
+  return allElements().filter(
+    (el) => el.getAttribute("role") === "alert" && isWithin(el, ancestor),
+  ).length;
+}
+
+/** True when a `pg-button` host's inner `<button>` is `aria-disabled`. */
+function buttonDisabled(host: Element): boolean {
+  return (
+    host.shadowRoot?.querySelector("button")?.getAttribute("aria-disabled") ===
+    "true"
+  );
+}
+
+/** Card 2's top at 1280 px, compared across the idle and running scenarios of
+ *  one page load so a layout jump between them fails (matrix 96). Reset at every
+ *  other width. */
+let trainingCard2Top: number | null = null;
+
+/** The Training tab's checks (UI-SPEC S52-S59, matrix 93-115). Returns [] when
+ *  the Training tab is not on the page, so the other surfaces are unaffected.
+ *  The reason function is scenario-agnostic: it inspects the DOM the scenario
+ *  left behind. */
+export function trainingSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const tab = hostOf("PG-TRAINING-TAB");
+  if (!tab || !tab.shadowRoot) {
+    return reasons;
+  }
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const root = tab.shadowRoot;
+
+  // The first read decides the page: skeleton, one state block, or the cards (S59).
+  const skeleton = root.querySelector(".skeleton") as HTMLElement | null;
+  if (skeleton) {
+    const c1 = root.querySelector(".skeleton-card1") as HTMLElement | null;
+    const c2 = root.querySelector(".skeleton-card2") as HTMLElement | null;
+    if (!c1 || Math.abs(c1.getBoundingClientRect().height - 232) > 1.5) {
+      reasons.push(
+        `training: card 1 placeholder ${c1 ? c1.getBoundingClientRect().height.toFixed(0) : "missing"} px, wanted 232`,
+      );
+    }
+    if (!c2 || Math.abs(c2.getBoundingClientRect().height - 96) > 1.5) {
+      reasons.push(
+        `training: card 2 placeholder ${c2 ? c2.getBoundingClientRect().height.toFixed(0) : "missing"} px, wanted 96`,
+      );
+    }
+    if (skeleton.getAttribute("aria-busy") !== "true") {
+      reasons.push("training: the first-read skeleton is not aria-busy");
+    }
+    return reasons;
+  }
+  const page = root.querySelector(".page");
+  if (!page) {
+    // error / not loaded / forbidden: no more checks.
+    return reasons;
+  }
+
+  // No rendered text carries a literal placeholder, "undefined", a percentage, a
+  // time remaining, an internal stage name or a currency symbol (matrix 97, 114).
+  const text = nodeText(tab);
+  if (text.includes("{")) {
+    reasons.push("training: a rendered string still carries an unresolved {placeholder}");
+  }
+  if (/\bundefined\b/.test(text)) {
+    reasons.push('training: the rendered text contains "undefined"');
+  }
+  if (text.includes("%")) {
+    reasons.push("training: a rendered string contains a percentage");
+  }
+  if (/\bremaining\b|\bleft\b/.test(text)) {
+    reasons.push("training: a rendered string names a time remaining");
+  }
+  if (/\b(extract|compile_score|shadow|refit)\b/.test(text)) {
+    reasons.push("training: an internal stage name reached the UI");
+  }
+  if (/[$€£¥]/.test(text)) {
+    reasons.push("training: a rendered string carries a currency symbol");
+  }
+
+  const cards = Array.from(root.querySelectorAll(".card")) as HTMLElement[];
+
+  // Card 1 (S53, D-15): exactly four dl rows, one action button, and the row-1
+  // value is the tab's only polite live region.
+  const card1 = cards[0];
+  if (card1) {
+    const rows = card1.querySelectorAll(".rows .row").length;
+    if (rows !== 4) {
+      reasons.push(`training: card 1 has ${rows} dl rows, wanted 4`);
+    }
+    const actions = card1.querySelectorAll(".action > pg-button").length;
+    if (actions !== 1) {
+      reasons.push(`training: card 1 has ${actions} action buttons, wanted 1`);
+    }
+  }
+  const liveEls = Array.from(root.querySelectorAll("[aria-live]"));
+  if (liveEls.length !== 1) {
+    reasons.push(
+      `training: ${liveEls.length} aria-live element(s) on the tab, wanted 1`,
+    );
+  }
+
+  // The trailing slot (S54, D-18): Cancel is absent while a busy banner shows,
+  // and the refusal wrapper carries no role of its own and exactly one alert.
+  const busy = Array.from(root.querySelectorAll("pg-banner")).find(
+    (el) => el.getAttribute("variant") === "info",
+  );
+  if (busy && root.querySelector(".training-cancel")) {
+    reasons.push("training: the Cancel control is present while a busy banner shows");
+  }
+  const refusal = root.querySelector(".trailing.refusal") as HTMLElement | null;
+  if (refusal) {
+    if (refusal.hasAttribute("role")) {
+      reasons.push("training: the refusal wrapper carries a role attribute");
+    }
+    const alerts = alertsUnder(refusal);
+    if (alerts !== 1) {
+      reasons.push(`training: the refusal block holds ${alerts} role=alert elements, wanted 1`);
+    }
+  }
+
+  // The Cancel dialog (S55): the tab's only filled-danger control, and Keep
+  // running takes focus when it is open. `pg-button` takes `variant` as a
+  // property, so the check reads the inner button's class; the dialog's footer
+  // buttons live in its own shadow root.
+  const dialog = root.querySelector("pg-training-cancel-dialog") as HTMLElement | null;
+  const dangerIn = (scope: ParentNode): Element[] =>
+    Array.from(scope.querySelectorAll("pg-button")).filter(
+      (el) => el.shadowRoot?.querySelector("button.filled-danger") !== null,
+    );
+  const dangerBtns = [
+    ...dangerIn(root),
+    ...(dialog?.shadowRoot ? dangerIn(dialog.shadowRoot) : []),
+  ];
+  if (dangerBtns.length !== 1) {
+    reasons.push(`training: ${dangerBtns.length} filled-danger controls, wanted 1`);
+  }
+  const dlg = dialog?.shadowRoot?.querySelector("dialog");
+  if (dlg?.open) {
+    const keep = t(lang, "training.cancel.keep");
+    const cancel = dialog?.shadowRoot?.querySelector(".footer pg-button") as HTMLElement | null;
+    const cancelLabel = cancel ? nodeText(cancel).trim() : "";
+    if (cancelLabel !== keep) {
+      reasons.push(
+        `training: the dialog's first footer button reads "${cancelLabel}", wanted the safe default "${keep}"`,
+      );
+    }
+    const active = deepActiveElement();
+    const activeLabel = active ? nodeText(active).trim() : "";
+    if (activeLabel !== keep) {
+      reasons.push(
+        `training: the open dialog's focus is on "${activeLabel}", wanted the safe default "${keep}"`,
+      );
+    }
+  }
+
+  // The history table (S58, D-19): the ARIA roles, seven columns, no sideways
+  // scroll, the header hidden below 560 px, and the estimated ~ title.
+  const history = hostOf("PG-TRAINING-HISTORY");
+  const h = history?.shadowRoot;
+  if (history && h) {
+    if (h.querySelectorAll('[role="table"]').length !== 1) {
+      reasons.push("training: the history has no single role=table");
+    }
+    const headers = h.querySelectorAll('[role="columnheader"]');
+    if (headers.length !== 7) {
+      reasons.push(`training: the history header has ${headers.length} columns, wanted 7`);
+    }
+    // Matrix 104 upgrade (UI-REVIEW #3): the DOM cell order must match the
+    // columnheader order, not just the counts — a mismatch silently breaks the
+    // table's ARIA association for assistive technology.
+    const colKey = (el: Element): string =>
+      Array.from(el.classList).find((cls) => cls.startsWith("c-")) ?? "";
+    const headerOrder = Array.from(
+      h.querySelectorAll('.hrow [role="columnheader"]'),
+    ).map(colKey);
+    const firstRow = h.querySelector(".rrow");
+    if (firstRow && headerOrder.length > 0) {
+      const cellOrder = Array.from(firstRow.querySelectorAll('[role="cell"]')).map(
+        colKey,
+      );
+      if (cellOrder.join(",") !== headerOrder.join(",")) {
+        reasons.push(
+          `training: history cell order [${cellOrder.join(",")}] != header order [${headerOrder.join(",")}] (UI-REVIEW #3)`,
+        );
+      }
+    }
+    for (const row of Array.from(h.querySelectorAll(".rrow"))) {
+      const cells = row.querySelectorAll('[role="cell"]').length;
+      if (cells !== 7) {
+        reasons.push(`training: a history row has ${cells} cells, wanted 7`);
+      }
+      const rect = row.getBoundingClientRect();
+      if (rect.height > 0 && rect.height < 43.5) {
+        reasons.push(
+          `training: a history row is ${rect.height.toFixed(0)} px tall (< 44)`,
+        );
+      }
+    }
+    const table = h.querySelector(".table") as HTMLElement | null;
+    if (table && table.scrollWidth > table.clientWidth + 1) {
+      reasons.push(
+        `training: the history table scrolls sideways (${table.scrollWidth} > ${table.clientWidth})`,
+      );
+    }
+    const cw = history.getBoundingClientRect().width;
+    const hrow = h.querySelector(".hrow") as HTMLElement | null;
+    if (cw > 0 && cw < 560 && hrow && hrow.getBoundingClientRect().width > 1.5) {
+      reasons.push(`training: the history header is visible at ${cw.toFixed(0)} px container width`);
+    }
+    for (const cell of Array.from(h.querySelectorAll(".c-tokens, .c-cost"))) {
+      const value = (cell.querySelector(".val")?.textContent ?? "").trim();
+      if (!value.startsWith("~")) {
+        continue;
+      }
+      const title = (cell.getAttribute("title") ?? "").toLowerCase();
+      if (!title.includes("estimat") && !title.includes("geschätz")) {
+        reasons.push(`training: an estimated cell has no estimated title ("${value}")`);
+      }
+    }
+  }
+
+  // Offline (matrix 110): the write controls are aria-disabled (matrix 110) and
+  // the description line is UNCHANGED — offline must never show the busy
+  // sentence "Wait until the other job has finished." (UI-REVIEW #2).
+  const offline = nodeText(document.documentElement).includes(t(lang, "banner.offline"));
+  if (offline) {
+    const busyReason = t(lang, "training.reason.busy");
+    for (const selector of [".training-start", ".training-validation-run"]) {
+      const btn = root.querySelector(selector);
+      if (btn && !buttonDisabled(btn)) {
+        reasons.push(`training: offline, ${selector} is not aria-disabled`);
+      }
+      if (btn && nodeText(btn).includes(busyReason)) {
+        reasons.push(
+          `training: offline, ${selector} shows the busy reason "${busyReason}" (the description must be unchanged)`,
+        );
+      }
+    }
+  }
+
+  // Geometry (UI-REVIEW fix #1): the pg-button host's hit box must equal the
+  // visible button, so no phantom tap zone sits beside an activated control on
+  // a phone. Below 600 px the action row stretches the host (flex: 1 1 auto);
+  // the visible .btn must fill it so a click on the row's trailing edge does
+  // nothing. This replaces the proxy size check with the real geometry.
+  for (const selector of [".training-start", ".training-validation-run"]) {
+    const host = root.querySelector(selector) as HTMLElement | null;
+    const btn = host?.shadowRoot?.querySelector(".btn") as HTMLElement | null;
+    if (!host || !btn) {
+      continue;
+    }
+    const hostRect = host.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    if (hostRect.width > 1.5 && Math.abs(hostRect.width - btnRect.width) > 1.5) {
+      reasons.push(
+        `training: ${selector} host ${hostRect.width.toFixed(0)} px but its visible button is ${btnRect.width.toFixed(0)} px (phantom tap zone)`,
+      );
+    }
+  }
+
+  // Narrow widths (matrix 112): the card content measures the layout viewport
+  // less the 66 px of body + card padding and borders, as shareSurfaceReasons
+  // measures it (the 15 px headless scrollbar included).
+  if (window.innerWidth <= 400 && cards.length > 0) {
+    const layout = document.documentElement.clientWidth;
+    const want = layout - 66;
+    for (const card of cards) {
+      const style = getComputedStyle(card);
+      const content =
+        card.clientWidth -
+        Number.parseFloat(style.paddingLeft) -
+        Number.parseFloat(style.paddingRight);
+      if (Math.abs(content - want) > 1.01) {
+        reasons.push(
+          `training: card content ${content.toFixed(1)} px, wanted ${want} px at a ${layout} px viewport`,
+        );
+      }
+    }
+  }
+
+  // Card 2 does not move between the idle and running states at 1280 px (matrix
+  // 96). Only scenarios where card 1's trailing slot is empty and no root
+  // offline banner shows are compared: the trailing slot (refusal, busy banner)
+  // and the offline banner are accepted shifts, not a layout jump.
+  const card2 = cards[1];
+  const comparable = refusal === null && busy === undefined && !offline;
+  if (card2 && window.innerWidth >= 1200 && comparable) {
+    // Document-relative: a focus() on a lower control (the refusal block or the
+    // validation error) can scroll the page, and a viewport-relative top would
+    // read that scroll as a layout jump.
+    const top = card2.getBoundingClientRect().top + window.scrollY;
+    if (trainingCard2Top !== null && Math.abs(top - trainingCard2Top) > 1.5) {
+      reasons.push(
+        `training: card 2's top moved from ${trainingCard2Top.toFixed(1)} to ${top.toFixed(1)} px across states`,
+      );
+    }
+    trainingCard2Top = top;
+  } else if (window.innerWidth < 1200) {
+    trainingCard2Top = null;
+  }
+
+  return reasons;
+}
+
+/** The chip labels under a scope (a shadow root, a host's shadow root or a
+ *  container in the current root), trimmed (a `pg-chip` renders its label as
+ *  text). */
+function chipTexts(scope: ParentNode | null | undefined): string[] {
+  if (!scope) {
+    return [];
+  }
+  return Array.from(scope.querySelectorAll("pg-chip")).map((chip) => nodeText(chip).trim());
+}
+
+/** True after `node` in document order (across the shadow boundary). */
+function afterNode(earlier: Element, later: Element): boolean {
+  const pos = earlier.compareDocumentPosition(later);
+  return (pos & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
+/** The read commands the Review surface may send; any recorded call outside this
+ *  set while a hint is on screen fails matrix 121/123. Inverting the rule (an
+ *  allowlist of reads rather than an enumeration of writes) means a write type
+ *  the panel gains later cannot slip past the check unnoticed. The shipped Start
+ *  merge is the only write, and only from the picker's submit, so it is never
+ *  recorded on that surface. */
+const RESEMBLES_READ_TYPES = new Set([
+  "powerguesser/info",
+  "powerguesser/review/list",
+  "powerguesser/review/candidate",
+  "powerguesser/devices/list",
+  "powerguesser/devices/detail",
+  "powerguesser/devices/report",
+  "powerguesser/traces",
+  "powerguesser/compare",
+  "powerguesser/capture/state",
+  "powerguesser/capture/residual",
+]);
+
+/** The panel's recorded messages (the state `main.ts` exposes on
+ *  `window.__pgState`), or null when that record is missing. The call log is the
+ *  evidence of the no-write rule, so an absent record is a failure, never an
+ *  empty pass (matrix 121/123). */
+function resemblesCallLog(): Record<string, unknown>[] | null {
+  return auditState()?.calls ?? null;
+}
+
+/** The accent colour from a hint text button's visible `.btn` (matrix 119). */
+function resemblesAccent(value: Element | null | undefined): string | null {
+  const btn = value?.shadowRoot?.querySelector(".btn");
+  return btn ? getComputedStyle(btn).color : null;
+}
+
+/** The S60-S63 resemblance-hint checks (UI-SPEC S60-S63, matrix 116-126).
+ *  Scenario-agnostic: it inspects the DOM the scenario left behind and reads the
+ *  audit state for the scenario name (the no-hint cells skip the block). Returns
+ *  [] when the Review detail is not on the page, so other surfaces are
+ *  unaffected. */
+export function resemblesSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const detail = hostOf("PG-CANDIDATE-DETAIL");
+  const root = detail?.shadowRoot;
+  if (!detail || !root) {
+    return reasons;
+  }
+  const record = auditState();
+  const scenario = record?.scenario ?? "";
+  const block = root.querySelector(".resembles") as Element | null;
+  const forced = window.matchMedia("(forced-colors: active)").matches;
+
+  // --- 121/123: pressing a hint button sends no write. The rule is stated as an
+  // allowlist of the reads the Review surface may send (RESEMBLES_READ_TYPES), so
+  // any recorded call outside it — a write, or a read the surface gained without
+  // updating the list — fails. A missing call log fails too: an unavailable
+  // record must never read as "nothing was sent".
+  const callLog = resemblesCallLog();
+  if (callLog === null) {
+    reasons.push("resembles: the audit state carries no call log (matrix 121/123)");
+  } else {
+    for (const call of callLog) {
+      const type = String(call.type ?? "");
+      if (!RESEMBLES_READ_TYPES.has(type)) {
+        reasons.push(
+          `resembles: the Review surface sent "${type}", not a declared read (matrix 121/123)`,
+        );
+      }
+    }
+  }
+
+  // The no-hint cells: a row without a `resembles` must render no block.
+  if (scenario.startsWith("nohint")) {
+    if (block) {
+      reasons.push("resembles: a hint block rendered for a row with no hint");
+    }
+    return reasons;
+  }
+
+  if (!block) {
+    reasons.push("resembles: the S61 hint block is missing from the detail");
+    return reasons;
+  }
+
+  // The block sits after the detail's `.actions` row (D-08, matrix 120).
+  const actions = root.querySelector(".actions") as Element | null;
+  if (!actions) {
+    reasons.push("resembles: the detail has no .actions row");
+  } else if (!afterNode(actions, block)) {
+    reasons.push("resembles: the hint block is not rendered after the actions row");
+  }
+
+  // --- 116: chip order and the hint chip's border. ---------------------------
+  // The S61 title is present and equals a detail chip (S63: chip and title agree).
+  const title = block.querySelector(".resembles-title") as Element | null;
+  const titleText = title ? nodeText(title).trim() : "";
+  const detailChips = root.querySelector(".chips") as Element | null;
+  const detailLabels = chipTexts(detailChips);
+  const row = hostOf("PG-CANDIDATE-ROW");
+  const rowLabels = chipTexts(row?.shadowRoot);
+  // The row renders one chip the detail does not: its S30 merge-outcome chip,
+  // always last (the detail shows the same outcome as a notice instead). Allow
+  // the row exactly that one extra trailing chip before comparing the lists.
+  const detailRow = detail.row as { merge_outcome?: unknown } | undefined;
+  const rowComparable = detailRow?.merge_outcome != null ? rowLabels.slice(0, -1) : rowLabels;
+  if (titleText.length === 0) {
+    reasons.push("resembles: the S61 title is empty");
+  } else if (!detailChips) {
+    // A missing container is a regression that drops the hint chip from the
+    // detail, never a pass (matrix 116).
+    reasons.push("resembles: the detail has no .chips container (matrix 116)");
+  } else if (!detailLabels.includes(titleText)) {
+    reasons.push(`resembles: the detail title "${titleText}" matches no detail chip`);
+  } else if (detailLabels.indexOf(titleText, detailLabels.indexOf(titleText) + 1) >= 0) {
+    reasons.push(`resembles: the detail renders the hint chip "${titleText}" twice (matrix 116)`);
+  }
+  if (row && titleText && !rowLabels.includes(titleText)) {
+    reasons.push(`resembles: the detail title "${titleText}" matches no row chip`);
+  }
+  // The detail renders the same chip set as the row, in the same order and the
+  // same count (S60, S63): the hint chip immediately before the Overlaps chip,
+  // and the combined chip replacing it. The ordered comparison catches a
+  // reordered, duplicated or extra chip that the `.includes` test above passes
+  // (matrix 116/117).
+  if (
+    detailChips &&
+    rowComparable.length > 0 &&
+    (detailLabels.length !== rowComparable.length ||
+      detailLabels.some((label, i) => label !== rowComparable[i]))
+  ) {
+    reasons.push(
+      `resembles: the detail chips [${detailLabels.join(" · ")}] are not the row chips ` +
+        `[${rowComparable.join(" · ")}] in order (matrix 116)`,
+    );
+  }
+
+  // Every chip: at least 24 px high (one line), no overflow and no ellipsis
+  // (matrix 116, 117). The hint chip carries no accent and no dashed border.
+  for (const chip of allElements().filter((el) => el.tagName === "PG-CHIP")) {
+    const inner = chip.shadowRoot?.querySelector(".chip") as HTMLElement | null;
+    if (!inner) {
+      continue;
+    }
+    const style = getComputedStyle(inner);
+    const rect = inner.getBoundingClientRect();
+    if (rect.height > 0 && rect.height < 23.5) {
+      reasons.push(`resembles: chip under 24 px (${rect.height.toFixed(1)} px)`);
+    }
+    if (inner.scrollWidth > inner.clientWidth + 1 && inner.clientWidth > 0) {
+      reasons.push(`resembles: chip overflows its border (${inner.scrollWidth} > ${inner.clientWidth})`);
+    }
+    const clamp = (style as unknown as Record<string, string>).webkitLineClamp ?? "none";
+    if (style.textOverflow === "ellipsis" || (clamp !== "" && clamp !== "none")) {
+      reasons.push("resembles: a chip truncates or clamps its text");
+    }
+    if (!forced && nodeText(chip).trim() === titleText) {
+      // The hint chip itself: transparent 1 px border, no accent, no dash.
+      if (style.borderTopStyle !== "solid" || style.borderInlineStartStyle === "dashed") {
+        reasons.push(`resembles: the hint chip border is ${style.borderTopStyle} (matrix 116)`);
+      }
+      const bc = parseColor(style.borderTopColor);
+      if (bc && bc[3] > 0.05) {
+        reasons.push(`resembles: the hint chip border is not transparent (${style.borderTopColor})`);
+      }
+    }
+    // --- 118: under forced colours the chip border is CanvasText. ------------
+    if (forced) {
+      const canvasText = probeSystemColor("CanvasText");
+      const bc = parseColor(style.borderTopColor);
+      if (canvasText && bc && Math.abs(contrast(bc, canvasText)) > 1.01) {
+        reasons.push(`resembles: forced-colors chip border ${style.borderTopColor} is not CanvasText`);
+      }
+    }
+  }
+
+  // --- 119: no element with accent text sits on the --pg-chip fill. ---------
+  const actionsEl = block.querySelector(".resembles-actions") as Element | null;
+  const accent = resemblesAccent(
+    actionsEl?.querySelector("pg-button") ?? null,
+  );
+  const chipFillEl = (block.querySelector("pg-notice")?.shadowRoot?.querySelector(".notice") ??
+    root.querySelector(".chips pg-chip")?.shadowRoot?.querySelector(".chip")) as Element | null;
+  const chipFill = chipFillEl ? parseColor(getComputedStyle(chipFillEl).backgroundColor) : null;
+  if (!forced && accent !== null && chipFill !== null) {
+    for (const el of allElements()) {
+      if (isSvg(el) || !isVisible(el) || directText(el).length === 0) {
+        continue;
+      }
+      if (getComputedStyle(el).color !== accent) {
+        continue;
+      }
+      const bg = effectiveBg(el);
+      if (bg && Math.abs(contrast(bg, chipFill)) <= 1.01 && bg[3] > 0.5) {
+        reasons.push(
+          `resembles: accent text sits on the --pg-chip fill: ${describe(el)} "` +
+            `${directText(el).slice(0, 30)}" (matrix 119)`,
+        );
+      }
+    }
+  }
+
+  // --- 120: the figures table is a real table with the shipped semantics. ----
+  const table = block.querySelector("table.resembles-table") as HTMLTableElement | null;
+  if (!table) {
+    reasons.push("resembles: the S61 figures table is missing");
+  } else {
+    if (table.getAttribute("role") !== "table") {
+      reasons.push("resembles: the figures table has no role=table");
+    }
+    if (!(table.getAttribute("aria-label") ?? "").trim()) {
+      reasons.push("resembles: the figures table has no aria-label");
+    }
+    const colHeaders = table.querySelectorAll('thead th[scope="col"]');
+    const rowHeaders = table.querySelectorAll('tbody th[scope="row"]');
+    const valueCells = table.querySelectorAll("tbody td.value");
+    if (colHeaders.length !== 3) {
+      reasons.push(`resembles: the table has ${colHeaders.length} column headers (want 3)`);
+    }
+    if (rowHeaders.length !== 2) {
+      reasons.push(`resembles: the table has ${rowHeaders.length} row headers (want 2)`);
+    }
+    if (valueCells.length !== 4) {
+      reasons.push(`resembles: the table has ${valueCells.length} value cells (want 4)`);
+    }
+  }
+
+  // --- 121: the hint buttons are text-variant, 44 px, and Confirm stays the
+  // only filled action in the detail. ----------------------------------------
+  const hintButtons = Array.from(
+    block.querySelectorAll(".resembles-actions pg-button"),
+  ) as Element[];
+  if (hintButtons.length === 0) {
+    reasons.push("resembles: the hint block has no action buttons");
+  }
+  for (const host of hintButtons) {
+    if (host.getAttribute("variant") !== "text") {
+      reasons.push(`resembles: a hint button is not variant=text (matrix 121)`);
+    }
+    const inner = (host.shadowRoot?.querySelector("button") ?? host) as Element;
+    const rect = inner.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && (rect.width < 43.5 || rect.height < 43.5)) {
+      reasons.push(
+        `resembles: hint button ${rect.width.toFixed(0)}x${rect.height.toFixed(0)} under 44 x 44 px`,
+      );
+    }
+  }
+  const filled = Array.from(root.querySelectorAll("pg-button")).filter(
+    (el) => el.getAttribute("variant") === "filled",
+  );
+  if (filled.length !== 1 || !filled[0]?.classList.contains("confirm")) {
+    reasons.push(`resembles: the pane has ${filled.length} filled buttons (want only Confirm)`);
+  }
+
+  // --- 124: no banned word, percent, brace, null or undefined in the block. --
+  const blockText = nodeText(block);
+  for (const bad of [
+    "%",
+    "{",
+    "duplicate",
+    "same device",
+    "Duplikat",
+    "gleiches Gerät",
+    "identisch",
+    "derselbe",
+    "null",
+    "undefined",
+  ]) {
+    if (blockText.toLowerCase().includes(bad.toLowerCase())) {
+      reasons.push(`resembles: the hint text carries the banned "${bad}" (matrix 124)`);
+    }
+  }
+
+  // --- 120/126: the block stays inside the header card and never overflows. --
+  const card = root.querySelector("section.card") as Element | null;
+  if (card) {
+    const cardRect = card.getBoundingClientRect();
+    const blockRect = block.getBoundingClientRect();
+    if (blockRect.right > cardRect.right + 1 || blockRect.left < cardRect.left - 1) {
+      reasons.push("resembles: the hint block overflows its header card (matrix 126)");
+    }
+  }
+
+  // --- 122: the dialogs opened from the hint preselect the device. -----------
+  resemblesDialogReasons(reasons, scenario);
+
+  // --- 118: the forced-colors pass also covers the action row. ---------------
+  if (forced && hintButtons.length > 0) {
+    for (const host of hintButtons) {
+      const inner = (host.shadowRoot?.querySelector("button") ?? host) as Element;
+      const style = getComputedStyle(inner);
+      const bc = parseColor(style.borderTopColor);
+      const canvasText = probeSystemColor("CanvasText");
+      if (canvasText && bc && Math.abs(contrast(bc, canvasText)) > 1.01) {
+        reasons.push(`resembles: forced-colors hint button border is not CanvasText`);
+      }
+    }
+  }
+
+  return reasons;
+}
+
+/** A `CanvasText` colour read through a throwaway probe (matrix 118). */
+function probeSystemColor(name: string): [number, number, number, number] | null {
+  const probe = document.createElement("span");
+  probe.style.color = name;
+  probe.style.position = "absolute";
+  document.body.appendChild(probe);
+  const value = getComputedStyle(probe).color;
+  probe.remove();
+  return parseColor(value);
+}
+
+/** Matrix 122: the Compare and Merge-into-device dialogs opened from the hint.
+ *  The device is pre-checked and focused, the submit is enabled but never
+ *  focused, and an absent preselect leaves the dialog unchecked. */
+function resemblesDialogReasons(reasons: string[], scenario: string): void {
+  const expectChecked = !(scenario.endsWith("-absent") || scenario.endsWith("-shipped"));
+  const isOpen = (host: Element | undefined): boolean =>
+    Boolean((host?.shadowRoot?.querySelector("dialog") as HTMLDialogElement | null)?.open);
+  // The device the hint names: the dialog must pre-check exactly this row, not
+  // whichever row happens to be first (matrix 122).
+  const detailRow = hostOf("PG-CANDIDATE-DETAIL")?.row as
+    | { resembles?: { uuid?: unknown } | null }
+    | undefined;
+  const hintUuid = typeof detailRow?.resembles?.uuid === "string" ? detailRow.resembles.uuid : null;
+
+  // A scenario whose steps open a dialog from the hint must end with that dialog
+  // open: a shut dialog is a matrix 122 failure, never a silent skip. The `cta`
+  // cell probes would still match pg-dialog's kept-mounted, hidden submit label,
+  // so without this the matrix could pass on a closed dialog.
+  const compareHost = hostOf("PG-COMPARE-DIALOG");
+  if (scenario.startsWith("hint-compare")) {
+    if (!compareHost || !isOpen(compareHost)) {
+      reasons.push("resembles: the Compare dialog did not open (matrix 122)");
+      return;
+    }
+    const radios = Array.from(
+      compareHost.shadowRoot?.querySelectorAll<HTMLInputElement>('input[type="radio"]') ?? [],
+    );
+    const checked = radios.filter((r) => r.checked);
+    if (expectChecked && checked.length !== 1) {
+      reasons.push(`resembles: the Compare picker has ${checked.length} checked radios (want 1)`);
+    }
+    if (!expectChecked && checked.length !== 0) {
+      reasons.push(`resembles: an absent preselect still checked a Compare radio (matrix 122)`);
+    }
+    const active = deepActiveElement();
+    if (expectChecked && checked[0] && active !== checked[0]) {
+      reasons.push("resembles: the pre-checked Compare radio is not the focused element");
+    }
+    if (expectChecked && checked[0] && hintUuid !== null && checked[0].value !== `device|${hintUuid}`) {
+      reasons.push(
+        `resembles: the Compare picker pre-checked "${checked[0].value}", not the hinted device (matrix 122)`,
+      );
+    }
+    const submit = compareHost.shadowRoot?.querySelector(".footer pg-button");
+    if (submit && deepActiveElement() === submit.shadowRoot?.querySelector("button")) {
+      reasons.push("resembles: the Compare submit is the initial focus (matrix 122)");
+    }
+    // Matrix 122: a dialog opened by keyboard shows the shipped :focus-visible
+    // ring on its preselected radio (the `.mark` sibling draws the outline).
+    if (scenario.endsWith("-keyboard") && expectChecked && checked[0]) {
+      if (!checked[0].matches(":focus-visible")) {
+        reasons.push("resembles: the keyboard-opened Compare radio has no :focus-visible ring");
+      }
+      const mark = checked[0].parentElement?.querySelector(".mark") as Element | null;
+      if (mark && getComputedStyle(mark).outlineStyle === "none") {
+        reasons.push("resembles: the keyboard-opened Compare .mark shows no outline");
+      }
+    }
+  }
+
+  const mergeHost = hostOf("PG-MERGE-DEVICE-DIALOG");
+  if (scenario.startsWith("hint-merge")) {
+    if (!mergeHost || !isOpen(mergeHost)) {
+      reasons.push("resembles: the Merge dialog did not open (matrix 122)");
+      return;
+    }
+    const radios = Array.from(
+      mergeHost.shadowRoot?.querySelectorAll<HTMLInputElement>('input[type="radio"]') ?? [],
+    );
+    const checked = radios.filter((r) => r.checked);
+    if (expectChecked && checked.length !== 1) {
+      reasons.push(`resembles: the Merge picker has ${checked.length} checked radios (want 1)`);
+    }
+    if (!expectChecked && checked.length !== 0) {
+      reasons.push(`resembles: an absent preselect still checked a Merge radio (matrix 122)`);
+    }
+    const active = deepActiveElement();
+    if (expectChecked && checked[0] && active !== checked[0]) {
+      reasons.push("resembles: the pre-checked Merge radio is not the focused element");
+    }
+    if (expectChecked && checked[0] && hintUuid !== null && checked[0].value !== hintUuid) {
+      reasons.push(
+        `resembles: the Merge picker pre-checked "${checked[0].value}", not the hinted device (matrix 122)`,
+      );
+    }
+    const submit = mergeHost.shadowRoot?.querySelector(".footer pg-button");
+    if (submit && deepActiveElement() === submit.shadowRoot?.querySelector("button")) {
+      reasons.push("resembles: the Merge submit is the initial focus (matrix 122)");
+    }
+  }
+}
+
 /** The row checks that apply to a surface, run per scenario (plan 11-08). */
 export function rowCheckReasons(surface: string): string[] {
   const reasons: string[] = [];
@@ -2195,9 +3029,28 @@ export function rowCheckReasons(surface: string): string[] {
     surface === "compare" ||
     surface === "devices" ||
     surface === "traces" ||
-    surface === "share"
+    surface === "share" ||
+    surface === "training" ||
+    surface === "resembles"
   ) {
     reasons.push(...phoneLayoutReasons());
+  }
+  if (
+    surface === "capture" ||
+    surface === "compare" ||
+    surface === "devices" ||
+    surface === "traces" ||
+    surface === "share" ||
+    surface === "training" ||
+    surface === "resembles"
+  ) {
+    reasons.push(...tabStripReasons());
+  }
+  if (surface === "training") {
+    reasons.push(...trainingSurfaceReasons());
+  }
+  if (surface === "resembles") {
+    reasons.push(...resemblesSurfaceReasons());
   }
   if (surface === "merge") {
     reasons.push(...mergeSurfaceReasons());

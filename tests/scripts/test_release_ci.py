@@ -33,12 +33,16 @@ project's canonical test environment (WSL AlmaLinux-10 locally, Linux in
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -603,6 +607,18 @@ def _gitlab_ci() -> dict:
     return yaml.safe_load(_GITLAB_CI.read_text(encoding="utf-8"))
 
 
+def _changes_summary():
+    """The loaded ci/changes_summary.py module; skips when absent (the public tree)."""
+    path = _REPO_ROOT / "ci" / "changes_summary.py"
+    if not path.exists():
+        pytest.skip("ci/changes_summary.py is not part of the public tree")
+    spec = importlib.util.spec_from_file_location("changes_summary", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _mr_changes(job: dict) -> list[str]:
     """The `changes` list of the job's merge-request rule."""
     for rule in job["rules"]:
@@ -631,7 +647,7 @@ def test_receiver_job_rules() -> None:
     job = _gitlab_ci()["receiver-test"]
     rules = job["rules"]
 
-    # the .validate-jobs shape: the first rule skips a tag by its presence, no regex
+    # the &skip-tag anchor shape: the first rule skips a tag by its presence, no regex
     assert rules[0] == {"if": "$CI_COMMIT_TAG", "when": "never"}
     assert not any("=~" in rule.get("if", "") for rule in rules)
     # a regex here would make the three-pattern pin of the tag filters count four
@@ -1083,11 +1099,31 @@ def _rule_matches(expression: str, variables: dict[str, str]) -> bool:
     raise ValueError(f"unmodelled rule expression: {expression!r}")
 
 
-def _first_rule_runs(rules: list[dict], variables: dict[str, str]) -> bool:
-    """GitLab's rule order: the first matching rule decides; `changes` is assumed to match."""
+def _first_rule_runs(
+    rules: list[dict], variables: dict[str, str], changed: list[str] | None = None
+) -> bool:
+    """GitLab's rule order: the first rule whose `if` and `changes` match decides.
+
+    A rule's `if` is evaluated before `changed` is consulted, so web, schedule and
+    tag simulations (``changed=None``) pass over merge-request rules without
+    raising. A rule whose `if` matches and that carries `changes` raises ValueError
+    when ``changed`` is None, or when `changes` is not a list; when no changed path
+    full-matches a pattern, evaluation falls through to the next rule.
+    """
     for rule in rules:
+        if "changes" in rule and not isinstance(rule["changes"], list):
+            raise ValueError(f"rule changes must be a list: {rule!r}")
         if "if" in rule and not _rule_matches(rule["if"], variables):
             continue
+        if "changes" in rule:
+            if changed is None:
+                raise ValueError(f"rule needs changed paths to evaluate changes: {rule!r}")
+            if not any(
+                PurePosixPath(path).full_match(pattern)
+                for path in changed
+                for pattern in rule["changes"]
+            ):
+                continue
         return rule.get("when", "on_success") not in ("never", "manual")
     return False
 
@@ -1108,16 +1144,21 @@ def _job_rules(ci: dict, name: str) -> list[dict] | None:
 _NOT_JOBS = {"workflow", "default", "stages", "variables", "include"}
 
 
-def _pipeline_jobs(ci: dict, **variables: str) -> set[str] | None:
-    """The jobs a pipeline with these variables runs, or None when the workflow creates none."""
-    if not _first_rule_runs(ci["workflow"]["rules"], variables):
+def _pipeline_jobs(
+    ci: dict, changed: list[str] | None = None, **variables: str
+) -> set[str] | None:
+    """The jobs a pipeline with these variables (and changed paths) runs.
+
+    Returns None when the workflow creates no pipeline.
+    """
+    if not _first_rule_runs(ci["workflow"]["rules"], variables, changed):
         return None
     jobs: set[str] = set()
     for name, job in ci.items():
         if name in _NOT_JOBS or name.startswith(".") or not isinstance(job, dict):
             continue
         rules = _job_rules(ci, name)
-        if rules is None or _first_rule_runs(rules, variables):
+        if rules is None or _first_rule_runs(rules, variables, changed):
             jobs.add(name)
     return jobs
 
@@ -1136,7 +1177,9 @@ def test_tag_pipelines_do_not_cross() -> None:
     for tag in ("receiver-v1.2", "receiver-v1.2.3b1"):
         assert _pipeline_jobs(ci, **_tag_pipeline(tag)) is None, tag
 
-    merge_request = _pipeline_jobs(ci, CI_PIPELINE_SOURCE="merge_request_event")
+    merge_request = _pipeline_jobs(
+        ci, changed=[".gitlab-ci.yml"], CI_PIPELINE_SOURCE="merge_request_event"
+    )
     assert merge_request is not None
     assert "receiver-image" in merge_request
     assert "receiver-image-publish" not in merge_request
@@ -1155,3 +1198,678 @@ def test_rule_evaluator_rejects_unknown_expressions() -> None:
     assert not _rule_matches("$A", {})
     assert _rule_matches("$A =~ /^b+$/", {"A": "bbb"})
     assert not _rule_matches("$A =~ /^b+$/", {})
+
+
+# --- merge-request scoping and changes-summary (plan 19-01, D-01..D-11) ----------------------
+
+_TODAY_WEB = {"hassfest", "musl-gate", "pytest", "export-dry-run", "frontend", "receiver-test"}
+_TODAY_SCHEDULE = {"hassfest", "musl-gate", "pytest", "export-dry-run", "frontend"}
+_TODAY_TAG = {"release-check", "export-github"}
+_TODAY_FORCED_TAG = {
+    "hassfest",
+    "musl-gate",
+    "pytest",
+    "export-dry-run",
+    "frontend",
+    "release-check",
+    "export-github",
+}
+_TODAY_RECEIVER_TAG = {"receiver-image-publish"}
+
+# Advisory review keeps its own inclusion allowlist; changes-summary never selects it.
+_UNSCOPED_BY_SUMMARY = {"code-review"}
+
+
+def test_rule_model_evaluates_if_before_changes() -> None:
+    """The `if` clause decides before `changes` is read, and malformed `changes` raises."""
+    rules = [{"if": '$CI_PIPELINE_SOURCE == "merge_request_event"', "changes": ["docs/**/*"]}]
+    assert _first_rule_runs(rules, {"CI_PIPELINE_SOURCE": "web"}, changed=None) is False
+    with pytest.raises(ValueError):
+        _first_rule_runs(rules, {"CI_PIPELINE_SOURCE": "merge_request_event"}, changed=None)
+    assert _first_rule_runs(rules, {"CI_PIPELINE_SOURCE": "merge_request_event"}, changed=["docs/a.md"])
+    assert not _first_rule_runs(rules, {"CI_PIPELINE_SOURCE": "merge_request_event"}, changed=["src/a.py"])
+    with pytest.raises(ValueError):
+        _first_rule_runs(
+            [{"if": '$CI_PIPELINE_SOURCE == "merge_request_event"', "changes": "docs/**/*"}],
+            {"CI_PIPELINE_SOURCE": "merge_request_event"},
+            changed=["docs/a.md"],
+        )
+
+    ci = _gitlab_ci()
+    assert isinstance(_pipeline_jobs(ci, CI_PIPELINE_SOURCE="web"), set)
+    assert isinstance(_pipeline_jobs(ci, CI_PIPELINE_SOURCE="schedule"), set)
+
+
+def test_release_pipelines_keep_todays_job_sets() -> None:
+    """D-01/SC4: tag, forced-tag, schedule and receiver-tag sets are unchanged; web adds changes-summary."""
+    ci = _gitlab_ci()
+    assert _pipeline_jobs(ci, CI_PIPELINE_SOURCE="schedule") == _TODAY_SCHEDULE
+    assert _pipeline_jobs(ci, CI_PIPELINE_SOURCE="web") == _TODAY_WEB | {"changes-summary"}
+    assert _pipeline_jobs(ci, **_tag_pipeline("0.7.0")) == _TODAY_TAG
+    assert _pipeline_jobs(ci, **_tag_pipeline("0.7.0b1")) == _TODAY_TAG
+    assert _pipeline_jobs(ci, **_tag_pipeline("0.7.0"), RELEASE_VALIDATE="1") == _TODAY_FORCED_TAG
+    assert _pipeline_jobs(ci, **_tag_pipeline("receiver-v1.2.3")) == _TODAY_RECEIVER_TAG
+
+
+_CODE_ONLY_JOBS = {"changes-summary", "hassfest", "musl-gate", "pytest", "export-dry-run", "code-review"}
+_DOCS_ONLY_JOBS = {"changes-summary", "pytest-docs", "export-dry-run"}
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        ([".planning/STATE.md"], {"changes-summary"}),
+        (
+            [".gitlab-ci.yml"],
+            {
+                "changes-summary",
+                "hassfest",
+                "musl-gate",
+                "pytest",
+                "pytest-docs",
+                "export-dry-run",
+                "frontend",
+                "receiver-test",
+                "receiver-image",
+                "code-review",
+            },
+        ),
+        (["docs/CAPTURE.md"], _DOCS_ONLY_JOBS),
+        (["README.md"], _DOCS_ONLY_JOBS),
+        (
+            ["frontend/test/format.test.ts"],
+            {"changes-summary", "frontend", "pytest-docs", "export-dry-run", "code-review"},
+        ),
+        (
+            ["frontend/src/i18n/en.ts"],
+            {"changes-summary", "frontend", "pytest-docs", "export-dry-run", "code-review", "pytest"},
+        ),
+        (["custom_components/powerguesser/sensor.py"], _CODE_ONLY_JOBS),
+        ([".planning/STATE.md", "custom_components/powerguesser/sensor.py"], _CODE_ONLY_JOBS),
+        (
+            ["receiver/pg_receiver/limits.py"],
+            {"changes-summary", "pytest", "receiver-test", "receiver-image", "code-review"},
+        ),
+        (
+            ["custom_components/powerguesser/panel/powerguesser-panel.js"],
+            {
+                "changes-summary",
+                "hassfest",
+                "musl-gate",
+                "pytest",
+                "export-dry-run",
+                "frontend",
+                "code-review",
+            },
+        ),
+        (
+            ["docs/bundle-schema-v1.json"],
+            {"changes-summary", "pytest", "pytest-docs", "export-dry-run", "receiver-test", "receiver-image"},
+        ),
+        ([".githooks/pre-commit"], {"changes-summary", "code-review"}),
+        (["renovate.json"], {"changes-summary"}),
+        ([".github/workflows/validate.yml"], _DOCS_ONLY_JOBS),
+        (["ci/export_github.sh"], {"changes-summary", "pytest", "export-dry-run", "code-review"}),
+    ],
+    ids=[
+        "planning-only",
+        "ci-only",
+        "docs-only",
+        "readme-only",
+        "frontend-only",
+        "frontend-i18n",
+        "code-only",
+        "mixed",
+        "receiver-only",
+        "panel-bundle",
+        "bundle-schema",
+        "githooks-only",
+        "renovate-only",
+        "github-only",
+        "export-script",
+    ],
+)
+def test_mr_matrix_job_sets(changed: list[str], expected: set[str]) -> None:
+    """Each changed-path set selects exactly its jobs in the model and in classify()."""
+    ci = _gitlab_ci()
+    summary = _changes_summary()
+    jobs = _pipeline_jobs(ci, changed=changed, CI_PIPELINE_SOURCE="merge_request_event")
+    assert jobs == expected
+    selected, unknown = summary.classify(changed)
+    assert unknown == []
+    assert set(selected) == expected - {"changes-summary", "code-review"}
+
+
+def test_summary_patterns_equal_job_changes() -> None:
+    """JOB_PATTERNS equals every scoped job's MR changes list; D-11 rule constraints hold."""
+    ci = _gitlab_ci()
+    summary = _changes_summary()
+    text = _GITLAB_CI.read_text(encoding="utf-8")
+
+    mr_change_jobs = set()
+    for job_name, patterns in summary.JOB_PATTERNS.items():
+        changes = _mr_changes(ci[job_name])
+        assert sorted(changes) == sorted(patterns), job_name
+        assert len(changes) < 50, f"{job_name} has {len(changes)} patterns (limit < 50)"
+
+    for name, job in ci.items():
+        if name in _NOT_JOBS or name.startswith(".") or not isinstance(job, dict):
+            continue
+        rules = _job_rules(ci, name) or []
+        for rule in rules:
+            if "changes" in rule:
+                assert "if" in rule and "merge_request_event" in rule["if"], (name, rule)
+                assert len(rule["changes"]) < 50, (name, len(rule["changes"]))
+                mr_change_jobs.add(name)
+            if "if" not in rule:
+                assert rule.get("when") == "manual", (name, rule)
+
+    assert mr_change_jobs - _UNSCOPED_BY_SUMMARY == set(summary.JOB_PATTERNS)
+    assert len(summary.JOB_PATTERNS["receiver-image"]) < 50
+    assert len(_mr_changes(ci["receiver-image"])) < 50
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            assert "!reference" not in stripped, line
+
+
+def test_every_tracked_file_is_in_a_known_area() -> None:
+    """Every git-tracked file matches at least one JOB_PATTERNS or NO_JOB_PATTERNS glob."""
+    _gitlab_ci()
+    summary = _changes_summary()
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=_REPO_ROOT, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+    assert tracked, "no tracked files found"
+    selected, unknown = summary.classify(tracked)
+    assert unknown == []
+    assert selected
+
+
+def test_prefix_lookalikes_are_unknown() -> None:
+    """Whole-path full_match never treats a shared prefix as a known area (edge CI-02)."""
+    _gitlab_ci()
+    summary = _changes_summary()
+    paths = ["docsx/a.md", "README.md.bak", "tests_old/x.py", "uv.lock"]
+    selected, unknown = summary.classify(paths)
+    assert selected == []
+    assert unknown == sorted(paths)
+
+
+# --- pytest-docs and read guards (plan 19-01 Task 2, D-06, D-07, D-03) -----------------------
+
+# Tests whose source hits the doc-reader tripwire without reading a repository doc.
+_NOT_DOC_READERS = {
+    "tests/ha/test_upgrade_fixtures.py": "names tests/fixtures/upgrade/README.md in its docstring only",
+    "tests/scripts/test_render_accuracy_table.py": "writes a README template into tmp_path and never reads the repository README",
+}
+
+_DOC_READER_RE = re.compile(r"[\"']docs[\"']|docs/|README|CONTRIBUTING|NOTICE|LICENSE|\.github")
+_FRONTEND_TOKEN_RE = re.compile(r"^frontend/[A-Za-z0-9_./-]+$")
+
+
+def _tracked_test_files() -> list[Path]:
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--", "tests/"],
+        cwd=_REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return sorted(
+        _REPO_ROOT / p for p in out.split("\0") if p.startswith("tests/") and p.endswith(".py")
+    )
+
+
+def _resolve_test_module(dotted: str) -> Path | None:
+    rel = dotted.replace(".", "/")
+    for candidate in (f"{rel}.py", f"{rel}/__init__.py"):
+        path = _REPO_ROOT / candidate
+        if path.is_file():
+            return path
+    return None
+
+
+def _imported_test_modules(module_path: Path) -> set[Path]:
+    """Tracked tests/**/*.py files imported via `from tests.X import ...` or `import tests.X`."""
+    tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+    found: set[Path] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "tests" or alias.name.startswith("tests."):
+                    hit = _resolve_test_module(alias.name)
+                    if hit is not None:
+                        found.add(hit)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            if node.module == "tests" or node.module.startswith("tests."):
+                hit = _resolve_test_module(node.module)
+                if hit is not None:
+                    found.add(hit)
+                for alias in node.names:
+                    sub = _resolve_test_module(f"{node.module}.{alias.name}")
+                    if sub is not None:
+                        found.add(sub)
+    found.discard(module_path)
+    return found
+
+
+def _transitive_test_imports(module_path: Path) -> set[Path]:
+    seen: set[Path] = set()
+    stack = list(_imported_test_modules(module_path))
+    while stack:
+        current = stack.pop()
+        if current in seen or current == module_path:
+            continue
+        seen.add(current)
+        stack.extend(_imported_test_modules(current))
+    return seen
+
+
+def _div_operands(node: ast.AST) -> list[ast.AST]:
+    """Flatten a left-associative `/` chain into [leftmost, seg1, seg2, ...]."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return [*_div_operands(node.left), node.right]
+    return [node]
+
+
+def _frontend_paths_read(module_path: Path) -> set[str]:
+    """Frontend paths a Python module reads via `/` joins or whitespace-free path literals.
+
+    A bare `_ROOT / "frontend"` directory handle is not a file read, and an assertion
+    message such as "frontend/src/lib/api.ts is missing" holds spaces and is ignored.
+    """
+    tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+    inner_lefts = {
+        id(node.left)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div)
+    }
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _FRONTEND_TOKEN_RE.match(node.value):
+                found.add(node.value)
+        elif (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and id(node) not in inner_lefts
+        ):
+            operands = _div_operands(node)
+            for index, operand in enumerate(operands):
+                if isinstance(operand, ast.Constant) and operand.value == "frontend":
+                    segments: list[str] = []
+                    for rest in operands[index + 1 :]:
+                        if isinstance(rest, ast.Constant) and isinstance(rest.value, str):
+                            segments.append(rest.value)
+                        else:
+                            break
+                    if segments:
+                        found.add("/".join(["frontend", *segments]))
+    return found
+
+
+def _pytest_doc_tests() -> list[str]:
+    job = _gitlab_ci()["pytest-docs"]
+    return job["variables"]["PYTEST_DOC_TESTS"].split()
+
+
+def test_pytest_docs_job_shape() -> None:
+    """pytest-docs: MR-only validate job running the doc-reading test files in one unsplit pass."""
+    ci = _gitlab_ci()
+    summary = _changes_summary()
+    job = ci["pytest-docs"]
+
+    assert job["stage"] == "validate"
+    assert job["image"] == "python:3.14"
+    assert job.get("timeout"), "pytest-docs needs a timeout"
+    assert "sh ci/pytest.sh $PYTEST_DOC_TESTS" in job["script"]
+    assert len(job["rules"]) == 1, job["rules"]
+    rule = job["rules"][0]
+    assert "merge_request_event" in rule["if"]
+    assert rule["changes"] == list(summary.JOB_PATTERNS["pytest-docs"])
+    for rel in _pytest_doc_tests():
+        assert (_REPO_ROOT / rel).is_file(), f"PYTEST_DOC_TESTS entry {rel} is missing"
+
+
+def test_doc_reading_tests_run_in_pytest_docs() -> None:
+    """Every test module reading docs/README/CONTRIBUTING/NOTICE/LICENSE/.github (or importing one) runs in pytest-docs."""
+    _gitlab_ci()
+    doc_tests = set(_pytest_doc_tests())
+    tracked = _tracked_test_files()
+    tracked_rel = {p.relative_to(_REPO_ROOT).as_posix(): p for p in tracked}
+
+    hits = {
+        rel
+        for rel, path in tracked_rel.items()
+        if _DOC_READER_RE.search(path.read_text(encoding="utf-8"))
+    }
+    for excluded, reason in _NOT_DOC_READERS.items():
+        assert excluded in tracked_rel, f"stale _NOT_DOC_READERS entry {excluded} ({reason})"
+        assert excluded in hits, f"{excluded} no longer hits the doc-reader regex ({reason})"
+
+    doc_modules = {tracked_rel[rel] for rel in hits - set(_NOT_DOC_READERS)}
+    covered = set(doc_modules)
+    for path in tracked:
+        if _transitive_test_imports(path) & doc_modules:
+            covered.add(path)
+
+    missing = sorted(
+        p.relative_to(_REPO_ROOT).as_posix()
+        for p in covered
+        if p.relative_to(_REPO_ROOT).as_posix() not in doc_tests
+    )
+    assert missing == [], f"doc-reading test modules missing from PYTEST_DOC_TESTS: {missing}"
+
+
+def test_frontend_paths_read_by_python_tests_select_their_job() -> None:
+    """Every frontend path a Python test reads (directly or via imported test modules) selects its job."""
+    ci = _gitlab_ci()
+    summary = _changes_summary()
+    doc_tests = set(_pytest_doc_tests())
+    pytest_patterns = tuple(summary.JOB_PATTERNS["pytest"])
+    docs_patterns = tuple(summary.JOB_PATTERNS["pytest-docs"])
+
+    effective: dict[Path, set[str]] = {}
+    for path in _tracked_test_files():
+        paths = set(_frontend_paths_read(path))
+        for imported in _transitive_test_imports(path):
+            paths |= _frontend_paths_read(imported)
+        effective[path] = paths
+        patterns = docs_patterns if path.relative_to(_REPO_ROOT).as_posix() in doc_tests else pytest_patterns
+        for rel in sorted(paths):
+            assert any(PurePosixPath(rel).full_match(p) for p in patterns), (
+                f"{path.relative_to(_REPO_ROOT)} reads {rel}, which selects no job in its pipeline"
+            )
+
+    union = set().union(*effective.values())
+    assert "frontend/src/i18n/en.ts" in union
+    assert "frontend/src/lib/api.ts" in union
+    assert "frontend/src/components/pg-share-privacy-card.ts" in union
+    assert "frontend" not in union
+    assert "frontend/src/components/pg-share-privacy-card.ts is missing" not in union
+
+
+def test_paths_read_by_frontend_tests_select_the_frontend_job() -> None:
+    """Repository files read by frontend tests or the panel build outside frontend/ select frontend."""
+    _gitlab_ci()
+    summary = _changes_summary()
+    frontend_patterns = tuple(summary.JOB_PATTERNS["frontend"])
+    # Only frontend/**/*.ts (npm test / typecheck) and top-level frontend/*.mjs
+    # (build.mjs) run in the frontend CI job. PurePosixPath.full_match's `*` never
+    # crosses `/`, so frontend/dev/**/*.mjs (dev/ha/e2e.mjs, dev/serve.mjs,
+    # dev/audit.mjs — the local Docker and audit harness, where e2e.mjs's
+    # "../../.." repo-root handle normalizes to ".") is deliberately not scanned.
+    scanned = [
+        _REPO_ROOT / p
+        for p in subprocess.run(
+            ["git", "ls-files"], cwd=_REPO_ROOT, capture_output=True, text=True, check=True
+        ).stdout.splitlines()
+        if PurePosixPath(p).full_match("frontend/**/*.ts") or PurePosixPath(p).full_match("frontend/*.mjs")
+    ]
+    assert scanned, "no frontend test or build files found"
+
+    outside: set[str] = set()
+    for path in scanned:
+        text = path.read_text(encoding="utf-8")
+        rel_dir = path.parent.relative_to(_REPO_ROOT).as_posix()
+        for match in re.finditer(r"""["'`](\.\./[^"'`]*)["'`]""", text):
+            resolved = posixpath.normpath(posixpath.join(rel_dir, match.group(1)))
+            if resolved != "frontend" and not resolved.startswith("frontend/"):
+                outside.add(resolved)
+
+    assert outside, "expected frontend tests or build.mjs to read repository files outside frontend/"
+    for rel in sorted(outside):
+        assert any(PurePosixPath(rel).full_match(p) for p in frontend_patterns), (
+            f"{rel} is read by a frontend test/build but selects no frontend job"
+        )
+    assert "tests/fixtures/panel/golden.json" in outside
+    assert "custom_components/powerguesser/panel/powerguesser-panel.js" in outside
+
+
+def test_every_exported_file_selects_export_and_a_pytest_job() -> None:
+    """Every tracked file inside the export ALLOWLIST selects export-dry-run and a pytest job."""
+    _gitlab_ci()
+    summary = _changes_summary()
+    if not _EXPORT_SCRIPT.exists():
+        pytest.skip("ci/export_github.sh is not part of the public tree")
+    match = re.search(r'^ALLOWLIST="([^"]*)"', _EXPORT_SCRIPT.read_text(encoding="utf-8"), re.M)
+    assert match, "ALLOWLIST line not found"
+    entries = match.group(1).split()
+    includes = [e for e in entries if not e.startswith(":(exclude)")]
+    excludes = [e.removeprefix(":(exclude)") for e in entries if e.startswith(":(exclude)")]
+
+    def under(rel: str, entry: str) -> bool:
+        return rel == entry or rel.startswith(entry.rstrip("/") + "/")
+
+    checked = 0
+    for rel in subprocess.run(
+        ["git", "ls-files"], cwd=_REPO_ROOT, capture_output=True, text=True, check=True
+    ).stdout.splitlines():
+        if not any(under(rel, e) for e in includes) or any(under(rel, e) for e in excludes):
+            continue
+        checked += 1
+        selected, unknown = summary.classify([rel])
+        assert unknown == [], rel
+        assert "export-dry-run" in selected, f"exported file {rel} does not select export-dry-run"
+        assert {"pytest", "pytest-docs"} & set(selected), (
+            f"exported file {rel} selects neither pytest nor pytest-docs"
+        )
+    assert checked > 0
+
+
+def _summary_run(
+    tmp_path: Path, commits: list[dict[str, str]], env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run ci/changes_summary.py in a temporary git repo with one base commit plus `commits`."""
+    script = _REPO_ROOT / "ci" / "changes_summary.py"
+    if not script.exists():
+        pytest.skip("ci/changes_summary.py is not part of the public tree")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_env = dict(os.environ)
+    for key in ("GIT_INDEX_FILE", "GIT_DIR", "GIT_WORK_TREE"):
+        git_env.pop(key, None)
+    git_env.update(
+        {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+    )
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=repo, env=git_env, capture_output=True, text=True, check=True
+        ).stdout.strip()
+
+    git("init", "-q")
+    (repo / "seed.txt").write_text("seed\n", encoding="utf-8")
+    git("add", "seed.txt")
+    git("commit", "-q", "-m", "base")
+    base = git("rev-parse", "HEAD")
+
+    head = base
+    for files in commits:
+        for rel, content in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", "case")
+        head = git("rev-parse", "HEAD")
+
+    run_env = dict(git_env)
+    run_env.pop("CI_MERGE_REQUEST_DIFF_BASE_SHA", None)
+    run_env.pop("CI_COMMIT_SHA", None)
+    run_env["CI_PIPELINE_SOURCE"] = "merge_request_event"
+    run_env.update({"CI_MERGE_REQUEST_DIFF_BASE_SHA": base, "CI_COMMIT_SHA": head})
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        [sys.executable, str(script)],
+        cwd=repo,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_summary_cli_names_every_unknown_path(tmp_path: Path) -> None:
+    """Every unknown path is named on stderr in sorted order and exits 1."""
+    proc = _summary_run(tmp_path, [{"uv.lock": "lock\n", "docsx/a.md": "doc\n"}])
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    lines = [line for line in proc.stderr.splitlines() if line.startswith("ERROR: ")]
+    assert len(lines) == 2, proc.stderr
+    assert lines[0].startswith("ERROR: docsx/a.md matches no known area")
+    assert lines[1].startswith("ERROR: uv.lock matches no known area")
+
+
+def test_summary_cli_planning_only_selects_none(tmp_path: Path) -> None:
+    """Planning-only diff selects no job and drops the trailing NUL of git's -z output."""
+    proc = _summary_run(tmp_path, [{".planning/STATE.md": "state\n"}])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert ".planning/STATE.md -> no job" in proc.stdout
+    assert "selected jobs: none" in proc.stdout
+    assert "UNKNOWN" not in proc.stdout
+    assert "UNKNOWN" not in proc.stderr
+
+
+def test_summary_cli_empty_diff(tmp_path: Path) -> None:
+    """An empty merge-request diff prints 'no changed files' and exits 0."""
+    proc = _summary_run(tmp_path, [])
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "changes-summary: no changed files; no scoped job selected" in proc.stdout
+
+
+def test_summary_cli_fails_closed_without_a_base(tmp_path: Path) -> None:
+    """An empty CI_MERGE_REQUEST_DIFF_BASE_SHA exits 2 with an ERROR."""
+    proc = _summary_run(tmp_path, [], env={"CI_MERGE_REQUEST_DIFF_BASE_SHA": ""})
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "ERROR: CI_MERGE_REQUEST_DIFF_BASE_SHA or CI_COMMIT_SHA is empty" in proc.stderr
+
+
+@pytest.mark.parametrize("bad_base", ["0" * 40, "--stat"], ids=["forty-zeros", "option-like"])
+def test_summary_cli_fails_closed_on_a_bad_base(tmp_path: Path, bad_base: str) -> None:
+    """An unknown or option-looking base fails git diff (--end-of-options) and exits 2."""
+    proc = _summary_run(tmp_path, [], env={"CI_MERGE_REQUEST_DIFF_BASE_SHA": bad_base})
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert f"ERROR: git diff {bad_base} " in proc.stderr
+
+
+def test_summary_cli_web_is_not_scoped(tmp_path: Path) -> None:
+    """Non-merge-request pipelines print the not-scoped line and exit 0."""
+    proc = _summary_run(tmp_path, [], env={"CI_PIPELINE_SOURCE": "web"})
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "changes-summary: web pipeline, not scoped: every job runs as before" in proc.stdout
+
+
+# --- release gate and exported docs (plan 19-01 Task 3, D-02) --------------------------------
+
+
+def _gate_section() -> str:
+    if not _RELEASING_DOC.exists():
+        pytest.skip("docs/releases/RELEASING.md is not part of the public tree")
+    text = _RELEASING_DOC.read_text(encoding="utf-8")
+    start = text.index("## 1. The D-34 gate")
+    end = text.index("## 2. ", start)
+    return text[start:end]
+
+
+def _jobs_check_program(section: str) -> str:
+    start_marker = "JOBS_CHECK='\n"
+    start = section.index(start_marker) + len(start_marker)
+    end = section.index("\n'\n", start)
+    return section[start:end]
+
+
+def test_releasing_gate_checks_the_pytest_and_export_jobs() -> None:
+    """JOBS_CHECK refuses a release MR pipeline without all pytest shards and export-dry-run green."""
+    section = _gate_section()
+    program = _jobs_check_program(section)
+    assert "'" not in program, "JOBS_CHECK must use double quotes only (no apostrophes)"
+    for needle in ("pipelines/$PIPE_ID/jobs", 'python -c "$JOBS_CHECK"', "pipelines?per_page=100", "MR_SHA"):
+        assert needle in section, f"gate lacks {needle}"
+    assert sum(1 for line in section.splitlines() if line.strip() == 'if [ -n "$MR" ]; then') == 2
+
+    releasing = _RELEASING_DOC.read_text(encoding="utf-8")
+    pre = releasing[releasing.index("## Preconditions") : releasing.index("## Privacy release checklist")]
+    bullets = pre.split("\n- ")
+    assert any(
+        "Settled by the owner" in b and "newest merge on main" in b for b in bullets
+    ), "Preconditions lacks the settled release-ordering rule"
+    assert not any(
+        "PROPOSED" in b or "awaiting owner confirmation" in b for b in bullets
+    ), "Preconditions still carries the release-ordering rule as a proposal"
+
+    def shard_jobs(total: int = 6) -> list[dict]:
+        return [
+            {"id": i, "name": f"pytest {i}/{total}", "status": "success"}
+            for i in range(1, total + 1)
+        ]
+
+    base = [
+        *shard_jobs(6),
+        {"id": 10, "name": "export-dry-run", "status": "success"},
+        {"id": 11, "name": "pytest-docs", "status": "success"},
+        {"id": 12, "name": "changes-summary", "status": "success"},
+    ]
+
+    def run(jobs: list[dict]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", program],
+            input=json.dumps(jobs),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # (a) all shards + export-dry-run + pytest-docs + changes-summary succeed
+    ok = run(base)
+    assert ok.returncode == 0, ok.stderr
+    assert "export-dry-run succeeded" in ok.stdout
+
+    # (b) export-dry-run absent
+    missing_export = run([j for j in base if j["name"] != "export-dry-run"])
+    assert missing_export.returncode != 0
+    assert "export-dry-run" in missing_export.stderr
+
+    # (c) pytest 3/6 failed
+    failed_shard = run(
+        [{**j, "status": "failed"} if j["name"] == "pytest 3/6" else j for j in base]
+    )
+    assert failed_shard.returncode != 0
+    assert "pytest 3/6" in failed_shard.stderr
+
+    # (d) no pytest shard (scoped tip MR): points at the settled rule under Preconditions
+    no_shard = run([j for j in base if not j["name"].startswith("pytest ")])
+    assert no_shard.returncode != 0
+    assert "Preconditions" in no_shard.stderr
+    assert "settled release-ordering rule" in no_shard.stderr
+
+    # (e) missing pytest 6/6
+    missing_shard = run([j for j in base if j["name"] != "pytest 6/6"])
+    assert missing_shard.returncode != 0
+    assert "pytest 6/6" in missing_shard.stderr
+
+    # (f) older failed attempt of pytest 3/6 (lower id) is superseded by the newer success
+    older_failed = run([{"id": 1, "name": "pytest 3/6", "status": "failed"}, *base])
+    assert older_failed.returncode == 0, older_failed.stderr
+
+    # (g) newer failed attempt of pytest 3/6 (higher id) decides
+    newer_failed = run([*base, {"id": 99, "name": "pytest 3/6", "status": "failed"}])
+    assert newer_failed.returncode != 0
+    assert "pytest 3/6" in newer_failed.stderr
+
+
+def test_ci_docs_name_the_scoping_jobs() -> None:
+    """Exported docs name changes-summary and pytest-docs without naming the private area module."""
+    module_name = Path(_changes_summary().__file__).name
+    for rel in ("docs/TESTING.md", "docs/DEVELOPMENT.md"):
+        text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "changes-summary" in text, f"{rel} does not name changes-summary"
+        assert "pytest-docs" in text, f"{rel} does not name pytest-docs"
+        assert module_name not in text, f"{rel} names the private module {module_name}"

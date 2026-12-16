@@ -191,6 +191,18 @@ const SHARE_PRIVACY = readFileSync(
   new URL("../src/components/pg-share-privacy-card.ts", import.meta.url),
   "utf8",
 );
+const TRAINING_TAB = readFileSync(
+  new URL("../src/components/pg-training-tab.ts", import.meta.url),
+  "utf8",
+);
+const TRAINING_HISTORY = readFileSync(
+  new URL("../src/components/pg-training-history.ts", import.meta.url),
+  "utf8",
+);
+const TRAINING_CANCEL_DIALOG = readFileSync(
+  new URL("../src/components/pg-training-cancel-dialog.ts", import.meta.url),
+  "utf8",
+);
 const DISMISSED_LIST = readFileSync(
   new URL("../src/components/pg-dismissed-list.ts", import.meta.url),
   "utf8",
@@ -662,6 +674,74 @@ test("a failing session's reason is translated, never raw snake_case (review !26
   }
 });
 
+test("the report card composes its refused reason through the shared reportReasonText (D-24)", () => {
+  assert.match(
+    VALIDATION_REPORT,
+    /import\s*\{[^}]*reportReasonText[^}]*\}\s*from\s*"\.\.\/lib\/devices-view\.ts"/,
+    "the report card imports the shared reason helper from devices-view.ts",
+  );
+  assert.match(
+    VALIDATION_REPORT,
+    /reportReasonText\(lang, report\.reason, report\.thresholds\)/,
+    "the refused body composes through the shared helper",
+  );
+  assert.ok(
+    !/private _reason\b/.test(VALIDATION_REPORT),
+    "the private _reason is gone: one wording for the card and the Devices report (D-24)",
+  );
+  assert.ok(
+    !/report\.reason\.unknown/.test(VALIDATION_REPORT),
+    "the reason-code table lives in devices-view.ts only (one wording, D-24)",
+  );
+});
+
+test("the report card heading is a programmatic focus target (D-24; wired by 20-09)", () => {
+  assert.match(
+    VALIDATION_REPORT,
+    /<h3 class="heading pg-heading" tabindex="-1">/,
+    "the report heading takes focus",
+  );
+  assert.match(
+    VALIDATION_REPORT,
+    /focusHeading\(\): void \{\s*\(this\.renderRoot\.querySelector\("h3"\)/,
+    "focusHeading focuses the h3",
+  );
+});
+
+test("the validation strings and the reworded report.none are in both languages (D-27)", () => {
+  const keys = [
+    "training.validation.heading",
+    "training.validation.lead",
+    "training.validation.none",
+    "training.validation.run",
+    "training.validation.pending",
+    "training.validation.open",
+    "training.validation.chip.failed",
+    "training.validation.failed",
+    "training.validation.failed_nokeep",
+    "training.validation.read_error",
+    "training.toast.validation_done",
+  ];
+  for (const table of [EN_TABLE, DE_TABLE]) {
+    for (const key of keys) {
+      assert.match(
+        table,
+        new RegExp(`"${key.replace(/\./g, "\\.")}"`),
+        `both tables carry ${key}`,
+      );
+    }
+  }
+  // The reworded Devices report line names the new Run validation control.
+  assert.match(
+    EN_TABLE,
+    /No validation report yet\. Start one from the Training tab, or run the run_validation action in Home Assistant\./,
+  );
+  assert.match(
+    DE_TABLE,
+    /Noch kein Validierungsbericht\. Einen im Tab „Training“ starten oder die Aktion run_validation in Home Assistant ausführen\./,
+  );
+});
+
 test("session rows share the class rows' cell styling (review !26)", () => {
   // .sess-row was only matched by the display/columns rule: no gap, padding,
   // divider, centering or wrapping, so its cells touched while .rrow had all.
@@ -1029,6 +1109,23 @@ test("the emphasis chip only recolours its border and reasserts CanvasText (S16,
     CHIP,
     /@media \(forced-colors: active\) \{\s*\.chip,\s*\.chip\.preview,\s*\.chip\.emphasis \{\s*border-color: CanvasText;/,
     "pg-chip must reassert the CanvasText chip border in forced-colors",
+  );
+});
+
+test("pg-button's visible .btn fills its host so the host hit geometry equals the button (Phase 20 UI-REVIEW #1)", () => {
+  // BLOCKER: below 600 px container width the action row stretches the pg-button
+  // *host* while the visible .btn stayed auto-width, leaving a phantom tap zone
+  // that starts a data-sending run. The visible control must fill the host.
+  assert.match(
+    BUTTON,
+    /\.btn\s*\{[^}]*width:\s*100%;/,
+    "the .btn must fill its host (width: 100%; box-sizing: border-box)",
+  );
+  // The icon variant keeps its 44 px box: .btn.icon must win on specificity.
+  assert.match(
+    BUTTON,
+    /\.btn\.icon\s*\{[^}]*width:\s*44px;/,
+    "the icon variant keeps its explicit 44 px width",
   );
 });
 
@@ -2027,9 +2124,14 @@ test("pg-merge-device-dialog is the S26 single-select device picker (S26, D-09b)
     /protected cancelVariant\(\): ButtonVariant \{\s*return "outlined";\s*\}/,
     "the picker's cancel is outlined (S26 step 7)",
   );
-  // Nothing is preselected and the empty state focuses the cancel.
+  // The pick resets on every open: to the optional preselect (S62), else nothing,
+  // and the empty state focuses the cancel.
   const open = block(MERGE_DEVICE_DIALOG, "open(): void");
-  assert.match(open, /this\._pick = null/, "open() clears the pick (nothing preselected)");
+  assert.match(
+    open,
+    /this\._pick =[\s\S]*?:\s*null;/,
+    "open() resets the pick to the preselect, or nothing when none is passed (S62)",
+  );
   assert.match(open, /_focusCancel/, "the empty state focuses the cancel");
   // The row meta carries the validation words and the merge-pending suffix.
   const meta = block(MERGE_DEVICE_DIALOG, "private _meta(");
@@ -3582,16 +3684,871 @@ test("panel: the upload latch settles once on a committed read, shows the toast 
   assert.match(leave, /this\._uploadBanner = null;\s*this\._uploadAttempt = null;/, "leaving the tab clears the latch with the banner");
 });
 
-test("pg-tabs holds four tabs: narrow tabs size to their label, desktop tabs are unchanged (UI-SPEC tab strip row)", () => {
+test("pg-tabs holds five whole labels on one 48 px row and never overflows (D-36, D-38)", () => {
   const base = cssBlock(TABS, /\.tab \{/);
-  assert.match(base, /padding: 0 8px;/, "the narrow base padding is 8 px");
+  assert.match(base, /padding: 0 4px;/, "the narrow base padding is 4 px (D-36)");
   assert.match(base, /flex: 1 1 auto;/, "tabs size to their label and share the rest");
-  assert.match(base, /min-width: 0;/, "no minimum width below 600 px");
+  assert.match(base, /min-width: 44px;/, "every tab keeps a 44 px minimum width (D-36)");
   assert.ok(!/flex: 1 1 0;/.test(base), "the equal-width rule is gone");
-  const wide = cssBlock(TABS, /@container \(min-width: 600px\) \{\s*\.tab \{/);
-  assert.match(wide, /flex: 0 0 auto;/, "from 600 px a tab is its own width");
-  assert.match(wide, /min-width: 120px;/, "from 600 px a tab is 120 px minimum");
-  assert.match(wide, /padding: 0 16px;/, "from 600 px the 16 px padding is restated (the base is 8 px now)");
-  assert.equal((TABS.match(/padding: 0 16px;/g) ?? []).length, 1, "the desktop padding exists once, in the 600 px rule");
+  assert.match(
+    cssBlock(TABS, /\.strip \{/),
+    /flex-wrap: wrap;/,
+    "the strip wraps whole tabs as the fallback for a label set that can never fit (D-36)",
+  );
+  // D-38: the fixed-tab breakpoint moves to 648 px so the 600-647 px band uses
+  // the flexible layout; no 600 px block holds the fixed tab rule any more.
+  const wide = cssBlock(TABS, /@container \(min-width: 648px\) \{\s*\.tab \{/);
+  assert.match(wide, /flex: 0 0 auto;/, "from 648 px a tab is its own width (D-38)");
+  assert.match(wide, /min-width: 120px;/, "from 648 px a tab is 120 px minimum (D-38)");
+  assert.match(wide, /padding: 0 16px;/, "from 648 px the 16 px padding is restated");
+  assert.ok(
+    !/@container \(min-width: 600px\) \{\s*\.tab \{/.test(TABS),
+    "no 600 px block holds the fixed tab rule any more (D-38)",
+  );
+  assert.equal(
+    (TABS.match(/padding: 0 16px;/g) ?? []).length,
+    1,
+    "the desktop padding exists once, in the 648 px rule",
+  );
+  assert.match(TABS, /five labels/, "the header comment names the five labels (D-36)");
+  assert.match(TABS, /D-38/, "the header comment names the 648 px decision (D-38)");
   assert.ok(!TABS.includes("text-overflow: ellipsis"), "no ellipsis");
+});
+
+// --- Phase 20: the Training tab element (D-05, D-14, D-16, D-18; TRAIN-01..04) --
+
+test("pg-training-tab is the self-contained Training tab with a guarded definition (D-14, S53, S59)", () => {
+  assert.match(TRAINING_TAB, /customElements\.get\("pg-training-tab"\)/, "guarded definition");
+  assert.match(TRAINING_TAB, /display: block;/, "a block host");
+  assert.match(TRAINING_TAB, /container-type: inline-size;/, "the host measures its own width");
+  assert.match(TRAINING_TAB, /max-width: 720px;/, "the 720 px single column");
+  assert.match(TRAINING_TAB, /height: 232px;/, "the card 1 placeholder is 232 px (S59)");
+  assert.match(TRAINING_TAB, /height: 96px;/, "the card 2 placeholder is 96 px (S59)");
+  assert.match(TRAINING_TAB, /t\(lang, "common\.loading"\)/, "the hidden loading text");
+  assert.match(TRAINING_TAB, /aria-busy="true"/, "the first read is aria-busy");
+  assert.match(TRAINING_TAB, /t\(lang, "training\.error\.heading"\)/, "the error heading (S59)");
+  assert.match(TRAINING_TAB, /"error\.not_loaded"/, "the not-loaded block");
+  assert.match(TRAINING_TAB, /"forbidden\.heading"/, "the forbidden heading");
+  assert.match(TRAINING_TAB, /"training\.forbidden\.body"/, "the forbidden body");
+  assert.ok(!NO_UNSAFE_SINK.test(TRAINING_TAB), "text bindings only (T-20-20)");
+  assert.ok(
+    !/(?<![\w$])(innerHTML|unsafeHTML|unsafeSVG|window\.open)\b/.test(TRAINING_TAB) &&
+      !/href=/.test(TRAINING_TAB),
+    "no unsafe sink, no anchor and no window.open (T-20-20/T-20-21)",
+  );
+});
+
+test("pg-training-tab renders the four rows from the view model with one polite live region (S53, D-15)", () => {
+  assert.equal((TRAINING_TAB.match(/aria-live=/g) ?? []).length, 1, "exactly one live region");
+  assert.match(TRAINING_TAB, /aria-live="polite"/, "the live region is polite");
+  assert.match(TRAINING_TAB, /cardRows\(state, lang, this\.tz\)/, "the rows come from the view model");
+  assert.match(TRAINING_TAB, /trainingCardState\(state\)/, "the card state comes from the view model");
+  assert.match(TRAINING_TAB, /class="training-start"/, "Start has its own template class");
+  assert.match(TRAINING_TAB, /_renderStart\(lang, state\)/, "Start is rendered by its own helper (S53)");
+  assert.match(TRAINING_TAB, /"training\.start\.pending"/, "the pending label (S53 loading)");
+});
+
+test("pg-training-tab's refusal wrapper focuses with no role and wraps a danger banner (S54, D-16)", () => {
+  const refusal = TRAINING_TAB.slice(
+    TRAINING_TAB.indexOf("private _renderRefusal("),
+    TRAINING_TAB.indexOf("private _onRefusalAction"),
+  );
+  assert.ok(refusal.length > 0, "the refusal template is present");
+  assert.match(refusal, /tabindex="-1"/, "the wrapper is focusable");
+  assert.ok(
+    !/\brole=/.test(refusal),
+    "the wrapper carries no role (the danger banner holds the inner alert; review Antigravity LOW L476@45c1e89)",
+  );
+  assert.match(refusal, /variant="danger"/, "the refusal banner is danger");
+  assert.match(refusal, /refusal\.text/, "the sentence is a text binding");
+});
+
+test("pg-training-tab's busy banner is info with no action (S54, D-18)", () => {
+  const trailing = block(
+    TRAINING_TAB,
+    "private _renderTrailing(lang: Lang, state: LearningState) {",
+  );
+  assert.match(trailing, /variant="info"/, "the busy banner is info");
+  assert.match(trailing, /busyKey\(state\)/, "the text key comes from the view model");
+  assert.ok(!/actionLabel/.test(trailing), "the busy banner carries no action");
+});
+
+test("pg-training-tab stops its poll on disconnect and listens for visibility (S53 poll, D-05)", () => {
+  const connected = block(TRAINING_TAB, "connectedCallback()");
+  assert.match(
+    connected,
+    /document\.addEventListener\("visibilitychange"/,
+    "the visibilitychange listener is added",
+  );
+  assert.match(connected, /this\._poller = this\._createPoller\(\)/, "the poller is created on connect");
+  const disconnected = block(TRAINING_TAB, "disconnectedCallback()");
+  assert.match(disconnected, /_poller\?\.stop\(\)/, "the poller is stopped on disconnect");
+  assert.match(
+    disconnected,
+    /document\.removeEventListener\("visibilitychange"/,
+    "the listener is removed on disconnect",
+  );
+  assert.match(TRAINING_TAB, /createTrainingPoller\(/, "the injected-clock factory from the view model");
+});
+
+test("pg-training-tab has no hass-change branch; only offline resumes a read (review L175@45c1e89)", () => {
+  assert.ok(!/changed\.has\("hass"\)/.test(TRAINING_TAB), "no hass-change branch");
+  assert.match(
+    TRAINING_TAB,
+    /changed\.has\("offline"\)/,
+    "only the offline change is observed",
+  );
+});
+
+test("pg-training-tab sends Start with the hass only, never a payload or consent (T-20-23, D-12)", () => {
+  assert.match(TRAINING_TAB, /startLearning\(this\.hass\)/, "startLearning sends this.hass only");
+  assert.ok(!/consent/iu.test(TRAINING_TAB), "no consent control or value in the tab");
+});
+
+test("pg-training-cancel-dialog is the S55 confirm with the safe Keep running default (S55, D-30)", () => {
+  assert.match(TRAINING_CANCEL_DIALOG, /extends PgDialog/, "extends PgDialog");
+  assert.match(TRAINING_CANCEL_DIALOG, /\.\.\.PgDialog\.styles/, "spreads the base styles");
+  assert.match(
+    TRAINING_CANCEL_DIALOG,
+    /protected cancelVariant\(\): ButtonVariant \{\s*return "outlined";\s*\}/,
+    "the cancel is outlined (the safe default; S55 footer)",
+  );
+  assert.match(
+    TRAINING_CANCEL_DIALOG,
+    /protected cancelLabelKey\(\): StringKey \{\s*return "training\.cancel\.keep";\s*\}/,
+    "the cancel is Keep running (S55 footer)",
+  );
+  assert.match(
+    TRAINING_CANCEL_DIALOG,
+    /protected submitVariant\(\): ButtonVariant \{\s*return "filled-danger";\s*\}/,
+    "the submit is filled-danger (owner decision Q1)",
+  );
+  assert.match(
+    TRAINING_CANCEL_DIALOG,
+    /t\(\s*this\.lang,\s*this\.pending \? "training\.cancel\.pending" : "training\.cancel\.cta",?\s*\)/,
+    "the submit reads training.cancel.cta, training.cancel.pending in flight",
+  );
+  assert.match(TRAINING_CANCEL_DIALOG, /_focusInitial/, "open() takes the initial focus");
+  assert.match(
+    TRAINING_CANCEL_DIALOG,
+    /querySelector\(\s*"\.footer pg-button",?\s*\)/,
+    "the initial focus is the footer cancel (the safe default)",
+  );
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      TRAINING_CANCEL_DIALOG,
+    ),
+    "text bindings only (T-20-20)",
+  );
+});
+
+test("pg-training-tab renders Cancel from its own template only in the running and cancelling states (S53, D-18)", () => {
+  const action = block(
+    TRAINING_TAB,
+    "private _renderAction(lang: Lang, state: LearningState, view: CardState) {",
+  );
+  assert.match(
+    action,
+    /if \(view === "running" \|\| view === "cancelling"\) \{[\s\S]*?this\._renderCancel\(lang, view\)/,
+    "Cancel shows only for a running/cancelling learning run",
+  );
+  assert.match(action, /this\._renderStart\(lang, state\)/, "Start otherwise");
+  const cancel = block(
+    TRAINING_TAB,
+    "private _renderCancel(lang: Lang, view: CardState) {",
+  );
+  assert.match(cancel, /class="training-cancel"/, "the Cancel template has its own class");
+  assert.match(cancel, /variant="outlined"/, "Cancel is outlined, never danger (D-18)");
+  assert.match(cancel, /"training\.cancel\.pending"/, "the cancelling label");
+  assert.match(cancel, /this\._onCancelOpen/, "Cancel opens the confirm dialog");
+});
+
+test("pg-training-tab's cancel answer applies the state, awaits the render, then closes and focuses (S55, D-37)", () => {
+  const answer = block(
+    TRAINING_TAB,
+    "private async _cancelAnswer(answer: LearningCancelAnswer): Promise<void> {",
+  );
+  assert.match(
+    answer,
+    /this\._poller\?\.update\(answer\.state\)/,
+    "the answer's state goes to the poller (D-37)",
+  );
+  // The submit arms _selfCancelled; the answer only clears it once no job is
+  // active (the poller update handed the end to _onEnded, which consumed it).
+  // Re-arming it here would leave a later, genuine run end swallowed (review
+  // OpenCode MEDIUM L634).
+  assert.match(
+    answer,
+    /if \(activeJob\(answer\.state\) === null\) \{\s*this\._selfCancelled = false;\s*\}/,
+    "the flag is cleared once the answered state shows no active job",
+  );
+  assert.ok(
+    !/this\._selfCancelled = answer\.cancelled \|\| answer\.requested;/.test(answer),
+    "the answer never re-arms the self-cancel flag",
+  );
+  assert.match(answer, /cancelToastKey\(answer\)/, "the toast key comes from cancelToastKey");
+  assert.match(answer, /"training\.cancel\.error"|cancelToastKey/, "the cancel path is complete");
+  const awaited = answer.indexOf("await this.updateComplete");
+  const closed = answer.indexOf(".close()");
+  const focused = answer.indexOf("this._focusHeading()");
+  assert.ok(awaited >= 0, "the answer awaits the re-render");
+  assert.ok(closed > awaited, "the dialog closes after the re-render (review Antigravity HIGH L473@45c1e89)");
+  assert.ok(focused > closed, "the heading takes focus after the close");
+  assert.match(TRAINING_TAB, /cancelLearning\(this\.hass\)/, "one cancel write");
+  assert.match(
+    block(TRAINING_TAB, "private _cancelFailed(code: string): void {"),
+    /"training\.cancel\.error"/,
+    "a failure stays in the dialog",
+  );
+  assert.match(
+    block(TRAINING_TAB, "private _renderCancelDialog(lang: Lang) {"),
+    /@pg-submit=\$\{this\._onCancelSubmit\}/,
+    "the dialog submit is wired",
+  );
+});
+
+test("pg-training-tab arms the self-cancel at submit and clears it on failure (review OpenCode MEDIUM L634)", () => {
+  // The backend clears running_job before it answers, so a concurrent 3 s poll
+  // can report the end before _cancelAnswer runs. The submit must mark the cancel
+  // as self-initiated up front, or that poll raises run_ended right before the
+  // cancel toast; a failed write must clear the flag again.
+  const submit = block(
+    TRAINING_TAB,
+    "private _onCancelSubmit = async (): Promise<void> => {",
+  );
+  const arm = submit.indexOf("this._selfCancelled = true;");
+  const write = submit.indexOf("await cancelLearning(this.hass)");
+  assert.ok(arm >= 0, "the submit arms the self-cancel flag");
+  assert.ok(write > arm, "before the cancel write is awaited");
+
+  const failed = block(TRAINING_TAB, "private _cancelFailed(code: string): void {");
+  assert.match(failed, /this\._selfCancelled = false;/, "a failed cancel clears the flag");
+  assert.match(
+    failed,
+    /"training\.cancel\.error"/,
+    "and still shows the error in the dialog",
+  );
+});
+
+test("pg-training-tab's last-run card uses the view-model notes and reads the history (S56, P23)", () => {
+  assert.match(
+    TRAINING_TAB,
+    /lastRunNoteKey\(run\.outcome\)/,
+    "the outcome note key comes from the view model",
+  );
+  assert.match(TRAINING_TAB, /"training\.last\.empty"/, "the empty sentence (P23 empty)");
+  assert.match(TRAINING_TAB, /"training\.history\.error"/, "the history error line");
+  assert.match(TRAINING_TAB, /whenCell\(run, lang, this\.tz\)/, "the started value is the HA zone");
+  assert.match(TRAINING_TAB, /tokenCell\(run, lang\)\.text/, "the tokens value");
+  assert.match(TRAINING_TAB, /costCell\(run, lang\)\.text/, "the cost value");
+  assert.match(TRAINING_TAB, /<pg-training-history/, "card 4 renders the table");
+  assert.match(
+    block(TRAINING_TAB, "private _renderHistoryCard(lang: Lang) {"),
+    /runs\.length === 0[\s\S]*?return nothing;/,
+    "an empty history omits card 4 (S58 empty)",
+  );
+});
+
+test("pg-training-tab's onEnded toasts only a new learning record it did not cancel (TRAIN-03, D-05, D-37)", () => {
+  const ended = block(
+    TRAINING_TAB,
+    "private async _onEnded(job: string): Promise<void> {",
+  );
+  assert.match(
+    ended,
+    /if \(job !== "learning"\) \{[\s\S]*?return;/,
+    "only the learning job is announced",
+  );
+  const read = ended.indexOf("await getLearningHistory(this.hass)");
+  const newest = ended.indexOf("result.runs[0]");
+  assert.ok(read >= 0, "the history is re-read once");
+  assert.ok(newest > read, "the new record is read after the awaited re-read");
+  assert.match(ended, /newId !== beforeId/, "compared with the id known before the run ended");
+  assert.match(ended, /selfCancelled/, "a self-cancel skips the toast");
+  assert.match(ended, /"training\.toast\.run_ended"/, "the run-ended toast");
+  assert.match(ended, /outcomeText\(/, "the outcome word of the new record");
+});
+
+test("pg-training-tab's run-ended baseline is captured on entry into the run (review OpenCode MEDIUM L421, round 2 L323)", () => {
+  // The completion toast compares against a snapshot taken on ENTRY into the
+  // learning job and kept until `_onEnded` consumes it, never against the mutable
+  // history cache: the backend writes the finished history row before its finally
+  // clears `running_job`, so a history refresh landing in that window followed by a
+  // still-active state must not move the baseline onto the just-finished run id.
+  const apply = block(TRAINING_TAB, "private _applyState(state: LearningState): void {");
+  assert.match(
+    apply,
+    /const wasActive = this\._state !== null && activeJob\(this\._state\) === "learning";/,
+    "the previous job state is read before the new state is stored",
+  );
+  assert.match(
+    apply,
+    /if \(!wasActive && activeJob\(state\) === "learning"\)/,
+    "the baseline is snapshotted only on the transition into an active learning run",
+  );
+  assert.match(
+    apply,
+    /this\._activeBaselineId = this\._history\?\.\[0\]\?\.id \?\? null;/,
+    "the entry snapshot is the newest known finished id",
+  );
+
+  const ended = block(
+    TRAINING_TAB,
+    "private async _onEnded(job: string): Promise<void> {",
+  );
+  assert.match(ended, /const beforeId = this\._activeBaselineId;/, "the active baseline");
+  assert.ok(
+    !/this\._history\?\.\[0\]\?\.id/.test(ended),
+    "the mutable history cache is not the baseline",
+  );
+});
+
+test("pg-training-history is the S58 ARIA table with the seven columns and the reflow (S58, D-19..D-23)", () => {
+  assert.match(TRAINING_HISTORY, /customElements\.get\("pg-training-history"\)/, "guarded definition");
+  assert.match(TRAINING_HISTORY, /role="table"/, "the table role");
+  assert.match(TRAINING_HISTORY, /role="row"/, "the row role");
+  assert.match(TRAINING_HISTORY, /role="columnheader"/, "the column-header role");
+  assert.match(TRAINING_HISTORY, /role="cell"/, "the cell role");
+  assert.match(TRAINING_HISTORY, /font-variant-numeric: tabular-nums;/, "tabular figures");
+  assert.match(TRAINING_HISTORY, /@container \(max-width: 559px\)/, "the 560 px container reflow");
+  assert.match(TRAINING_HISTORY, /aria-hidden="true"/, "the mini-labels are aria-hidden");
+  assert.match(TRAINING_HISTORY, /t\(lang, "training\.history\.note"\)/, "the footnote");
+  assert.match(TRAINING_HISTORY, /whenCell\(run, lang, this\.tz\)/, "every time uses the HA zone");
+  assert.match(TRAINING_HISTORY, /tz: \{ type: String \}/, "the tz property");
+  assert.ok(
+    !/overflow-x|_expanded|sortable|pagination|Show all/.test(TRAINING_HISTORY),
+    "no horizontal scroll, no expand, no sort, no pagination",
+  );
+  const header = TRAINING_HISTORY.slice(
+    TRAINING_HISTORY.indexOf('class="hrow'),
+    TRAINING_HISTORY.indexOf("${runs.map"),
+  );
+  const order = [
+    "training.col.started",
+    "training.col.duration",
+    "training.col.trigger",
+    "training.col.outcome",
+    "training.col.candidates",
+    "training.col.tokens",
+    "training.col.cost",
+  ].map((key) => header.indexOf(`"${key}"`));
+  assert.ok(
+    order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1])),
+    "the seven headers in the S58 order",
+  );
+  assert.ok(!NO_UNSAFE_SINK.test(TRAINING_HISTORY), "text bindings only (T-20-20)");
+  assert.ok(!DATA_DRIVEN_ATTRIBUTE.test(TRAINING_HISTORY), "no data-driven href, src or style");
+});
+
+test("pg-training-history renders its row cells in the columnheader order (UI-REVIEW #3)", () => {
+  // DOM cell order must match the header order (Outcome 4th, before Candidates),
+  // or a screen reader reads the Candidates value against the Outcome header.
+  const row = block(
+    TRAINING_HISTORY,
+    "private _row(lang: Lang, run: LearningRunRecord) {",
+  );
+  const order = [
+    "c-started",
+    "c-duration",
+    "c-trigger",
+    "c-outcome",
+    "c-candidates",
+    "c-tokens",
+    "c-cost",
+  ].map((cls) => row.indexOf(cls));
+  assert.ok(
+    order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1])),
+    "the seven DOM cells must appear in the S58 header order (Outcome before Candidates)",
+  );
+  // The narrow visual grouping is preserved by a zero-height wrap marker plus
+  // `order`, never by putting Outcome back after the candidates.
+  assert.match(row, /class="brk" aria-hidden="true"/, "a zero-height wrap marker separates the two narrow lines");
+  assert.ok(
+    !/class="line2"/.test(TRAINING_HISTORY),
+    "the old role=presentation line2 wrapper is gone",
+  );
+  const narrow = TRAINING_HISTORY.slice(
+    TRAINING_HISTORY.indexOf("@container (max-width: 559px)"),
+  );
+  assert.match(narrow, /\.brk\s*\{[^}]*flex-basis:\s*100%;/, "the marker spans a full narrow line");
+  assert.match(narrow, /\.c-outcome\s*\{[^}]*order:\s*2;/, "Outcome is the second narrow flex item");
+  // The label and its value are adjacent inline spans with no whitespace between
+  // them, so without an inline-end gap the narrow reflow renders "Duration5 min",
+  // "TriggerPanel" and "Cost0.00" (review OpenCode MEDIUM round 2 L211).
+  assert.match(
+    narrow,
+    /\.mini\s*\{[^}]*margin-inline-end:\s*4px;/,
+    "the narrow mini-label keeps an inline-end gap from its value",
+  );
+});
+
+// --- Phase 20 plan 09: the Validation card and the Devices-report navigation (S57, D-24..D-26) --
+
+test("pg-training-tab card 3 is the S57 validation card, gated on the validation block (S57, D-24, TRAIN-08)", () => {
+  assert.match(
+    TRAINING_TAB,
+    /import \{[\s\S]*?getReport[\s\S]*?\} from "\.\.\/lib\/api\.ts";/,
+    "the tab imports the report read",
+  );
+  assert.match(
+    TRAINING_TAB,
+    /import \{[\s\S]*?runValidation[\s\S]*?\} from "\.\.\/lib\/api\.ts";/,
+    "the tab imports the typed run (TRAIN-08)",
+  );
+  const card = block(
+    TRAINING_TAB,
+    "private _renderValidationCard(lang: Lang, state: LearningState) {",
+  );
+  assert.match(card, /state\.validation/, "the card is gated on the validation block");
+  assert.match(card, /return nothing;/, "an absent validation block omits the card, never hides it");
+  assert.match(card, /validationCardView\(/, "the body is built by the shared view model (D-24)");
+  assert.match(card, /"training\.validation\.heading"/, "the card heading");
+  assert.match(card, /"training\.validation\.lead"/, "the card lead");
+  assert.match(card, /variant="text"/, "Open the full report is a text button");
+  assert.match(card, /this\._renderValidationRun\(/, "Run validation is the outlined control rendered below");
+  assert.match(card, /"training\.validation\.open"/, "the Open label");
+  assert.match(card, /"training\.validation\.read_error"/, "the report-read error sentence (S57 report read failed)");
+  assert.match(card, /"error\.retry"/, "the report-read Try again");
+  assert.ok(!NO_UNSAFE_SINK.test(card), "text bindings only (T-20-27)");
+});
+
+test("pg-training-tab renders card 3 between the last-run card and the history (D-15)", () => {
+  const populated = block(
+    TRAINING_TAB,
+    "private _renderPopulated(lang: Lang, state: LearningState) {",
+  );
+  const last = populated.indexOf("this._renderLastRunCard(lang)");
+  const validation = populated.indexOf("this._renderValidationCard(lang, state)");
+  const history = populated.indexOf("this._renderHistoryCard(lang)");
+  assert.ok(
+    last > 0 && validation > last && history > validation,
+    "card 3 sits between cards 2 and 4 (D-15)",
+  );
+});
+
+test("pg-training-tab's Open the full report dispatches the devices-report navigation (S57, D-24)", () => {
+  const open = block(TRAINING_TAB, "private _onOpenReport = (): void => {");
+  assert.match(open, /new CustomEvent\("pg-training-navigate"/, "it raises the navigate event");
+  assert.match(open, /detail: "devices-report"/, "with the devices-report target");
+  assert.match(open, /bubbles: true/, "bubbling");
+  assert.match(open, /composed: true/, "composed");
+  assert.ok(!/window\.open|<a\b|href=/.test(open), "never an anchor or window.open (T-20-21)");
+});
+
+test("pg-training-tab's Run validation sends one write and maps its outcome (S57 run, D-25, D-26)", () => {
+  const run = block(
+    TRAINING_TAB,
+    "private _onRunValidation = async (): Promise<void> => {",
+  );
+  assert.match(run, /runValidation\(this\.hass\)/, "one typed write");
+  assert.ok(!/consent/iu.test(run), "no consent value is sent (D-26)");
+  assert.match(run, /result\.refused\.code === "already_running"/, "the already_running race is its own branch");
+  assert.match(run, /this\._showRefusal\(/, "already_running uses the shared S54 block");
+  assert.match(run, /this\._validationStartedHere = true;/, "a successful start arms the toast gate");
+  assert.match(run, /this\._poller\?\.update\(result\.state\)/, "the answer's state drives the busy banner and the poll");
+  assert.match(run, /this\._validationError = null;/, "the next press clears the inline error");
+  assert.ok(
+    !/getLearningHistory|_readHistory/.test(run),
+    "a validation run never enters the learning history (D-26)",
+  );
+  const err = block(TRAINING_TAB, "private _renderValidationError(lang: Lang) {");
+  assert.match(err, /variant="danger"/, "the run error is a danger banner");
+  assert.match(err, /tabindex="-1"/, "inside a focusable wrapper");
+  assert.match(err, /"error\.generic"/, "with error.generic and the code");
+  const button = block(TRAINING_TAB, "private _renderValidationRun(lang: Lang, state: LearningState) {");
+  assert.match(button, /variant="outlined"/, "the button is outlined");
+  assert.match(button, /"training\.validation\.pending"/, "the in-flight label");
+  assert.match(
+    button,
+    /\.description=\$\{this\._busyReason\(lang, state\)\}/,
+    "the reason comes from blockedReasonKey, never the busy sentence while offline",
+  );
+  assert.match(button, /@click=\$\{this\._onRunValidation\}/, "the press is wired");
+});
+
+test("pg-training-tab's blocked reason is the busy sentence only for a held slot, empty offline (UI-REVIEW #2, S53/S57)", () => {
+  // The offline disabled reason must stay unchanged: both controls derive the
+  // description from _busyReason -> blockedReasonKey, never a bare busy key
+  // while offline (a user must not be told to wait for a job that does not
+  // exist). The offline banner explains instead.
+  const start = block(TRAINING_TAB, "private _renderStart(lang: Lang, state: LearningState) {");
+  assert.match(
+    start,
+    /\.description=\$\{this\._busyReason\(lang, state\)\}/,
+    "Start's description comes from _busyReason",
+  );
+  assert.ok(
+    !/description=\$\{blocked/.test(start),
+    "Start must not print the busy key whenever it is merely blocked",
+  );
+  const helper = block(
+    TRAINING_TAB,
+    "private _busyReason(lang: Lang, state: LearningState): string {",
+  );
+  assert.match(
+    helper,
+    /blockedReasonKey\(state, this\.offline === true\)/,
+    "the reason rule is owned by the pure blockedReasonKey(state, offline)",
+  );
+});
+
+test("pg-training-tab toasts validation_done only for a run it started that did not fail (consensus 7, D-25)", () => {
+  const ended = block(TRAINING_TAB, "private async _onValidationEnded(): Promise<void> {");
+  assert.match(ended, /this\._validationStartedHere/, "gated on the started-here flag");
+  assert.match(ended, /this\._validationStartedHere = false;/, "the flag is consumed once");
+  assert.match(ended, /validation\?\.last_failure/, "the state read that saw the end carries the failure");
+  assert.match(ended, /await this\._readReport\(\)/, "the report is re-read once when the job ends");
+  assert.match(ended, /startedHere && !failed/, "the success toast needs a started-here, non-failed run");
+  assert.match(ended, /"training\.toast\.validation_done"/, "the success toast key");
+  const onEnded = block(TRAINING_TAB, "private async _onEnded(job: string): Promise<void> {");
+  assert.match(onEnded, /if \(job === "validation"\)/, "the validation branch is dispatched first");
+  assert.match(onEnded, /this\._onValidationEnded\(\)/, "to the validation ended handler");
+});
+
+test("pg-training-tab reads the validation report on connect, Refresh and a validation end (S57, D-25)", () => {
+  const read = block(TRAINING_TAB, "private async _read(options: { busy: boolean }): Promise<void> {");
+  assert.match(read, /await this\._readReport\(\)/, "the first read and Refresh re-read the report");
+  const report = block(TRAINING_TAB, "private async _readReport(): Promise<void> {");
+  assert.match(report, /getReport\(this\.hass\)/, "through getReport");
+  assert.match(report, /this\._reportError = true;/, "a failed read records the error state");
+  assert.match(TRAINING_TAB, /activeJob\(state\) !== null/, "Run validation is blocked while any job holds the slot");
+  assert.match(TRAINING_TAB, /this\.offline === true \|\|/, "and while offline");
+});
+
+test("pg-training-tab's _read drops a superseded read by a monotonic sequence (review OpenCode MEDIUM L734)", () => {
+  const read = block(TRAINING_TAB, "private async _read(options: { busy: boolean }): Promise<void> {");
+  assert.match(read, /const mySeq = this\._readSeq\.start\(\);/, "a monotonic read sequence");
+  const guard = read.indexOf("if (!this._readSeq.isCurrent(mySeq))");
+  const apply = read.indexOf("this._applyState(result.state)");
+  const failed = read.indexOf("this._readFailed(rawCode(err))");
+  assert.ok(guard >= 0, "the freshness guard is present");
+  assert.ok(apply > guard, "the older state is applied only after the guard");
+  assert.ok(failed > guard, "a superseded read's error paints nothing either");
+  assert.match(TRAINING_TAB, /private _readSeq = createReadSequence\(\);/, "the counter is a field");
+});
+
+test("pg-training-tab's authoritative write/poll state supersedes an in-flight Refresh (review OpenCode MEDIUM round 2 L354)", () => {
+  // A Refresh started before Start / Run validation / Cancel or a poll can resolve
+  // afterward and overwrite the newer state (restoring the idle Start button while
+  // a run is active). Every authoritative apply advances the same read sequence, so
+  // that older full read drops out.
+  const apply = block(
+    TRAINING_TAB,
+    "private _applyAuthoritativeState(state: LearningState): void {",
+  );
+  assert.match(apply, /this\._readSeq\.supersede\(\);/, "the sequence is advanced");
+  assert.match(apply, /this\._applyState\(state\);/, "then the newer state is applied");
+
+  // The poller's state read and the three write handlers all go through it.
+  assert.match(
+    TRAINING_TAB,
+    /onState: \(state\) => this\._applyAuthoritativeState\(state\)/,
+    "the poller's applied state supersedes",
+  );
+  const start = block(TRAINING_TAB, "private _onStart = async (): Promise<void> => {");
+  assert.match(
+    start,
+    /this\._applyAuthoritativeState\(result\.state\)/,
+    "Start's answer supersedes an in-flight Refresh",
+  );
+  const runValidation = block(
+    TRAINING_TAB,
+    "private _onRunValidation = async (): Promise<void> => {",
+  );
+  assert.match(
+    runValidation,
+    /this\._applyAuthoritativeState\(result\.state\)/,
+    "Run validation's answer supersedes an in-flight Refresh",
+  );
+  const cancelAnswer = block(
+    TRAINING_TAB,
+    "private async _cancelAnswer(answer: LearningCancelAnswer): Promise<void> {",
+  );
+  assert.match(
+    cancelAnswer,
+    /this\._applyAuthoritativeState\(answer\.state\)/,
+    "the Cancel answer supersedes an in-flight Refresh",
+  );
+});
+
+test("pg-devices-tab's focusReportHeading forwards to the report card's heading (D-24)", () => {
+  const f = block(DEVICES_TAB, "focusReportHeading(): void {");
+  assert.match(f, /pg-validation-report/, "it finds the report card");
+  assert.match(f, /focusHeading\(\)/, "and forwards to its focusHeading (20-08)");
+});
+
+// --- Phase 21 (S60/S61/S62): the resemblance hint in the candidate detail ---
+
+test("the candidate detail derives one hintView and gates its chip line on it (S60, S63)", () => {
+  assert.match(
+    CANDIDATE_DETAIL,
+    /import \{[\s\S]*?hintChipLabel[\s\S]*?hintView[\s\S]*?\} from "\.\.\/lib\/resembles-view\.ts";/,
+    "the detail reads the shared view model, like the row (S63)",
+  );
+  assert.match(
+    CANDIDATE_DETAIL,
+    /const hint = hintView\(this\.row, this\.mergeTargets \?\? \[\]\);/,
+    "the detail derives hintView once per render (21-03 key link)",
+  );
+  const chips = block(CANDIDATE_DETAIL, "private _chips(");
+  const hintAt = chips.indexOf("hintChipLabel(hint, lang)");
+  const overlapsAt = chips.indexOf('"chip.overlaps"');
+  assert.ok(
+    hintAt >= 0 && overlapsAt > hintAt,
+    "the hint chip is pushed before the Overlaps chip (S60)",
+  );
+  assert.match(
+    chips,
+    /hint\.showOverlapsChip && row\.overlaps !== null/,
+    "the Overlaps chip is gated so the combined chip replaces both (D-05)",
+  );
+});
+
+test("the candidate detail renders the S61 compare block after the actions row (S61, D-16 b)", () => {
+  const actionsAt = CANDIDATE_DETAIL.indexOf('class="actions"');
+  const blockAt = CANDIDATE_DETAIL.indexOf("${this._resemblesBlock(lang, hint)}");
+  assert.ok(
+    actionsAt >= 0 && blockAt > actionsAt,
+    "the block renders after the actions row (S61)",
+  );
+  const body = block(CANDIDATE_DETAIL, "private _resemblesBlock(");
+  assert.match(body, /kind === "none"/, "no hint renders no block (E2 empty)");
+  assert.match(body, /<div class="resembles">/, "the S61 block is div.resembles");
+  assert.match(
+    body,
+    /<pg-notice class="resembles-notice">/,
+    "the block holds the neutral notice (D-08)",
+  );
+  assert.match(
+    body,
+    /hintChipLabel\(hint, lang\)/,
+    "the notice title is the same string as the chip (S63)",
+  );
+  assert.match(
+    body,
+    /<div class="resembles-actions">/,
+    "the buttons sit directly below the notice, on the card surface (D-16 b)",
+  );
+  assert.match(body, /data-action="resembles-compare"/, "Compare is a hint action (S61)");
+  assert.match(body, /variant="text"/, "the hint buttons are text, never filled (MRG-09)");
+  assert.match(
+    body,
+    /\.disabled=\$\{this\.disabled\}/,
+    "the hint buttons honour the shared disabled state (S61)",
+  );
+  assert.match(
+    body,
+    /_emitAction\("compare-resembles"\)/,
+    "Compare emits compare-resembles (S62)",
+  );
+});
+
+test("the compare dialog takes an optional preselect checked only when the list carries it (S62)", () => {
+  assert.match(
+    COMPARE_DIALOG,
+    /preselect: \{ attribute: false \}/,
+    "preselect is a non-attribute property like opener (S62)",
+  );
+  assert.match(
+    COMPARE_DIALOG,
+    /declare preselect: Target \| null;/,
+    "preselect is typed Target | null (S62)",
+  );
+  const open = block(COMPARE_DIALOG, "open(): void {");
+  const assignAt = open.indexOf("this._choice =");
+  const updateAt = open.indexOf("this.requestUpdate()");
+  const focusAt = open.indexOf("_focusFirst()");
+  assert.ok(assignAt >= 0, "open() assigns _choice from the preselect (S62)");
+  assert.ok(
+    updateAt > assignAt,
+    "open() requests a render after assigning the plain field (Antigravity L338@1a2e6c69)",
+  );
+  assert.ok(focusAt > updateAt, "the focus step follows the render request (S62)");
+  assert.match(open, /_rows\(\)\.some\(/, "the preselect is checked against the rows (MRG-09)");
+  assert.match(
+    open,
+    /row\.kind === preselect\.kind && row\.id === preselect\.id/,
+    "the device is matched by kind and id, never by name (D-07)",
+  );
+  const focus = block(COMPARE_DIALOG, "private _focusFirst()");
+  assert.match(focus, /input\[type='radio'\]:checked/, "focus prefers the pre-checked radio (S62)");
+  assert.match(
+    focus,
+    /scrollIntoView\(\{ block: "nearest" \}\)/,
+    "the picked row is scrolled into view (S62)",
+  );
+  assert.ok(!/pg-button/.test(focus), "the submit is never the initial focus (S62)");
+  assert.ok(
+    !/\.sort\(/.test(COMPARE_DIALOG),
+    "the preselect never re-orders or pins the list (MRG-09 ordering)",
+  );
+  assert.ok(
+    !/Nothing is pre-selected/.test(COMPARE_DIALOG),
+    "the stale 'Nothing is pre-selected' comment is gone (OpenCode L124@1a2e6c69)",
+  );
+  assert.match(
+    COMPARE_DIALOG,
+    /optional `preselect`/,
+    "the header names the optional preselect (OpenCode L124@1a2e6c69)",
+  );
+});
+
+test("the S61 figures table renders both devices' figures with explicit roles and the note (MRG-08)", () => {
+  const body = block(CANDIDATE_DETAIL, "private _resemblesBlock(");
+  assert.match(body, /<table\b/, "the block holds a real table (S61)");
+  assert.match(body, /role="table"/, "the table carries its explicit role (S61 reflow)");
+  assert.match(
+    body,
+    /aria-label=\$\{t\(lang, "resembles\.table_label", \{ device: deviceName \}\)\}/,
+    "the table's aria-label is resembles.table_label (S61)",
+  );
+  assert.match(body, /t\(lang, "resembles\.col_this"\)/, "the this-column header reuses resembles.col_this (S61)");
+  assert.match(
+    body,
+    /t\(lang, "resembles\.col_device_unknown"\)/,
+    "the unknown device header reuses resembles.col_device_unknown (E2 partial)",
+  );
+  assert.match(
+    body,
+    /t\(lang, "resembles\.device_generic"\)/,
+    "the table label uses resembles.device_generic for a null name (E2 partial)",
+  );
+  assert.match(body, /t\(lang, "profile\.step"\)/, "the step row reuses profile.step (C3)");
+  assert.match(body, /t\(lang, "profile\.duration"\)/, "the duration row reuses profile.duration (C3)");
+  assert.match(body, /hintFigures\(this\.row, lang\)/, "the cells come from hintFigures (21-03)");
+  for (const role of ["rowgroup", "row", "columnheader", "rowheader", "cell"]) {
+    assert.match(body, new RegExp(`role="${role}"`), `every table element carries role=${role} (S61 reflow)`);
+  }
+  assert.match(body, /scope="col"/, "the column headers carry scope=col");
+  assert.match(body, /scope="row"/, "the row headers carry scope=row");
+  assert.match(body, /aria-hidden="true"/, "the narrow mini-labels are aria-hidden (S61)");
+  assert.match(body, /t\(lang, "resembles\.note"\)/, "the note states MRG-09 (S61)");
+});
+
+test("the S61 block CSS matches the contract (S61, D-09)", () => {
+  const resembles = cssBlock(CANDIDATE_DETAIL, /\.resembles\s*\{/);
+  assert.match(resembles, /margin-top:\s*16px/, ".resembles is 16 px below the actions row (S61)");
+  assert.match(
+    CANDIDATE_DETAIL,
+    /\.resembles-actions \{\s*display:\s*flex;[\s\S]*?gap:\s*8px;[\s\S]*?margin-top:\s*8px;/,
+    "the buttons sit 8 px below the notice and 8 px apart (S61)",
+  );
+  const table = cssBlock(CANDIDATE_DETAIL, /\.resembles-table\s*\{/);
+  assert.match(table, /border-collapse:\s*collapse/, "the table collapses its borders (S61)");
+  assert.match(table, /width:\s*100%/, "the table fills the notice text width (S61)");
+  assert.match(table, /tabular-nums/, "the table uses tabular-nums (S61)");
+  const value = cssBlock(CANDIDATE_DETAIL, /\.resembles-table \.value\s*\{/);
+  assert.match(value, /text-align:\s*end/, "value cells are end-aligned (S61)");
+  assert.match(value, /white-space:\s*nowrap/, "value cells never wrap (S61)");
+  const narrow = cssBlock(CANDIDATE_DETAIL, /@container \(max-width:\s*539px\)/);
+  assert.match(
+    narrow,
+    /\.resembles-table[\s\S]*display:\s*block/,
+    "the table reflows to blocks below 540 container width (S61)",
+  );
+  assert.match(
+    narrow,
+    /thead[\s\S]*clip-path:\s*inset\(50%\)/,
+    "the header row is visually hidden but kept for assistive technology (S61)",
+  );
+  assert.match(narrow, /\.mini[\s\S]*display:\s*inline/, "the mini-labels show in the narrow reflow (S61)");
+  const stack = cssBlock(CANDIDATE_DETAIL, /@container \(max-width:\s*599px\)/);
+  assert.match(
+    stack,
+    /\.resembles-actions[\s\S]*flex-direction:\s*column/,
+    "the buttons stack full width below 600 container width (S61)",
+  );
+  const fc = cssBlock(CANDIDATE_DETAIL, /@media \(forced-colors: active\)/);
+  assert.match(fc, /CanvasText/, "forced colours reasserts the table hairlines to CanvasText (S61)");
+});
+
+test("the hint block shows Merge only when canMerge, keeping Confirm the only filled action (S61, MRG-09)", () => {
+  const body = block(CANDIDATE_DETAIL, "private _resemblesBlock(");
+  assert.match(body, /data-action="resembles-merge"/, "the Merge button is a hint action (S61)");
+  assert.match(body, /_emitAction\("merge-resembles"\)/, "Merge emits merge-resembles (S62)");
+  assert.match(body, /hint\.canMerge/, "the Merge button is gated on canMerge (S61)");
+  assert.ok(!/variant="filled"/.test(body), "the hint block never holds a filled button (MRG-09)");
+  assert.ok(!/danger/.test(body), "the hint block never holds a danger control (S61)");
+  const confirmAt = CANDIDATE_DETAIL.indexOf('data-action="confirm"');
+  const renameAt = CANDIDATE_DETAIL.indexOf('data-action="rename"');
+  assert.ok(confirmAt >= 0 && renameAt > confirmAt, "Confirm stays the first action button (S61)");
+});
+
+test("the merge-into-device picker takes an optional preselect by uuid (S62)", () => {
+  assert.match(
+    MERGE_DEVICE_DIALOG,
+    /preselect: \{ attribute: false \}/,
+    "preselect is a non-attribute property (S62)",
+  );
+  assert.match(
+    MERGE_DEVICE_DIALOG,
+    /declare preselect: string \| null;/,
+    "preselect is a uuid string | null (S62)",
+  );
+  const open = block(MERGE_DEVICE_DIALOG, "open(): void {");
+  const assignAt = open.indexOf("this._pick =");
+  const updateAt = open.indexOf("this.requestUpdate()");
+  assert.ok(assignAt >= 0, "open() assigns _pick (S62)");
+  assert.ok(
+    updateAt > assignAt,
+    "open() requests a render after assigning the plain field (Antigravity L338@1a2e6c69)",
+  );
+  assert.match(open, /\.find\([\s\S]*?uuid === this\.preselect/, "the pick matches by uuid (MRG-09)");
+  const focus = block(MERGE_DEVICE_DIALOG, "private _focusFirst()");
+  assert.match(focus, /input\[type='radio'\]:checked/, "focus prefers the pre-checked radio (S62)");
+  assert.match(
+    focus,
+    /scrollIntoView\(\{ block: "nearest" \}\)/,
+    "the picked row is scrolled into view (S62)",
+  );
+  assert.match(
+    MERGE_DEVICE_DIALOG,
+    /this\._pick === null[\s\S]*?t\(lang, "mrg\.cand\.none_selected"\)/,
+    "the none_selected hint hides once a pick exists (S62)",
+  );
+  assert.ok(
+    !/Nothing is pre-selected/.test(MERGE_DEVICE_DIALOG),
+    "the stale 'Nothing is pre-selected' comment is gone (OpenCode L124@1a2e6c69)",
+  );
+  assert.match(
+    MERGE_DEVICE_DIALOG,
+    /optional `preselect`/,
+    "the header names the optional preselect (OpenCode L124@1a2e6c69)",
+  );
+});
+
+test("the candidate detail moves focus to its heading when a read removes a focused hint button (S63, E5)", () => {
+  const willUpdate = block(CANDIDATE_DETAIL, "protected willUpdate()");
+  assert.match(
+    willUpdate,
+    /activeElement/,
+    "willUpdate reads the focused element before the DOM changes (Antigravity L344@1a2e6c69)",
+  );
+  assert.match(willUpdate, /data-action/, "the check reads the hint button's data-action");
+  assert.match(willUpdate, /resembles-/, "the check is for a hint button (Antigravity L344@1a2e6c69)");
+  const updated = block(CANDIDATE_DETAIL, "protected updated()");
+  assert.ok(
+    !/activeElement/.test(updated),
+    "updated() must not read activeElement (the node is already detached; Antigravity L344@1a2e6c69)",
+  );
+  assert.match(updated, /kind === "none"/, "focus moves only when the hint is gone (E5 empty)");
+  assert.match(updated, /querySelector\("h2"\)/, "focus lands on the detail heading (S63)");
+  // WR-05: the Merge button can be removed on its own (the hinted device drops
+  // out of mergeTargets while the hint stays), so focus recovery also covers it.
+  assert.match(willUpdate, /_focusedHintAction/, "willUpdate records which hint button had focus");
+  assert.match(
+    updated,
+    /focusedAction === "resembles-merge" && !hint\.canMerge/,
+    "a removed Merge button recovers focus too (WR-05)",
+  );
+  assert.match(
+    updated,
+    /this\.row \? hintView\(this\.row, this\.mergeTargets \?\? \[\]\) : null/,
+    "a cleared row is guarded, not dereferenced (WR-04, WR-05)",
+  );
+  assert.match(
+    CANDIDATE_DETAIL,
+    /<h2 class="name pg-display" tabindex="-1">/,
+    "the heading is focusable programmatically (S63)",
+  );
 });

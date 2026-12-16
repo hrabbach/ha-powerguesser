@@ -12,7 +12,7 @@ import { LitElement, css, html, nothing } from "lit";
 import { tokens } from "../styles/tokens.ts";
 import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatDecimal, formatRange, formatWhen } from "../lib/format.ts";
-import { reportBodyKey, reportChipKey, reportDetailsOffered } from "../lib/devices-view.ts";
+import { reportBodyKey, reportChipKey, reportDetailsOffered, reportReasonText } from "../lib/devices-view.ts";
 import { type ReportClass, type ReportSession, type ReportView } from "../lib/api.ts";
 import "./pg-button.ts";
 import "./pg-chip.ts";
@@ -289,24 +289,11 @@ export class PgValidationReport extends LitElement {
     return text === null ? this._na(lang) : `${text} %`;
   }
 
-  private _reason(lang: Lang, code: string | null, thresholds: ReportView["thresholds"]) {
-    const known = [
-      "no_shadow_set",
-      "grid_mismatch",
-      "event_types_mismatch",
-      "insufficient_data",
-    ];
-    const key = known.includes(code ?? "")
-      ? `report.reason.${code}`
-      : "report.reason.unknown";
-    const params: Record<string, string | number> = { code: code ?? this._na(lang) };
-    if (key === "report.reason.insufficient_data") {
-      params.min_usable_days = thresholds?.min_usable_days ?? this._na(lang);
-      params.min_covered_holdout_days =
-        thresholds?.min_covered_holdout_days ?? this._na(lang);
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return t(lang, key as any, params);
+  /** Move focus to the report heading (the Devices-report navigation of 20-09,
+   *  UI-SPEC S59 `devices-report`; D-24). The heading is `tabindex="-1"`, so it
+   *  is a programmatic focus target. */
+  focusHeading(): void {
+    (this.renderRoot.querySelector("h3") as HTMLElement | null)?.focus();
   }
 
   private _body(lang: Lang, report: ReportView) {
@@ -316,7 +303,7 @@ export class PgValidationReport extends LitElement {
     if (report.state === "refused") {
       return html`<p class="body pg-body">
         ${t(lang, "report.refused", {
-          reason: this._reason(lang, report.reason, report.thresholds),
+          reason: reportReasonText(lang, report.reason, report.thresholds),
         })}
       </p>`;
     }
@@ -578,7 +565,7 @@ export class PgValidationReport extends LitElement {
     }
     return html`
       <section class="card" aria-busy=${this.loading ? "true" : nothing}>
-        <h3 class="heading pg-heading">${t(lang, "report.heading")}</h3>
+        <h3 class="heading pg-heading" tabindex="-1">${t(lang, "report.heading")}</h3>
         ${inner}
       </section>
     `;

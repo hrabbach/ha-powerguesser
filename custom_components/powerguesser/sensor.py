@@ -430,9 +430,11 @@ class LearningStatusSensor(
         llm_model_mismatch, llm_model_returned = self._probe_model_attrs()
 
         # CLEAN-02 (D-15): the newest attempt, whatever its outcome. outcome is one of
-        # running, success, failed, capped, stopped, interrupted ("interrupted" is the
-        # D-15a restore value for a run the previous process left still running -- an
-        # unclean restart; a graceful restart records it as "stopped").
+        # running, success, failed, capped, stopped, interrupted, cancelled ("interrupted"
+        # is the D-15a restore value for a run the previous process left still running --
+        # an unclean restart; a graceful restart records it as "stopped"). running_job
+        # while the shared slot is held is one of learning, rescore, refit, evidence,
+        # backfill, bundle, validation (D-18), null otherwise.
         last_attempt = data.get("last_attempt")
         if not isinstance(last_attempt, dict):
             last_attempt = {}

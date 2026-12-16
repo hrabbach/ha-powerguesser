@@ -212,6 +212,14 @@ SAMPLE_MESSAGES: dict[str, dict[str, Any]] = {
         "type": "powerguesser/share/upload_schedule",
         "enabled": True,
     },
+    # Phase 20 (Plan 20-01): the learning commands. Each schema accepts no field
+    # besides type, so a start can never carry a consent value (D-12).
+    "powerguesser/learning/start": {"type": "powerguesser/learning/start"},
+    "powerguesser/learning/state": {"type": "powerguesser/learning/state"},
+    "powerguesser/learning/history": {"type": "powerguesser/learning/history"},
+    "powerguesser/learning/cancel": {"type": "powerguesser/learning/cancel"},
+    # Phase 20 (Plan 20-07): the panel validation run. Its schema accepts only type.
+    "powerguesser/validation/run": {"type": "powerguesser/validation/run"},
 }
 
 # The UI-SPEC Verification Matrix item 9 XSS fixture: it must round-trip as the

@@ -60,6 +60,7 @@ from .energy_prefs import async_ensure_prefs_listener
 from .engine.buffer import BufferDB, remove_buffer_files
 from .hub import PowerGuesserHub
 from .learning import LearningSupervisor, async_remove_learning_data
+from .run_history import RunHistoryStore, async_remove_run_history_data
 from .share import ShareManager
 from .share_upload import ShareUploadManager, async_remove_share_upload_data
 from .validation import ValidationManager, async_remove_validation_data
@@ -484,6 +485,10 @@ async def async_setup_entry(
     # excludes rows), so the list must exist before either runs.
     hub.dismissals = DismissalStore(hass)
     await hub.dismissals.async_load()
+    # Phase 20 (D-06): the learning run history loads before the supervisor, which
+    # writes a record at every run start and finishes it in place.
+    hub.run_history = RunHistoryStore(hass)
+    await hub.run_history.async_load()
     supervisor = LearningSupervisor(hass, entry, hub)
     await supervisor.async_start()
     hub.learning = supervisor
@@ -603,6 +608,8 @@ async def async_remove_entry(
     """Remove a PowerGuesser config entry, delete buffer files, and remove profile store."""
     await async_remove_learning_data(hass)
     await async_remove_dismissal_data(hass)
+    # Phase 20 D-06: the learning run-history Store goes with the entry too.
+    await async_remove_run_history_data(hass)
     await async_remove_capture_data(hass)
     await async_remove_validation_data(hass)
     await async_remove_device_data(hass)

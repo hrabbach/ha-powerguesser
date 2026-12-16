@@ -11,6 +11,7 @@ import { LitElement, css, html, nothing } from "lit";
 import { tokens } from "../styles/tokens.ts";
 import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatPercent } from "../lib/format.ts";
+import { hintChipLabel, hintView } from "../lib/resembles-view.ts";
 import { type CandidateRow } from "../lib/api.ts";
 import "./pg-chip.ts";
 
@@ -125,7 +126,16 @@ export class PgCandidateRow extends LitElement {
     if (row.status === "capture_preview") {
       out.push(html`<pg-chip .label=${t(lang, "chip.capture")}></pg-chip>`);
     }
-    if (row.overlaps !== null) {
+    // The resemblance hint chip (S60, D-07): plain and informational, with no
+    // dashed preview border and no emphasis accent. The hint is derived once so
+    // the row and (plan 21-04) the detail cannot disagree (S63).
+    const hint = hintView(row);
+    if (hint.kind !== "none") {
+      out.push(html`<pg-chip .label=${hintChipLabel(hint, lang)}></pg-chip>`);
+    }
+    // The Overlaps chip sits after the hint chip; it is skipped when the
+    // combined hint chip already names the same device (D-05, D-07).
+    if (hint.showOverlapsChip && row.overlaps !== null) {
       const label = row.overlaps.device
         ? t(lang, "chip.overlaps", { device: row.overlaps.device })
         : t(lang, "chip.overlaps_unknown");

@@ -363,6 +363,8 @@ class LlmClient:
         *,
         timeout_s: float = LLM_TIMEOUT_S,
         on_billable_failure: Callable[[bool], None] | None = None,
+        on_attempt_start: Callable[[], None] | None = None,
+        on_attempt_end: Callable[[], None] | None = None,
     ) -> LlmResponse:
         """Execute chat completion call with bounded retries and response validation.
 
@@ -370,6 +372,14 @@ class LlmClient:
         timeout or a 500/502/504 after the body was sent: the provider may have processed
         and billed it, but no usage comes back. The caller counts it against its caps and
         may raise to stop a retry that would exceed them.
+
+        on_attempt_start() is called synchronously right before every ``_post`` send, and
+        on_attempt_end() as soon as that send settles (a response, or a connect/timeout
+        error), before any retry sleep: together they bracket exactly the window in which
+        a request is on the wire, so a caller can mark it and clear the mark without
+        leaving a stale mark across the back-off (Phase 20, D-03, T-20-35). A
+        ``CancelledError`` raised out of ``_post`` is not an end: the request may still be
+        in flight, so ``on_attempt_end`` is not called on that path.
         """
         attempt = 0
         last_error: Exception | None = None
@@ -382,8 +392,12 @@ class LlmClient:
             raw_bytes: bytes = b""
 
             try:
+                if on_attempt_start is not None:
+                    on_attempt_start()
                 status, parsed, headers, raw_bytes = await self._post(body, timeout_s)
             except (LlmTimeoutError, LlmConnectError) as err:
+                if on_attempt_end is not None:
+                    on_attempt_end()
                 last_error = err
                 if isinstance(err, LlmTimeoutError) and on_billable_failure is not None:
                     on_billable_failure(attempt < const.LLM_MAX_ATTEMPTS)
@@ -400,6 +414,15 @@ class LlmClient:
                 if sleep_s > 0:
                     await asyncio.sleep(sleep_s)
                 continue
+
+            # The attempt settled: whatever the status, no request is on the wire now, so
+            # clear the mark before the retry back-off below. Only a billable failure
+            # charges the caller (via on_billable_failure); a connect error, a timeout
+            # (already cleared above) or a retryable 408/429/503 leaves the mark clear so
+            # a cancel during the sleep is not counted as an in-flight request (review
+            # OpenCode MEDIUM round 2 L5901).
+            if on_attempt_end is not None:
+                on_attempt_end()
 
             # Check response size cap
             if len(raw_bytes) > const.RESPONSE_MAX_BYTES:

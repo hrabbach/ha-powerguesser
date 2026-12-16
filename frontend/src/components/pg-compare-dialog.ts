@@ -5,7 +5,10 @@
 // least 44 px: a radio, the name (Body, wraps, bidi-isolated) and a Label meta
 // `compare.kind_* · kind.switched|program`. The list scrolls after 8 rows. The
 // opener (the item under view) is excluded, so an item is never compared with
-// itself (D-12). The submit is the filled `compare.cta`, disabled until a row is
+// itself (D-12). An optional `preselect` (S62) pre-checks the matching row on
+// open, matched by kind and id and ignored when absent from the list; it is
+// null for the shipped openers, which then check nothing. The submit is the
+// filled `compare.cta`, disabled until a row is
 // chosen and hidden entirely when there is nothing else to compare with. Nothing
 // is loaded here: the rows come from data already in the panel. A device-load
 // failure is the panel's `error.generic` in the inherited alert slot above the
@@ -28,18 +31,32 @@ export class PgCompareDialog extends PgDialog {
     candidates: { attribute: false },
     devices: { attribute: false },
     opener: { attribute: false },
+    preselect: { attribute: false },
   };
 
   declare candidates: ComparePickRow[];
   declare devices: ComparePickRow[];
   declare opener: Target | null;
+  declare preselect: Target | null;
 
   private static _seq = 0;
   private _choice: Target | null = null;
   private readonly _group = `compare-pick-${(PgCompareDialog._seq += 1)}`;
 
   open(): void {
-    this._choice = null;
+    const preselect = this.preselect ?? null;
+    this._choice =
+      preselect !== null &&
+      this._rows().some(
+        (row) => row.kind === preselect.kind && row.id === preselect.id,
+      )
+        ? preselect
+        : null;
+    // `_choice` is a plain private field and PgDialog.open() requests no render;
+    // the panel awaits its own updateComplete before calling open(), so without
+    // this the radio would stay unchecked, the submit disabled and focus would
+    // land on the wrong row (S62, Antigravity L338-342@1a2e6c69).
+    this.requestUpdate();
     super.open();
     void this.updateComplete.then(() => this._focusFirst());
   }
@@ -74,10 +91,16 @@ export class PgCompareDialog extends PgDialog {
   }
 
   private _focusFirst(): void {
-    const input = this.renderRoot.querySelector<HTMLInputElement>(
-      "input[type='radio']",
-    );
+    // The pre-checked row (when the hint preselected one) takes focus, else the
+    // first row (S62); the submit is never the initial focus. A picked row below
+    // the 8-row fold is scrolled into view without re-ordering the list.
+    const input =
+      this.renderRoot.querySelector<HTMLInputElement>(
+        "input[type='radio']:checked",
+      ) ??
+      this.renderRoot.querySelector<HTMLInputElement>("input[type='radio']");
     input?.focus();
+    input?.scrollIntoView({ block: "nearest" });
   }
 
   private _onPick = (event: Event): void => {
