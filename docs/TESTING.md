@@ -231,6 +231,18 @@ CI is **GitLab** (`.gitlab-ci.yml`). Pipelines run only for merge requests,
 version tags (`x.y.z` and betas `x.y.zbN`), and manual/web- or schedule-triggered runs —
 plain branch pushes create no pipeline.
 
+Merge-request pipelines run only the jobs whose inputs the MR changes: a job runs when a
+file it or a test it runs reads changes, and a change to the CI configuration runs every
+job. The always-run `changes-summary` job (stage `validate`, on merge-request and web
+pipelines) prints each changed path with the jobs it selects and fails, naming the path,
+when a path matches no known area. `changes-summary` and every scoped job share one list
+of path areas, and `tests/scripts/test_release_ci.py` pins that each job's merge-request
+changes list matches it; the advisory `code-review` job keeps its own path list and is not
+part of the printed selection. A docs-only merge request runs `pytest-docs` — the tests
+that read docs, README, CONTRIBUTING, NOTICE, LICENSE, `.github` or frontend files,
+through `sh ci/pytest.sh <paths>` on one runner — and `export-dry-run` instead of the six
+shards. Tag, web, schedule and `RELEASE_VALIDATE=1` pipelines are not scoped.
+
 The `pytest` job (stage `validate`, image `python:3.14`) runs `sh ci/pytest.sh`
 with **`parallel: 6`**: GitLab sets `CI_NODE_TOTAL=6` / `CI_NODE_INDEX=1..6` and
 pytest-split executes that shard using the committed `ci/.test_durations`
@@ -249,10 +261,12 @@ Sibling validation jobs also gate merges: `hassfest` (HA integration lint),
 resolve for aarch64 musl), `frontend` (typechecks, runs the node:test suites and
 fails on bundle drift), and `export-dry-run` (builds and leak-scans the public tree,
 so a leak is caught on the branch). On a version tag these five validate jobs
-(`hassfest`, `musl-gate`, `pytest`, `frontend`, `export-dry-run`) are skipped — the MR
-pipeline already ran them on the same tree — so the tag pipeline is just
-`release-check` and the publish step. The validate jobs run on a tag only if it is
-pushed with `RELEASE_VALIDATE=1`, the direct-commit case.
+(`hassfest`, `musl-gate`, `pytest`, `frontend`, `export-dry-run`) are skipped — each
+validate job already ran on the merge requests whose changes touched its inputs, and the
+release MR (which bumps `manifest.json`) ran pytest and export-dry-run, which the release
+gate checks — so the tag pipeline is just `release-check` and the publish step. The
+validate jobs run on a tag only if it is pushed with `RELEASE_VALIDATE=1`, the
+direct-commit case.
 
 A sixth job, `receiver-test`, exists only in the private repository: it runs the contract suite
 of the self-hosted bundle receiver (`pytest -c receiver/pytest.ini receiver/tests`, hash-pinned

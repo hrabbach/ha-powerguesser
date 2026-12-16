@@ -99,6 +99,31 @@ def check_request(
     return None
 
 
+def month_cap_reached(usage: Usage, caps: Caps) -> str | None:
+    """The first month cap already reached, or None (the Start pre-flight, D-07).
+
+    Unlike :func:`check_request`, which refuses only a request that would exceed a
+    cap, this refuses a Start when the month is already spent: equality to a month
+    cap counts as reached (``>=``). The run caps never count here — a per-run cap
+    does not outlive the run. The month-cost branch needs the cost limit and both
+    prices, and the month cost is compared as an unrounded float. Returns the first
+    of ``month_input``, ``month_output``, ``month_cost`` in that order.
+    """
+    if usage.month_input >= caps.month_input:
+        return "month_input"
+    if usage.month_output >= caps.month_output:
+        return "month_output"
+    if (
+        caps.month_cost is not None
+        and caps.price_input_per_1m is not None
+        and caps.price_output_per_1m is not None
+        and usage.month_cost is not None
+        and usage.month_cost >= caps.month_cost
+    ):
+        return "month_cost"
+    return None
+
+
 def truncation_suspected(
     prompt_tokens: int,
     n_bytes: int,

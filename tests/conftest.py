@@ -13,11 +13,13 @@ from custom_components.powerguesser.const import (
     BUFFER_DIR,
     BUFFER_FILE,
     CANDIDATES_STORE_KEY,
+    DEVICES_STORE_KEY,
     DOMAIN,
     LEARNING_STORES_VERSION,
     VALIDATION_STORE_KEY,
     VALIDATION_STORES_VERSION,
 )
+from custom_components.powerguesser.engine.learning.evidence import EVIDENCE_VERSION
 from custom_components.powerguesser.engine.reader import load_gross_layout, open_readonly
 
 
@@ -465,10 +467,21 @@ def make_switched_candidate(
     val_share: float = 0.045,
     validated: bool = True,
     kind: str = "switched",
+    dur_s: float = 120.0,
+    evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a candidate dict (artefact + scores) for device-flow tests."""
+    """Build a candidate dict (artefact + scores) for device-flow tests.
+
+    ``dur_s`` scales the duration box (120 keeps the historical 60/120/300 box
+    byte-for-byte) and ``evidence`` is stored under ``"evidence"`` when given, so
+    an MRG-08 hint test can seed a current-version run count (Default 120 ->
+    ``{"lo": 60, "p50": 120, "hi": 300}``).
+    """
     box = {"lo": rise_w * 0.9, "p50": rise_w, "hi": rise_w * 1.1}
-    dur_box = {"lo": 60, "p50": 120, "hi": 300}
+    if dur_s == 120:
+        dur_box: dict[str, Any] = {"lo": 60, "p50": 120, "hi": 300}
+    else:
+        dur_box = {"lo": dur_s / 2, "p50": dur_s, "hi": dur_s * 2.5}
     state = {
         "name": "on",
         "rise_w": box,
@@ -477,7 +490,7 @@ def make_switched_candidate(
         "plateau_w": box,
         "phase_share": None,
     }
-    return {
+    cand = {
         "schema_version": 1,
         "signature_id": sig_id,
         "kind": kind,
@@ -500,6 +513,9 @@ def make_switched_candidate(
             "states": [state],
         },
     }
+    if evidence is not None:
+        cand["evidence"] = evidence
+    return cand
 
 
 def seed_candidates(
@@ -520,6 +536,117 @@ def seed_candidates(
             "candidates": candidates,
         },
     }
+
+
+def hint_evidence(
+    n_runs: int,
+    rhythm: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """A current-version candidate evidence dict with a chosen run count (MRG-08 D-12).
+
+    ``review_actions.filtered_run_count`` reads ``n_runs`` and ``occurrences``;
+    with no review tombstones the row's ``runs`` equals ``n_runs``.
+    """
+    return {
+        "v": EVIDENCE_VERSION,
+        "n_runs": n_runs,
+        "occurrences": [
+            {
+                "start_ms": 1_700_000_000_000 - i * 3_600_000,
+                "dur_s": 120.0,
+                "step_w": 2000.0,
+                "energy_wh": 60.0,
+            }
+            for i in range(n_runs)
+        ],
+        "rhythm": rhythm,
+    }
+
+
+def make_state(
+    step_w: float = 2000.0,
+    dur_s: float = 120.0,
+    name: str = "on",
+) -> dict[str, Any]:
+    """One artefact state dict with a p50 rise and duration (MRG-08 D-01)."""
+    box = {"lo": step_w * 0.9, "p50": step_w, "hi": step_w * 1.1}
+    return {
+        "name": name,
+        "rise_w": box,
+        "fall_w": box,
+        "dur_s": {"lo": dur_s / 2, "p50": dur_s, "hi": dur_s * 2.5},
+        "plateau_w": box,
+        "phase_share": None,
+    }
+
+
+def seed_device_record(
+    hass_storage: dict[str, Any],
+    dev_uuid: str,
+    *,
+    name: str = "Device",
+    signature_id: str = "",
+    states: list[dict[str, Any]] | None = None,
+    kind: str = "switched",
+    status: str = "confirmed",
+    aliases: list[str] | None = None,
+    pending_merge: dict[str, Any] | None = None,
+    active_v: int = 1,
+) -> dict[str, Any]:
+    """Seed the devices Store with one record and return it (MRG-08 hint tests).
+
+    The record's active version carries an artefact built from ``states`` (a
+    single 2000 W / 120 s state by default), so ``hint_pool_entries`` and the
+    overlaps lookups read the same shape a confirm writes. ``pending_merge`` is
+    ``{}`` (no merge) unless a marker is given; ``aliases``/``status``/``kind``
+    drive the D-06 exclusions.
+    """
+    artefact = {
+        "kind": kind,
+        "signature_id": signature_id,
+        "states": list(states) if states is not None else [make_state()],
+    }
+    record: dict[str, Any] = {
+        "name": name,
+        "signature_id": signature_id,
+        "aliases": list(aliases) if aliases is not None else [],
+        "kind": kind,
+        "preview": False,
+        "status": status,
+        "retired_into": None,
+        "subentry_id": None,
+        "versions": [
+            {
+                "v": active_v,
+                "artefact": artefact,
+                "trained_at": "2026-11-16T12:00:00Z",
+                "scores": {},
+                "accepted_at": "2026-11-16T12:00:00Z",
+                "source": "confirm",
+                "merge": None,
+            }
+        ],
+        "active_v": active_v,
+        "pending_proposal": None,
+        "created_at": "2026-11-16T12:00:00Z",
+        "alias_artefacts": {},
+        "pending_refit": False,
+        "last_refit": None,
+        "validation": {},
+        "pending_merge": dict(pending_merge) if pending_merge is not None else {},
+        "category_override": {},
+    }
+    store = hass_storage.setdefault(
+        DEVICES_STORE_KEY,
+        {
+            "version": 1,
+            "minor_version": 1,
+            "key": DEVICES_STORE_KEY,
+            "data": {"devices": {}},
+        },
+    )
+    store["data"].setdefault("devices", {})[dev_uuid] = record
+    return record
 
 
 async def async_confirm_candidate(

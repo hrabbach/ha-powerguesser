@@ -225,3 +225,54 @@ test("the panel source and the committed bundle make no external call", () => {
     `external network surface found:\n${violations.join("\n")}`,
   );
 });
+
+// --- Phase 20 (review #10): the export leak scan's absolute-path rule --------
+//
+// ci/export_github.sh refuses the GitHub export when the committed panel bundle
+// holds an absolute-looking path: BUNDLE_PATH_PATTERN matches a quoted,
+// whitespace-, `//`- or `*`-delimited `/word/word`. A hardcoded HA route literal
+// such as a quoted /config/... must therefore never reach the bundle (the paths
+// are assembled at runtime in panel.ts). tests/scripts/test_export_github.py
+// runs the real scan in CI; this is the local regression guard.
+const BUNDLE_ABS_PATH_RE = /(?:^|["'`\s]|\/\/|\*)\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]/g;
+
+/** Every absolute-path hit of the export rule in `text`. */
+function absolutePathHits(text: string): string[] {
+  return [...text.matchAll(BUNDLE_ABS_PATH_RE)].map((match) => match[0]);
+}
+
+test("the export rule flags a quoted HA route and spares a relative path (review #10)", () => {
+  // The rule matches the minimal `/word/word` window, exactly as `grep -aE` does
+  // in the export (which is why its ERROR line never prints the matched text).
+  const route = absolutePathHits('const p = "/config/repairs";');
+  assert.equal(route.length, 1, "a quoted /config/route is one hit");
+  assert.ok(route[0].startsWith('"/config/'), route[0]);
+
+  const deep = absolutePathHits(
+    'const p = "/config/integrations/integration/powerguesser";',
+  );
+  assert.equal(deep.length, 1, "a longer quoted route is one hit");
+  assert.ok(deep[0].startsWith('"/config/'), deep[0]);
+
+  assert.deepEqual(
+    absolutePathHits('const p = "config/repairs";'),
+    [],
+    "a relative path is spared",
+  );
+  assert.deepEqual(
+    absolutePathHits('const p = [B, "repairs"].join("/");'),
+    [],
+    "a joined path is spared",
+  );
+});
+
+test("the committed panel bundle holds no absolute path the export refuses (review #10)", () => {
+  const bundle = readFileSync(BUNDLE, "utf8");
+  assert.ok(bundle.length > 0, "the committed bundle must be non-empty");
+  const hits = [...new Set(absolutePathHits(bundle))];
+  assert.deepEqual(
+    hits,
+    [],
+    `the export would refuse the bundle for these absolute paths:\n${hits.join("\n")}`,
+  );
+});

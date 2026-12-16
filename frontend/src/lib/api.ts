@@ -38,6 +38,19 @@ export function fetchInfo(hass: HomeAssistant): Promise<PowerguesserInfo> {
 /** The candidate status codes the server sends (never prose, D-08). */
 export type CandidateStatus = "validated" | "preview" | "capture_preview";
 
+/** The read-time resemblance hint of a Review row (D-07; MRG-08; S63).
+ *
+ *  ``device`` is the displayed device name, or null when the name is a
+ *  placeholder (the panel then shows the `_unknown` strings). ``this`` is the
+ *  candidate's own step/duration, ``other`` the device's; a null figure prints
+ *  `common.na`. At most one device, never a score, a distance or a percentage. */
+export interface CandidateResembles {
+  uuid: string;
+  device: string | null;
+  this: { step_w: number | null; dur_s: number | null };
+  other: { step_w: number | null; dur_s: number | null };
+}
+
 /** One review/list (and review/candidate) row, exactly as the server shapes it. */
 export interface CandidateRow {
   signature_id: string;
@@ -53,7 +66,16 @@ export interface CandidateRow {
   gate: { n: number; required: number } | null;
   confirmable: boolean;
   aliases_count: number;
-  overlaps: { device: string | null } | null;
+  /** The device this candidate overlaps with, or null (D-07).
+   *
+   *  ``uuid`` is the identity the panel compares by, never the name; an old
+   *  backend omits it, and an ``overlaps`` with a null uuid never combines
+   *  with the resemblance hint. */
+  overlaps: { device: string | null; uuid?: string | null } | null;
+  /** The read-time resemblance hint, or null (D-07; MRG-08). An old backend
+   *  omits the field entirely; a present object means "show it" — the panel
+   *  never recomputes the distance, the threshold or eligibility (S63). */
+  resembles?: CandidateResembles | null;
   similar_dismissed: boolean;
   plug_session_active: boolean;
   expect: string;
@@ -1340,6 +1362,177 @@ export function uploadSchedule(
   return hass.callWS<ShareResult<{ upload: ShareUpload }>>({
     type: "powerguesser/share/upload_schedule",
     enabled,
+  });
+}
+
+/** The run block of `powerguesser/learning/state` while a learning run goes.
+ *
+ *  Present while `running_job === "learning"` (UI-SPEC "Data the panel needs");
+ *  the five stage codes are the only ones the panel renders, and `round` is set
+ *  only for the `ask` stage. `started_ms` is null when the run's start stamp is
+ *  missing, and `in_cap`/`out_cap` are null while the run caps are unset: the
+ *  server serialises `null` for all three (panel_views.py), never a figure. */
+export interface LearningRunProgress {
+  stage: string;
+  round: number | null;
+  started_ms: number | null;
+  elapsed_s: number;
+  in_tokens: number;
+  out_tokens: number;
+  in_cap: number | null;
+  out_cap: number | null;
+}
+
+/** The month-to-date token use of `powerguesser/learning/state` (D-07, D-29). */
+export interface LearningMonth {
+  in_tokens: number;
+  out_tokens: number;
+  in_cap: number;
+  out_cap: number;
+}
+
+/** The schedule block of `powerguesser/learning/state` (TRAIN-07; D-08).
+ *
+ *  `on` is the weekly schedule switch; `next_ms` is the next instant a run is
+ *  due in the Home Assistant time zone, or null while it is off or unknown. The
+ *  block is optional on `LearningState`, so a panel can read an older server. */
+export interface LearningSchedule {
+  on: boolean;
+  next_ms: number | null;
+}
+
+/** The validation block of `powerguesser/learning/state` (TRAIN-08; D-24).
+ *
+ *  `last_failure` is the closed-code failure of the last panel validation run
+ *  (or null); the server keeps the previous report whenever it is set, so the
+ *  validation card never replaces a report with a failure. */
+export interface LearningValidation {
+  last_failure: { code: string; at_ms: number } | null;
+}
+
+/** The `powerguesser/learning/state` read model (D-29, D-37).
+ *
+ *  `cancelling` is true from a user cancel until the run has ended, also while
+ *  an armed cancel waits for a still-pending start — then `running_job` is null
+ *  (D-37); `activeJob` in training-view.ts reads that as the `learning` job. The
+ *  `schedule` and `validation` blocks are optional (an older server omits them). */
+export interface LearningState {
+  running_job: string | null;
+  cancelling: boolean;
+  run: LearningRunProgress | null;
+  month: LearningMonth;
+  schedule?: LearningSchedule;
+  validation?: LearningValidation;
+}
+
+/** One `powerguesser/learning/history` run record (D-19..D-23; TRAIN-06).
+ *
+ *  `ended_ms`, `candidates`, `in_tokens`, `out_tokens` and `cost` are nullable:
+ *  an uncleanly interrupted run may carry no token figures, and `cost` is null
+ *  while either price is unset. The view prints `common.na` (or the em dash for
+ *  cost) for a null figure, never 0. */
+export interface LearningRunRecord {
+  id: string;
+  started_ms: number;
+  ended_ms: number | null;
+  trigger: string;
+  outcome: string;
+  candidates: number | null;
+  in_tokens: number | null;
+  out_tokens: number | null;
+  estimated: boolean;
+  cost: number | null;
+}
+
+/** The `powerguesser/learning/cancel` answer (D-04, D-37).
+ *
+ *  `cancelled` is true only once the run has ended and the slot is free;
+ *  `requested` is true for an armed cancel whose still-pending start never
+ *  settled; both false when there was nothing to cancel. */
+export interface LearningCancelAnswer {
+  cancelled: boolean;
+  requested: boolean;
+  state: LearningState;
+}
+
+/** A learning command's answer: ok with its own fields, or a typed refusal.
+ *
+ *  `details` carries only the integer `days_remaining` an `insufficient_data`
+ *  refusal can name, never backend prose (D-10, T-20-04). */
+export type LearningResult<T> =
+  | ({ ok: true } & T)
+  | {
+      ok: false;
+      refused: { code: string; details: { days_remaining?: number } };
+    };
+
+/** The closed refusal-code set of the learning commands (D-10). The server's
+ *  `panel_api.LEARN_CODES` is the source; a Python test pins the two sets equal
+ *  (tests/ha/test_learning_panel_api.py), so a vocabulary drift fails at build
+ *  time rather than showing a raw code to the user. */
+export const KNOWN_LEARN_REFUSAL_CODES: readonly string[] = [
+  "no_endpoint",
+  "no_consent",
+  "insufficient_data",
+  "already_running",
+  "cap_reached",
+  "invalid_request",
+];
+
+/** Read the Training tab's state (a plain read; Start never rides on it). */
+export function getLearningState(
+  hass: HomeAssistant,
+): Promise<LearningResult<{ state: LearningState }>> {
+  return hass.callWS<LearningResult<{ state: LearningState }>>({
+    type: "powerguesser/learning/state",
+  });
+}
+
+/** Start a learning run through the shared gate (D-12; UI-SPEC S53).
+ *
+ *  Sends only the type: the panel never sends a consent value — the server runs
+ *  the same gates as the `learn` button and service (endpoint, consent, data,
+ *  slot, caps) before any request reaches the LLM. */
+export function startLearning(
+  hass: HomeAssistant,
+): Promise<LearningResult<{ state: LearningState }>> {
+  return hass.callWS<LearningResult<{ state: LearningState }>>({
+    type: "powerguesser/learning/start",
+  });
+}
+
+/** Cancel the running learning run (D-04, D-37; UI-SPEC S55).
+ *
+ *  The server answers only after the job slot is free, with `cancelled`,
+ *  `requested` and the resulting state. */
+export function cancelLearning(
+  hass: HomeAssistant,
+): Promise<LearningResult<LearningCancelAnswer>> {
+  return hass.callWS<LearningResult<LearningCancelAnswer>>({
+    type: "powerguesser/learning/cancel",
+  });
+}
+
+/** Read the last 20 run records, newest first (TRAIN-06; UI-SPEC S58). */
+export function getLearningHistory(
+  hass: HomeAssistant,
+): Promise<LearningResult<{ runs: LearningRunRecord[] }>> {
+  return hass.callWS<LearningResult<{ runs: LearningRunRecord[] }>>({
+    type: "powerguesser/learning/history",
+  });
+}
+
+/** Start a validation run from the panel (TRAIN-08; D-25, D-26, UI-SPEC S57).
+ *
+ *  Sends only the type: the server claims the shared job slot and answers at
+ *  once with the live state. The result is read through `learning/state`
+ *  (`running_job` `"validation"`, `validation.last_failure`) and
+ *  `devices/report` (the latest report). No payload, no consent. */
+export function runValidation(
+  hass: HomeAssistant,
+): Promise<LearningResult<{ state: LearningState }>> {
+  return hass.callWS<LearningResult<{ state: LearningState }>>({
+    type: "powerguesser/validation/run",
   });
 }
 

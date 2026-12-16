@@ -85,6 +85,17 @@ SESSIONS_STORE_VERSION = 1
 DISMISSALS_STORE_KEY = "powerguesser.dismissals"
 DISMISSALS_STORE_VERSION = 1
 
+# Learning run history (Phase 20, D-06, TRAIN-06): every learning run writes one
+# record at its start (outcome "running") and finishes that same record in place by
+# run id when the run ends. The records live in their own Store, `powerguesser.
+# learning_runs`, kept as a ring of the last RUN_HISTORY_MAX runs, so no other
+# Store writer can erase them and a run cut off by a restart reads "interrupted".
+# Version 1 is the on-disk contract; the persisted outcome vocabulary is costly
+# (D-21), so it is frozen here.
+RUN_HISTORY_STORE_KEY = "powerguesser.learning_runs"
+RUN_HISTORY_STORE_VERSION = 1
+RUN_HISTORY_MAX = 20
+
 # Capture records (Plan 08-01, D-05): captures live in their own Store so a
 # ReviewStore decision writer can never erase them (RESEARCH Pitfall 7). The
 # record schema and this v1 key are consumed by Phase 9 learning and the Phase

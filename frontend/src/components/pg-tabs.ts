@@ -1,15 +1,22 @@
-// `pg-tabs`: the in-panel tab strip (UI-SPEC S1, D-14).
+// `pg-tabs`: the in-panel tab strip (UI-SPEC S1, S52; D-14, D-36, D-38).
 //
 // A row directly under the toolbar (not sticky): 48 px high, 1 px divider
 // bottom border, no inline padding below 600 px container width (tabs fill the
 // width edge to edge) and 24 px padding plus the 1200 px content max from
-// 600 px. Below 600 px each tab sizes to its label (flex 1 1 auto, 8 px inline
-// padding, min-width 0) so the four labels of the Share phase fit; from 600 px a
-// tab is 120 px minimum with 16 px inline padding, as before. Each tab is a `role="tab"` button: 48 px target, 14/500 in both
-// states (no layout jump), a 4 px accent bar at the bottom edge when selected,
-// roving tabindex with automatic activation (`nextTab`). A label that cannot fit
-// wraps to two lines and the strip grows (no ellipsis). The active tab lives in
-// this element's `active` property; the root answers `pg-tab`.
+// 600 px. Below 648 px each tab sizes to its label (flex 1 1 auto, 4 px inline
+// padding, min-width 44 px), so the five labels of the Training phase sit whole
+// on one 48 px row at 320 px and 360 px in en and de (D-36; measured at 14/500:
+// en 229.9 px, de 243.2 px, so de needs 283.2 px with the padding and fits the
+// 305 px a 320 px viewport leaves). From 648 px a tab is 120 px minimum with
+// 16 px inline padding (five 120 px tabs plus the 48 px strip padding need
+// 648 px), so the 600-647 px band keeps the flexible phone layout and five tabs
+// never scroll sideways at any width (D-38). `.strip` wraps whole tabs onto a
+// second row only when a label set can never fit (the fallback; nothing clips,
+// ellipsizes or scrolls). Each tab is a `role="tab"` button: 48 px target,
+// 14/500 in both states (no layout jump), a 4 px accent bar at the bottom edge
+// when selected, roving tabindex with automatic activation (`nextTab`). The
+// active tab lives in this element's `active` property; the root answers
+// `pg-tab`.
 import { LitElement, css, html } from "lit";
 
 import { tokens } from "../styles/tokens.ts";
@@ -45,6 +52,9 @@ export class PgTabs extends LitElement {
         box-sizing: border-box;
         display: flex;
         align-items: stretch;
+        /* Fallback for a label set that can never fit: whole tabs move to a
+           second 48 px row rather than clipping or scrolling (D-36). */
+        flex-wrap: wrap;
         min-height: 48px;
         margin: 0 auto;
         max-width: 1200px;
@@ -63,9 +73,9 @@ export class PgTabs extends LitElement {
         align-items: center;
         justify-content: center;
         min-height: 48px;
-        padding: 0 8px;
+        padding: 0 4px;
         flex: 1 1 auto;
-        min-width: 0;
+        min-width: 44px;
         border: 0;
         background: transparent;
         color: var(--pg-text-2);
@@ -77,9 +87,12 @@ export class PgTabs extends LitElement {
         cursor: pointer;
       }
 
-      /* From 600 px every tab renders as it did with three tabs; the padding is
-         restated because the base rule's padding is now the narrow 8 px. */
-      @container (min-width: 600px) {
+      /* From 648 px every tab renders at its fixed width; the padding is
+         restated because the base rule's padding is now the narrow 4 px. Five
+         120 px tabs plus the 48 px strip padding need 648 px, so the 600-647 px
+         band keeps the flexible phone layout and five tabs never scroll
+         sideways (D-38, extends D-36). */
+      @container (min-width: 648px) {
         .tab {
           flex: 0 0 auto;
           min-width: 120px;

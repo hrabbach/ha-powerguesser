@@ -40,27 +40,32 @@ import {
 } from "../src/lib/ui-state.ts";
 import { type CandidateRow, type MergeCandidate } from "../src/lib/api.ts";
 
-test("nextTab moves and wraps over review, capture, devices and share, mirrored in RTL, with Home and End", () => {
-  // ArrowRight/ArrowLeft move to the next/previous tab and wrap at both ends.
+test("nextTab moves and wraps over review, capture, devices, share and training, mirrored in RTL, with Home and End", () => {
+  // ArrowRight/ArrowLeft move to the next/previous tab and wrap at both ends
+  // (D-13: training is the fifth and last tab).
   assert.equal(nextTab("review", "ArrowRight", false), "capture");
   assert.equal(nextTab("capture", "ArrowRight", false), "devices");
   assert.equal(nextTab("devices", "ArrowRight", false), "share");
-  assert.equal(nextTab("share", "ArrowRight", false), "review");
+  assert.equal(nextTab("share", "ArrowRight", false), "training");
+  assert.equal(nextTab("training", "ArrowRight", false), "review");
+  assert.equal(nextTab("training", "ArrowLeft", false), "share");
   assert.equal(nextTab("share", "ArrowLeft", false), "devices");
   assert.equal(nextTab("devices", "ArrowLeft", false), "capture");
-  assert.equal(nextTab("review", "ArrowLeft", false), "share");
+  assert.equal(nextTab("review", "ArrowLeft", false), "training");
   // Mirrored in RTL (ArrowRight moves visually right, i.e. to the previous tab).
-  assert.equal(nextTab("review", "ArrowRight", true), "share");
+  assert.equal(nextTab("review", "ArrowRight", true), "training");
+  assert.equal(nextTab("training", "ArrowRight", true), "share");
   assert.equal(nextTab("share", "ArrowRight", true), "devices");
   assert.equal(nextTab("devices", "ArrowRight", true), "capture");
   assert.equal(nextTab("review", "ArrowLeft", true), "capture");
-  assert.equal(nextTab("share", "ArrowLeft", true), "review");
-  // Home and End jump to the first and last tab (the last tab is now share).
-  assert.equal(nextTab("share", "Home", false), "review");
-  assert.equal(nextTab("review", "End", false), "share");
+  assert.equal(nextTab("share", "ArrowLeft", true), "training");
+  assert.equal(nextTab("training", "ArrowLeft", true), "review");
+  // Home and End jump to the first and last tab (the last tab is now training).
+  assert.equal(nextTab("training", "Home", false), "review");
+  assert.equal(nextTab("review", "End", false), "training");
   // Any other key keeps the current tab (and never throws).
   assert.equal(nextTab("review", "Enter", false), "review");
-  assert.equal(nextTab("share", "Tab", false), "share");
+  assert.equal(nextTab("training", "Tab", false), "training");
   assert.equal(nextTab("review", " ", false), "review");
 });
 
@@ -343,6 +348,14 @@ test("toastKey maps each action to its toast key", () => {
   assert.equal(toastKey("rename"), "toast.renamed");
   assert.equal(toastKey("merge"), "toast.merged");
   assert.equal(toastKey("dismiss"), "toast.dismissed");
+});
+
+test("DialogKind accepts the Training cancel kind, keeping the label tables exhaustive (D-30, D-37)", () => {
+  // The trcancel dialog overrides both footer labels in its own hooks, so the
+  // `${kind}.*` fallbacks are never resolved; they only keep the union whole.
+  assert.equal(submitLabelKey("trcancel", false), "trcancel.cta");
+  assert.equal(submitLabelKey("trcancel", true), "trcancel.pending");
+  assert.equal(toastKey("trcancel"), "training.toast.cancelled");
 });
 
 test("nextSelection picks the same index, the previous when last, null when empty", () => {

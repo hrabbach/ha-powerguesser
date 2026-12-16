@@ -53,7 +53,8 @@ integration is put together and configured, see
 
 ## Running the checks locally
 
-CI's validate stage runs on every MR. All of it can be reproduced locally:
+CI's validate stage runs the checks whose inputs a merge request changes (a change to the
+CI file runs them all). All of it can be reproduced locally:
 
 | Check | What it does | Run locally |
 | --- | --- | --- |
@@ -90,8 +91,8 @@ Snapshot tests use syrupy; mark long-running tests `@pytest.mark.slow`.
 - CI enforces correctness instead: hassfest validates the integration metadata,
   musl-gate keeps the dependency set installable on HA's Alpine base, and the
   pytest suite must pass.
-- Keep the public tree clean: every pipeline dry-runs the GitHub export, which
-  scans for tokens, private hostnames, internal-only paths, personal home paths
+- Keep the public tree clean: every merge request that changes an exported file
+  dry-runs the GitHub export, which scans for tokens, private hostnames, internal-only paths, personal home paths
   (Windows and Unix) and a non-clean panel bundle (a missing or empty
   bundle, a source-map reference, an absolute path or any `.map` file). Since
   `frontend/` and `tests/` are exported, a literal home path or token in a test

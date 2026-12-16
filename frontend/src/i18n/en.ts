@@ -30,9 +30,24 @@ export const en = {
   "chip.capture": "From captures",
   "chip.overlaps": "Overlaps {device}",
   "chip.overlaps_unknown": "Overlaps a confirmed device",
+  "chip.resembles": "Resembles {device}",
+  "chip.resembles_unknown": "Resembles a confirmed device",
+  "chip.resembles_overlaps": "Resembles and overlaps {device}",
+  "chip.resembles_overlaps_unknown": "Resembles and overlaps a confirmed device",
   "chip.similar_dismissed": "Similar to a dismissed candidate",
   "chip.merged": "{n} merged",
   "chip.plug_session": "Plug session active",
+
+  "resembles.col_this": "This candidate",
+  "resembles.col_device_unknown": "Confirmed device",
+  "resembles.table_label":
+    "Typical step and typical duration of this candidate and {device}",
+  "resembles.device_generic": "a confirmed device",
+  "resembles.compare": "Compare with {device}",
+  "resembles.compare_unknown": "Compare with the confirmed device",
+  "resembles.merge": "Merge into {device}…",
+  "resembles.merge_unknown": "Merge into the confirmed device…",
+  "resembles.note": "Nothing is merged unless you confirm it.",
 
   "detail.empty": "Select a candidate to see its evidence.",
   "detail.share_validated":
@@ -266,6 +281,7 @@ export const en = {
   "tab.capture": "Capture",
   "tab.devices": "Devices",
   "tab.share": "Share",
+  "tab.training": "Training",
   "nav.refresh_tab": "Refresh this view",
   "nav.back_devices": "Back to devices",
   "nav.back_compare": "Back to {name}",
@@ -522,7 +538,7 @@ export const en = {
   "report.state.not_passed": "Measured, did not pass",
   "report.state.passed": "Passed",
   "report.none":
-    "No validation report yet. Run the run_validation action in Home Assistant to create one.",
+    "No validation report yet. Start one from the Training tab, or run the run_validation action in Home Assistant.",
   "report.refused": "The latest validation run was refused: {reason}",
   "report.reason.no_shadow_set":
     "there is no learned data set to validate yet. Run learning first.",
@@ -1142,6 +1158,132 @@ export const en = {
     "Nothing was sent: your upload consent changed. See the upload card for what to do.",
   "banner.upload_busy":
     "An upload is already running. Try again when it has finished.",
+
+  // Phase 20: Training tab (UI-SPEC "Full string table", English column; D-13,
+  // D-17, D-18, D-20..D-23, D-37). The last-wave validation keys ship in 20-08.
+  "training.heading": "Training",
+  "training.lead":
+    "A run sends summaries of your power data to the LLM endpoint you set up and proposes devices for you to review. Starting here runs the same checks as the Learn devices button.",
+  "training.row.status": "Status",
+  "training.row.next": "Next scheduled run",
+  "training.row.month_in": "Input tokens this month",
+  "training.row.month_out": "Output tokens this month",
+  "training.row.stage": "Stage",
+  "training.row.elapsed": "Elapsed",
+  "training.row.run_in": "Input tokens, this run",
+  "training.row.run_out": "Output tokens, this run",
+  "training.status.idle": "Idle",
+  "training.status.busy": "Busy",
+  "training.status.cancelling": "Cancelling…",
+  "training.stage.prepare": "Preparing data",
+  "training.stage.ask": "Asking the model, round {n}",
+  "training.stage.check": "Checking results",
+  "training.stage.save": "Saving candidates",
+  "training.stage.final": "Final check",
+  "training.val.of": "{used} of {cap}",
+  "training.next.off": "Schedule is off",
+  "training.start.cta": "Start training",
+  "training.start.pending": "Starting…",
+  "training.cancel.cta": "Cancel run",
+  "training.cancel.pending": "Cancelling…",
+  "training.reason.busy": "Wait until the other job has finished.",
+  "training.refused.no_endpoint":
+    "No LLM endpoint is set up, so nothing was started. Add an endpoint first.",
+  "training.refused.no_consent":
+    "Sending data to the LLM endpoint has not been confirmed yet, so nothing was started. Confirm the data-sharing notice first.",
+  "training.refused.insufficient_data.one":
+    "There is not enough history yet. About {n} more day of data is needed.",
+  "training.refused.insufficient_data.other":
+    "There is not enough history yet. About {n} more days of data are needed.",
+  "training.refused.already_running":
+    "Another job is running, so nothing was started. Try again when it has finished.",
+  "training.refused.cap_reached":
+    "The monthly token or cost limit is already reached, so nothing was started. The limits reset at the start of next month, or you can raise them in Configure.",
+  "training.refused.unknown":
+    "The run could not be started ({code}). Nothing was changed.",
+  "training.action.configure": "Open Configure",
+  "training.action.repairs": "Open Repairs",
+  "training.busy.backfill":
+    "Back-fill is running. Start is available when it has finished.",
+  "training.busy.bundle":
+    "A share file is being built. Start is available when it has finished.",
+  "training.busy.validation":
+    "Validation is running. Start is available when it has finished.",
+  "training.busy.refit":
+    "Refit is running. Start is available when it has finished.",
+  "training.busy.rescore":
+    "Rescoring is running. Start is available when it has finished.",
+  "training.busy.evidence":
+    "Evidence is being updated. Start is available when it has finished.",
+  "training.busy.unknown":
+    "Another job is running. Start is available when it has finished.",
+  "training.cancel.title": "Cancel this training run?",
+  "training.cancel.body":
+    "The run stops now and candidates that are not saved yet are discarded. Requests already sent still count against your token and cost limits, as an estimate. Nothing else is changed.",
+  "training.cancel.keep": "Keep running",
+  "training.cancel.error": "The run could not be cancelled. Try again. ({code})",
+  "training.toast.cancelled": "Run cancelled.",
+  "training.toast.cancel_requested":
+    "Cancel requested. The run stops as soon as it starts.",
+  "training.toast.nothing_to_cancel": "No run was going.",
+  "training.toast.run_ended": "The run ended: {outcome}.",
+  "training.last.heading": "Last run",
+  "training.last.empty":
+    "No run yet. Runs started here, with the Learn devices button or by the schedule appear here.",
+  "training.last.candidates": "Candidates found",
+  "training.last.note.failed": "The Home Assistant log has details.",
+  "training.last.note.capped":
+    "A token or cost limit stopped this run. Limits can be raised in Configure.",
+  "training.last.note.cancelled":
+    "You cancelled this run. Requests already sent are counted as an estimate.",
+  "training.last.note.interrupted":
+    "Home Assistant stopped or restarted during this run.",
+  "training.history.heading": "Run history",
+  "training.history.error": "The run history could not be loaded.",
+  "training.history.note":
+    "~ marks an estimate. Cost uses your own prices, in your own unit.",
+  "training.col.started": "Started",
+  "training.col.duration": "Duration",
+  "training.col.trigger": "Trigger",
+  "training.col.outcome": "Outcome",
+  "training.col.candidates": "Candidates",
+  "training.col.tokens": "Tokens",
+  "training.col.cost": "Cost",
+  "training.col.cost_aria": "Cost in your price unit",
+  "training.when.title": "Started {start}, ended {end}",
+  "training.when.title_open": "Started {start}",
+  "training.tokens.title": "Input {in}, output {out}",
+  "training.tokens.title_est": "Estimated. Input {in}, output {out}",
+  "training.cost.title": "Cost in your price unit",
+  "training.cost.title_est": "Estimated cost in your price unit",
+  "training.cost.unset": "Set both prices to see the cost.",
+  "training.trigger.schedule": "Scheduled",
+  "training.trigger.button": "Button",
+  "training.trigger.service": "Service",
+  "training.trigger.panel": "Panel",
+  "training.outcome.success": "Succeeded",
+  "training.outcome.failed": "Failed",
+  "training.outcome.capped": "Cap reached",
+  "training.outcome.cancelled": "Cancelled",
+  "training.outcome.interrupted": "Interrupted",
+  "training.validation.heading": "Validation",
+  "training.validation.lead":
+    "Checks the learned devices against held-out days and your plug sessions. It sends nothing to the LLM.",
+  "training.validation.none":
+    "No validation report yet. Run validation to create one.",
+  "training.validation.run": "Run validation",
+  "training.validation.pending": "Starting…",
+  "training.validation.open": "Open the full report",
+  "training.validation.chip.failed": "Run failed",
+  "training.validation.failed":
+    "The last validation run failed ({code}). The report from {when} was kept.",
+  "training.validation.failed_nokeep":
+    "The last validation run failed ({code}). There is no earlier report.",
+  "training.validation.read_error": "The validation report could not be loaded.",
+  "training.toast.validation_done": "Validation finished.",
+  "training.error.heading": "Training could not be loaded",
+  "training.forbidden.body":
+    "Only administrators can start or follow training runs.",
 } as const;
 
 export type StringKey = keyof typeof en;

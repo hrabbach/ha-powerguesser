@@ -14,6 +14,13 @@ import { t, tn, type Lang } from "../lib/i18n.ts";
 import { formatDecimal, formatPercent, formatWhen } from "../lib/format.ts";
 import { outcomeReasonKey } from "../lib/devices-view.ts";
 import { mergeOffered } from "../lib/ui-state.ts";
+import {
+  hintActionLabels,
+  hintChipLabel,
+  hintFigures,
+  hintView,
+  type HintView,
+} from "../lib/resembles-view.ts";
 import { type CandidateRow, type Evidence, type MergeTarget } from "../lib/api.ts";
 import "./pg-button.ts";
 import "./pg-chip.ts";
@@ -58,6 +65,18 @@ export class PgCandidateDetail extends LitElement {
   declare pendingStart: number | null;
   declare pendingRestoreId: string | null;
   declare offline: boolean;
+
+  // Whether the element that held focus when the last update began was one of
+  // the hint buttons, so a read that removed the hint can move focus to the
+  // heading instead of dropping it to `<body>` (S63, E5 empty; Antigravity
+  // L344@1a2e6c69).
+  private _hintButtonHadFocus = false;
+
+  /** The `data-action` of the hint button that held focus when the last update
+   *  began, so updated() can tell a removed Merge button from a removed hint
+   *  (S63, E5; the Merge button hides on its own when the hinted device drops
+   *  out of `mergeTargets`). */
+  private _focusedHintAction: string | null = null;
 
   static styles = [
     tokens,
@@ -154,6 +173,157 @@ export class PgCandidateDetail extends LitElement {
         .actions .confirm {
           grid-column: 1 / -1;
         }
+
+        /* The S61 hint buttons stack full width below 600 px container width. */
+        .resembles-actions {
+          flex-direction: column;
+        }
+
+        .resembles-actions pg-button {
+          width: 100%;
+        }
+      }
+
+      /* The S61 resemblance block: 16 px below the actions row, neutral. */
+      .resembles {
+        margin-top: 16px;
+      }
+
+      .resembles-title {
+        display: block;
+        font-weight: 500;
+        overflow-wrap: anywhere;
+        unicode-bidi: isolate;
+      }
+
+      /* The S61 figures table: a real table, tabular figures, end-aligned values. */
+      .resembles-table {
+        width: 100%;
+        margin-top: 8px;
+        table-layout: auto;
+        border-collapse: collapse;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .resembles-table th,
+      .resembles-table td {
+        padding-block: 8px;
+        padding-inline-start: 16px;
+        text-align: start;
+      }
+
+      .resembles-table th:first-child,
+      .resembles-table td:first-child {
+        padding-inline-start: 0;
+      }
+
+      .resembles-table thead th {
+        color: var(--pg-text-2);
+        border-bottom: 1px solid var(--pg-divider);
+      }
+
+      .resembles-table tbody tr {
+        border-bottom: 1px solid var(--pg-divider);
+      }
+
+      .resembles-table tbody tr:last-child {
+        border-bottom: none;
+      }
+
+      .resembles-table .row-head {
+        color: var(--pg-text-2);
+      }
+
+      .resembles-table .value {
+        text-align: end;
+        white-space: nowrap;
+      }
+
+      .resembles-table .fig {
+        white-space: nowrap;
+      }
+
+      /* The mini-labels carry the column header text on each value line in the
+         narrow reflow; hidden while the table holds its columns (S61). */
+      .resembles-table .mini {
+        display: none;
+      }
+
+      .resembles-note {
+        display: block;
+        margin-top: 8px;
+        color: var(--pg-text-2);
+      }
+
+      .resembles-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin-top: 8px;
+      }
+
+      .resembles-actions pg-button {
+        min-width: 0;
+      }
+
+      /* Below 540 px container width the 3-column table cannot hold its longest
+         content in the notice text width: restyle the same table as stacked
+         blocks, keep the thead for assistive technology and show the aria-hidden
+         mini-labels on each value line (S61). */
+      @container (max-width: 539px) {
+        .resembles-table,
+        .resembles-table thead,
+        .resembles-table tbody,
+        .resembles-table tr,
+        .resembles-table th,
+        .resembles-table td {
+          display: block;
+        }
+
+        .resembles-table thead {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          margin: -1px;
+          padding: 0;
+          border: 0;
+          clip: rect(0 0 0 0);
+          clip-path: inset(50%);
+          overflow: hidden;
+          white-space: nowrap;
+        }
+
+        .resembles-table tbody tr {
+          margin-top: 8px;
+          border-bottom: none;
+        }
+
+        .resembles-table tbody tr:first-child {
+          margin-top: 0;
+        }
+
+        .resembles-table .value {
+          display: flex;
+          flex-wrap: wrap;
+          column-gap: 8px;
+          margin-top: 4px;
+          padding-inline-start: 0;
+          text-align: start;
+          white-space: normal;
+        }
+
+        .resembles-table .mini {
+          display: inline;
+          color: var(--pg-text-2);
+        }
+      }
+
+      /* The table keeps its row hairlines under forced colours (S61). */
+      @media (forced-colors: active) {
+        .resembles-table thead th,
+        .resembles-table tbody tr {
+          border-color: CanvasText;
+        }
       }
     `,
   ];
@@ -229,7 +399,7 @@ export class PgCandidateDetail extends LitElement {
     );
   }
 
-  private _chips(lang: Lang) {
+  private _chips(lang: Lang, hint: HintView) {
     const row = this.row;
     const out = [];
     if (row.status === "preview" || row.status === "capture_preview") {
@@ -238,7 +408,13 @@ export class PgCandidateDetail extends LitElement {
     if (row.status === "capture_preview") {
       out.push(html`<pg-chip .label=${t(lang, "chip.capture")}></pg-chip>`);
     }
-    if (row.overlaps !== null) {
+    // The resemblance hint chip sits immediately before Overlaps, from the same
+    // view model as the row; the S61 block below repeats the string as its title
+    // so the chip and the title can never disagree (S60, S63).
+    if (hint.kind !== "none") {
+      out.push(html`<pg-chip .label=${hintChipLabel(hint, lang)}></pg-chip>`);
+    }
+    if (hint.showOverlapsChip && row.overlaps !== null) {
       const label = row.overlaps.device
         ? t(lang, "chip.overlaps", { device: row.overlaps.device })
         : t(lang, "chip.overlaps_unknown");
@@ -256,6 +432,89 @@ export class PgCandidateDetail extends LitElement {
       out.push(html`<pg-chip .label=${t(lang, "chip.plug_session")}></pg-chip>`);
     }
     return out;
+  }
+
+  /** The S61 resemblance block: a neutral notice whose title is the same string
+   *  as the row chip, holding the two devices' figures table and the note, with
+   *  the text buttons below it on the card surface (D-08 as amended by D-16 b/c;
+   *  MRG-08, MRG-09). Rendered only with a hint (E2 empty); the numbers and
+   *  labels are text bindings and the block never holds a filled control. */
+  private _resemblesBlock(lang: Lang, hint: HintView) {
+    if (hint.kind === "none") {
+      return nothing;
+    }
+    const actions = hintActionLabels(hint, lang);
+    const figures = hintFigures(this.row, lang);
+    const colThis = t(lang, "resembles.col_this");
+    const colDevice = hint.device ?? t(lang, "resembles.col_device_unknown");
+    const deviceName = hint.device ?? t(lang, "resembles.device_generic");
+    return html`<div class="resembles">
+      <pg-notice class="resembles-notice">
+        <span class="resembles-title pg-body">${hintChipLabel(hint, lang)}</span>
+        <table
+          class="resembles-table"
+          role="table"
+          aria-label=${t(lang, "resembles.table_label", { device: deviceName })}
+        >
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col"></th>
+              <th role="columnheader" scope="col" class="pg-term">${colThis}</th>
+              <th role="columnheader" scope="col" class="pg-term">
+                ${colDevice}
+              </th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
+            <tr role="row">
+              <th role="rowheader" scope="row" class="row-head pg-term">
+                ${t(lang, "profile.step")}
+              </th>
+              <td role="cell" class="value">
+                <span class="mini pg-label" aria-hidden="true">${colThis}</span>
+                <span class="fig pg-body">${figures.thisStep}</span>
+              </td>
+              <td role="cell" class="value">
+                <span class="mini pg-label" aria-hidden="true">${colDevice}</span>
+                <span class="fig pg-body">${figures.otherStep}</span>
+              </td>
+            </tr>
+            <tr role="row">
+              <th role="rowheader" scope="row" class="row-head pg-term">
+                ${t(lang, "profile.duration")}
+              </th>
+              <td role="cell" class="value">
+                <span class="mini pg-label" aria-hidden="true">${colThis}</span>
+                <span class="fig pg-body">${figures.thisDuration}</span>
+              </td>
+              <td role="cell" class="value">
+                <span class="mini pg-label" aria-hidden="true">${colDevice}</span>
+                <span class="fig pg-body">${figures.otherDuration}</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <span class="resembles-note pg-label">${t(lang, "resembles.note")}</span>
+      </pg-notice>
+      <div class="resembles-actions">
+        <pg-button
+          data-action="resembles-compare"
+          variant="text"
+          .label=${actions.compare}
+          .disabled=${this.disabled}
+          @click=${() => this._emitAction("compare-resembles")}
+        ></pg-button>
+        ${hint.canMerge
+          ? html`<pg-button
+              data-action="resembles-merge"
+              variant="text"
+              .label=${actions.merge}
+              .disabled=${this.disabled}
+              @click=${() => this._emitAction("merge-resembles")}
+            ></pg-button>`
+          : nothing}
+      </div>
+    </div>`;
   }
 
   /** The key-figures line: validated shares, a preview share, or a capture count. */
@@ -311,17 +570,54 @@ export class PgCandidateDetail extends LitElement {
     </pg-notice>`;
   }
 
+  /** Before the DOM changes, record whether one of the hint buttons had focus
+   *  (and which one), so updated() can recover the focus if that button is gone
+   *  (S63, E5). */
+  protected willUpdate(): void {
+    const active = (this.renderRoot as ShadowRoot).activeElement as
+      | HTMLElement
+      | null;
+    const action = active?.getAttribute("data-action") ?? "";
+    this._hintButtonHadFocus = action.startsWith("resembles-");
+    this._focusedHintAction = this._hintButtonHadFocus ? action : null;
+  }
+
+  /** Move focus to the heading when a read removed the hint button that had
+   *  focus — the whole hint, or just the Merge button it was on — so focus never
+   *  silently drops to `<body>` (S63, E5 empty). Reading `activeElement` here
+   *  would see a detached node, hence the willUpdate flags (Antigravity
+   *  L344@1a2e6c69). A cleared `row` renders nothing, so the heading lookup is a
+   *  no-op rather than a `hintView` dereference of it. */
+  protected updated(): void {
+    if (!this._hintButtonHadFocus) {
+      return;
+    }
+    const hint = this.row ? hintView(this.row, this.mergeTargets ?? []) : null;
+    const focusedAction = this._focusedHintAction;
+    this._hintButtonHadFocus = false;
+    this._focusedHintAction = null;
+    if (
+      !hint ||
+      hint.kind === "none" ||
+      (focusedAction === "resembles-merge" && !hint.canMerge)
+    ) {
+      const heading = this.renderRoot.querySelector("h2") as HTMLElement | null;
+      heading?.focus();
+    }
+  }
+
   protected render() {
     if (!this.row) {
       return nothing;
     }
     const lang = this.lang ?? "en";
-    const chips = this._chips(lang);
+    const hint = hintView(this.row, this.mergeTargets ?? []);
+    const chips = this._chips(lang, hint);
     const preview = this.row.status !== "validated";
     return html`
       <div class="cards">
         <section class="card">
-          <h2 class="name pg-display">
+          <h2 class="name pg-display" tabindex="-1">
             ${this.row.name ?? t(lang, "candidate.unnamed")}
           </h2>
           ${chips.length ? html`<div class="chips">${chips}</div>` : nothing}
@@ -383,6 +679,7 @@ export class PgCandidateDetail extends LitElement {
               @click=${() => this._emitAction("dismiss")}
             ></pg-button>
           </div>
+          ${this._resemblesBlock(lang, hint)}
         </section>
         <section class="card">
           <pg-traces

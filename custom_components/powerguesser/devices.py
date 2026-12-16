@@ -1071,6 +1071,23 @@ class DeviceRuntime:
                 owned.add(str(alias))
         return owned
 
+    def linked_signature_ids(self) -> set[str]:
+        """Signature ids and aliases of every device record of any status (MRG-08 D-06).
+
+        The hint's "linked" test: a candidate whose signature id equals a record's
+        signature id, or one of its aliases, is never hinted — an unconfirmed
+        record sharing the signature is already the same appliance (research
+        Pitfall 4). The same loop as :meth:`owned_signature_ids` without its
+        status filter, so a deleted (unconfirmed) device is covered too.
+        """
+        linked: set[str] = set()
+        for rec in self._devices.values():
+            if rec.get("signature_id"):
+                linked.add(str(rec["signature_id"]))
+            for alias in rec.get("aliases") or []:
+                linked.add(str(alias))
+        return linked
+
     def pending_merge_signatures(self) -> set[str]:
         """Signature ids held by any confirmed record's pending-merge marker (D-07).
 
@@ -1140,27 +1157,53 @@ class DeviceRuntime:
                     priors.append(d)
         return priors
 
-    def owner_name(self, sig_id: str) -> str | None:
-        """Return the name of the device owning a signature id, if any (D-27).
+    def _owner_record(self, sig_id: str) -> tuple[str, Mapping[str, Any]] | None:
+        """The record owning a signature id, with ``owner_name``'s selection (D-27).
 
-        The confirmed record whose signature_id or aliases contain sig_id
-        wins; otherwise the name of any record (e.g. unconfirmed) with that
-        signature id or alias; else None. After Plan 04-11 a retired
-        device's signature is an alias of the device it was merged into, so
-        the note names the surviving device.
+        The first confirmed record whose signature_id or aliases contain sig_id
+        wins; otherwise the first holder with a non-empty name; otherwise the
+        first holder. ``owner_name`` and ``owner_uuid`` both read this one record,
+        so a name and a uuid never disagree about the owner (research Pitfall 5).
         """
-        fallback: str | None = None
-        for rec in self._devices.values():
+        first: tuple[str, Mapping[str, Any]] | None = None
+        named: tuple[str, Mapping[str, Any]] | None = None
+        for dev_uuid, rec in self._devices.items():
             ids = {str(rec.get("signature_id") or "")}
             ids |= {str(a) for a in rec.get("aliases") or []}
             if sig_id not in ids:
                 continue
-            name = str(rec.get("name") or "") or None
             if rec.get("status") == "confirmed":
-                return name
-            if fallback is None:
-                fallback = name
-        return fallback
+                return dev_uuid, rec
+            if first is None:
+                first = (dev_uuid, rec)
+            if named is None and (str(rec.get("name") or "") or None) is not None:
+                named = (dev_uuid, rec)
+        return named if named is not None else first
+
+    def owner_name(self, sig_id: str) -> str | None:
+        """Return the name of the device owning a signature id, if any (D-27).
+
+        The confirmed record whose signature_id or aliases contain sig_id wins;
+        otherwise the first holder with a non-empty name; otherwise the first
+        holder; else None. Both this and :meth:`owner_uuid` read the same record
+        through :meth:`_owner_record`. After Plan 04-11 a retired device's
+        signature is an alias of the device it was merged into, so the note names
+        the surviving device.
+        """
+        found = self._owner_record(sig_id)
+        if found is None:
+            return None
+        _dev_uuid, rec = found
+        return str(rec.get("name") or "") or None
+
+    def owner_uuid(self, sig_id: str) -> str | None:
+        """Return the uuid of the device owning a signature id, if any (MRG-08 D-07).
+
+        The same record :meth:`owner_name` names, so ``overlaps.device`` and
+        ``overlaps.uuid`` never disagree; an unknown signature stays None.
+        """
+        found = self._owner_record(sig_id)
+        return found[0] if found is not None else None
 
     # -- update proposals and versioned activation (D-11, D-25) ------------
 
@@ -2024,6 +2067,36 @@ class DeviceRuntime:
                     "signature_id": str(rec.get("signature_id") or ""),
                     "status": str(rec.get("status") or ""),
                     "active_v": active_v,
+                    "artefact": dict(artefact),
+                }
+            )
+        return out
+
+    def hint_pool_entries(self) -> list[dict[str, Any]]:
+        """Confirmed switched, merge-free devices with a usable artefact (MRG-08 D-06).
+
+        The pool the resemblance hint compares a candidate against: confirmed
+        records of kind "switched" (a program device's states describe program
+        phases, not one switched load) whose ``pending_merge`` marker is empty
+        and whose active version carries a usable artefact. Sorted by uuid.
+        Retired, unconfirmed, program and merge-pending devices are excluded
+        (D-06 hard rules).
+        """
+        out: list[dict[str, Any]] = []
+        for dev_uuid, rec in sorted(self._devices.items()):
+            if rec.get("status") != "confirmed":
+                continue
+            if str(rec.get("kind") or "switched") != "switched":
+                continue
+            if self.pending_merge(dev_uuid) is not None:
+                continue
+            artefact = self._active_artefact(rec)
+            if artefact is None:
+                continue
+            out.append(
+                {
+                    "uuid": str(dev_uuid),
+                    "name": rec.get("name"),
                     "artefact": dict(artefact),
                 }
             )

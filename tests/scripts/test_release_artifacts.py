@@ -154,7 +154,18 @@ def test_user_guides_exist_and_are_linked() -> None:
     assert "interrupted" in capture
 
     panel = _PANEL.read_text(encoding="utf-8")
-    for label in ("Reload page", "Load power traces", "Load {n} more", "Create capture"):
+    for label in (
+        "Reload page",
+        "Load power traces",
+        "Load {n} more",
+        "Create capture",
+        "Start training",
+        "Cancel run",
+        "Run validation",
+        "Resembles {device}",
+        "Compare with {device}",
+        "Merge into {device}…",
+    ):
         assert label in panel, f"docs/PANEL.md does not quote the label {label!r}"
 
     for doc in (_README, _GETTING_STARTED):

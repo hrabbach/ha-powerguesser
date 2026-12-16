@@ -576,16 +576,26 @@ test("a tab switch while the narrow detail is open runs the Back path first", ()
   );
 });
 
-test("history.pushState stays the only pushed entry", () => {
+test("history.pushState pushes only the detail marker and the Training in-HA route (D-14, D-30)", () => {
   const matches = PANEL_SRC.match(/history\.pushState\(/g) ?? [];
   assert.equal(
     matches.length,
-    1,
-    "the { pg: detail } entry must stay the only pushed history entry (D-14)",
+    2,
+    "the { pg: detail } marker and the Training navigation are the only pushes",
   );
   assert.match(
     block(PANEL_SRC, "private _pushDetailHistory()"),
-    /history\.pushState\(/,
+    /history\.pushState\(DETAIL_HISTORY_STATE, "", location\.href\)/,
+    "the detail push still carries the { pg: detail } marker alone (D-14)",
+  );
+  const nav = block(
+    PANEL_SRC,
+    "private _onTrainingNavigate = (event: Event): void => {",
+  );
+  assert.match(
+    nav,
+    /history\.pushState\(null, "", path\)/,
+    "the Training push carries a route and no panel state (D-30)",
   );
 });
 
@@ -829,8 +839,8 @@ test("the remove sends the written_at captured when the dialog opened (BKF-04)",
 test("the Share tab id is a fourth tab and _onTab accepts it (S32)", () => {
   assert.match(
     PANEL_SRC,
-    /\.ids=\$\{\["review", "capture", "devices", "share"\]\}/,
-    "the tab strip is given the four ids",
+    /\.ids=\$\{\["review", "capture", "devices", "share", "training"\]\}/,
+    "the tab strip is given the five ids",
   );
   const tab = block(PANEL_SRC, "private _onTab = (event: Event): void => {");
   assert.match(tab, /id !== "share"/, "the _onTab guard accepts share");
@@ -1320,6 +1330,333 @@ test("the update banner Reload navigates with a ha_cache_bust timestamp (folded 
   assert.ok(
     !PANEL_SRC.includes("location.reload()"),
     "no plain page reload remains in the panel",
+  );
+});
+
+// --- Phase 20: Training tab (D-13, D-14, D-30; TRAIN-01, TRAIN-04) ------------
+
+test("the Training tab id is the fifth tab and _onTab accepts it (D-13)", () => {
+  const tab = block(PANEL_SRC, "private _onTab = (event: Event): void => {");
+  assert.match(tab, /id !== "training"/, "the _onTab guard accepts training");
+  assert.match(
+    tab,
+    /else if \(id === "training"\) \{[\s\S]*?this\._actionError = null;/,
+    "switching to training clears the action error (D-14/D-16)",
+  );
+  assert.match(PANEL_SRC, /<pg-training-tab/, "the tab panel renders pg-training-tab");
+  assert.match(PANEL_SRC, /id="panel-training"/, "the panel id is panel-training");
+  assert.match(PANEL_SRC, /aria-labelledby="tab-training"/, "the panel is labelled by tab-training");
+});
+
+test("the panel's tab id list equals the TabId union and the nextTab list (D-13)", () => {
+  const panelList = PANEL_SRC.match(/\.ids=\$\{\[([^\]]*)\]\}/);
+  assert.ok(panelList, "the panel declares the tab id list");
+  const panelIds =
+    panelList[1].match(/"([^"]+)"/g)?.map((s) => s.slice(1, -1)) ?? [];
+  const UISTATE = readFileSync(
+    new URL("../src/lib/ui-state.ts", import.meta.url),
+    "utf8",
+  );
+  const unionMatch = UISTATE.match(/export type TabId = ([^;]+);/);
+  assert.ok(unionMatch, "the TabId union is declared");
+  const unionIds =
+    unionMatch[1].match(/"([^"]+)"/g)?.map((s) => s.slice(1, -1)) ?? [];
+  const idsMatch = UISTATE.match(/const ids: TabId\[\] = \[([^\]]*)\]/);
+  assert.ok(idsMatch, "nextTab declares its id list");
+  const nextTabIds =
+    idsMatch[1].match(/"([^"]+)"/g)?.map((s) => s.slice(1, -1)) ?? [];
+  assert.deepEqual(panelIds, unionIds, "the panel ids equal the TabId union");
+  assert.deepEqual(nextTabIds, unionIds, "the nextTab ids equal the TabId union");
+  assert.equal(panelIds[panelIds.length - 1], "training", "training is the last tab (D-13)");
+});
+
+test("render() dispatches the Training tab with a flat if and mounts pg-training-tab (D-13, D-14)", () => {
+  const dispatch = block(PANEL_SRC, "private _renderTabPanel(");
+  assert.match(dispatch, /if \(this\._tab === "training"\)/, "training is an if statement");
+  assert.match(
+    dispatch,
+    /return this\._renderTrainingPanel\(lang\)/,
+    "training is rendered by its helper",
+  );
+  const mount = block(PANEL_SRC, "private _renderTrainingPanel(lang: Lang) {");
+  assert.match(mount, /role="tabpanel"/, "the tabpanel role");
+  assert.match(mount, /id="panel-training"/, "the tabpanel id");
+  assert.match(mount, /aria-labelledby="tab-training"/, "the tabpanel label");
+  assert.match(
+    mount,
+    /<pg-training-tab[\s\S]*?\.hass=\$\{this\.hass\}[\s\S]*?\.lang=\$\{lang\}[\s\S]*?\.tz=\$\{this\.hass\.config\.time_zone\}[\s\S]*?\.offline=\$\{this\.hass\.connected !== true\}/,
+    "the tab gets hass, lang, tz and offline",
+  );
+  assert.match(
+    mount,
+    /@pg-training-toast=\$\{this\._onTrainingToast\}[\s\S]*?@pg-training-navigate=\$\{this\._onTrainingNavigate\}/,
+    "the two events are wired",
+  );
+});
+
+test("the panel navigates inside Home Assistant in a try/catch, never an anchor (S54, S59, D-30)", () => {
+  const nav = block(
+    PANEL_SRC,
+    "private _onTrainingNavigate = (event: Event): void => {",
+  );
+  assert.match(
+    nav,
+    /const path = HA_NAV_PATHS\[target\] \?\? null;/,
+    "the two HA targets resolve through the runtime map",
+  );
+  assert.match(nav, /try \{/, "the push is wrapped (review OpenCode LOW L177@45c1e89)");
+  assert.match(nav, /history\.pushState\(/, "history.pushState");
+  assert.match(
+    nav,
+    /new CustomEvent\("location-changed", \{ detail: \{ replace: false \} \}\)/,
+    "the router is told (S59)",
+  );
+  assert.match(nav, /catch/, "a sandbox push failure is caught");
+  assert.ok(
+    !/window\.open|<a\b|href=/.test(nav),
+    "never an anchor or window.open (T-20-21)",
+  );
+  assert.ok(
+    !/["'`]\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]/.test(nav),
+    "the handler holds no contiguous absolute-path literal (review #10)",
+  );
+});
+
+test("the HA nav paths are assembled at runtime so the bundle carries no absolute path (review #10)", () => {
+  // A quoted "/config/..." literal in the bundle trips the export leak scan
+  // (ci/export_github.sh BUNDLE_PATH_PATTERN) and fails every CI job. The paths
+  // must therefore be built from segments: an array + join, because esbuild
+  // constant-folds adjacent string concatenation.
+  const at = PANEL_SRC.indexOf("const HA_NAV_PATHS");
+  assert.ok(at >= 0, "the nav map exists");
+  const end = PANEL_SRC.indexOf("};", at);
+  const map = PANEL_SRC.slice(at, end + 2);
+  assert.match(
+    map,
+    /\[HA_CONFIG_BASE, "integrations", "integration", "powerguesser"\]\.join\("\/"\)/,
+    "the Configure path is joined from segments",
+  );
+  assert.match(
+    map,
+    /\[HA_CONFIG_BASE, "repairs"\]\.join\("\/"\)/,
+    "the Repairs path is joined from segments",
+  );
+  assert.match(PANEL_SRC, /const HA_CONFIG_BASE = "\/config";/, "the base segment");
+  assert.ok(
+    !/["'`]\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]/.test(PANEL_SRC),
+    "the panel source holds no contiguous quoted absolute-path literal",
+  );
+});
+
+test("the Training toast composes its string from the key in the root (S59)", () => {
+  const handler = block(PANEL_SRC, "private _onTrainingToast");
+  assert.match(handler, /_showToastText/, "the root shows a text toast");
+  assert.match(handler, /t\(this\._lang, event\.detail\.key/, "the key is composed here");
+});
+
+test("Refresh on the Training tab calls the tab's refresh() and returns before the Review tail (S59)", () => {
+  const refresh = block(PANEL_SRC, "private _onRefresh = (): void => {");
+  const training = refresh.indexOf('if (this._tab === "training") {');
+  const tail = refresh.indexOf("void this._loadList(true);");
+  assert.ok(training >= 0, "the refresh has a training branch");
+  assert.ok(tail > training, "the training branch sits before the Review fallthrough");
+  const branch = refresh.slice(training, tail);
+  assert.match(
+    branch,
+    /this\._trainingEl\(\)\?\.refresh\(\);\s*return;/,
+    "the branch ends in return (review Antigravity MEDIUM L474@45c1e89)",
+  );
+  assert.ok(
+    !/_loadList|_loadDevices|_loadCapture|refreshTraces/.test(branch),
+    "the training branch reloads nothing else",
+  );
+});
+
+test("_renderBanners keeps only reload-required and offline on the Training tab (D-14, D-16)", () => {
+  const banners = block(PANEL_SRC, "private _renderBanners(lang: Lang) {");
+  assert.match(
+    banners,
+    /const training = this\._tab === "training";/,
+    "the training tab is detected (review Antigravity MEDIUM L475@45c1e89)",
+  );
+  assert.match(
+    banners,
+    /\.filter\([\s\S]*?reload_required[\s\S]*?offline[\s\S]*?\)/,
+    "only reload-required and offline kinds remain",
+  );
+  assert.match(
+    banners,
+    /const propStale = !training && this\._devProposalConflict;/,
+    "the proposal-stale banner is skipped on training",
+  );
+  assert.match(
+    banners,
+    /const devMergeStale = !training && this\._devMergeConflict;/,
+    "the merge-stale banner is skipped",
+  );
+  assert.match(banners, /const undoStale = !training && this\._undoStale;/, "the undo banner is skipped");
+  assert.match(
+    banners,
+    /const undoBlocked = !training && this\._undoBlocked;/,
+    "the undo-blocked banner is skipped",
+  );
+});
+
+test("the panel holds no Training state field, only the element query (D-14)", () => {
+  assert.ok(
+    !/private\s+_training[A-Za-z]*\s*[:=]/.test(PANEL_SRC),
+    "no training state field lives in the panel",
+  );
+  assert.match(PANEL_SRC, /_trainingEl\(\)/, "only the element query exists");
+});
+
+// --- Phase 20 plan 09: the devices-report navigation (S57, S59, D-24) ---------
+
+test("the Training devices-report navigation switches tabs, re-reads the report and devices and focuses the heading (S57, D-24)", () => {
+  const nav = block(PANEL_SRC, "private _onTrainingNavigate = (event: Event): void => {");
+  assert.match(nav, /target === "devices-report"/, "the devices-report target is handled");
+  assert.match(nav, /this\._openDevicesReport\(\)/, "through its own helper");
+
+  const open = block(PANEL_SRC, "private _openDevicesReport(): void {");
+  assert.match(
+    open,
+    /this\._onTab\(new CustomEvent\("pg-tab", \{ detail: "devices" \}\)\)/,
+    "the same tab-switch code as a tab click (leaves the narrow detail, closes compare, clears the banners)",
+  );
+  assert.match(open, /void this\._loadReport\(\)/, "the report is re-read so the tab shows the fresh validation");
+  assert.match(open, /void this\._loadDevices\(\)/, "the device list is re-read so the badges are fresh");
+  const update = open.indexOf("this.updateComplete");
+  const focus = open.indexOf("focusReportHeading()");
+  assert.ok(update >= 0 && focus > update, "the report heading takes focus after the update renders");
+});
+
+test("the panel's _devicesTabEl forwards to pg-devices-tab.focusReportHeading (D-24)", () => {
+  const el = block(PANEL_SRC, "private _devicesTabEl():");
+  assert.match(el, /querySelector\("pg-devices-tab"\)/, "it finds the Devices tab");
+  assert.match(el, /focusReportHeading\(\)/, "and calls its focusReportHeading");
+});
+
+// --- Phase 21 (S62, MRG-09): the hint opens the shipped dialogs preselected ---
+
+test("the detail's Compare hint preselects the device and sends nothing (S62, MRG-09)", () => {
+  const branch = ifBranch(PANEL_SRC, 'action === "compare-resembles"');
+  assert.match(
+    branch,
+    /this\._detail\?\.candidate/,
+    "the branch reads the candidate under view (S62)",
+  );
+  assert.match(
+    branch,
+    /resembles\?\.uuid/,
+    "the preselect uuid comes from the row's hint (S62)",
+  );
+  assert.match(branch, /_openCompare\(/, "the branch opens the shipped Compare picker (S62)");
+  assert.match(
+    branch,
+    /kind: "device", id: uuid/,
+    "the hinted device is the preselect, by uuid (S62, D-07)",
+  );
+  assert.match(branch, /kind: "candidate"/, "the candidate is the opener (S62)");
+  for (const call of [
+    "startMerge",
+    "compareTargets",
+    "callWS",
+    "_loadCompare",
+    "_loadList",
+  ]) {
+    assert.ok(
+      !branch.includes(call),
+      `opening Compare from the hint must not ${call} (matrix 123)`,
+    );
+  }
+});
+
+test("the Compare preselect is assigned by _openCompare and cleared on every exit (S62)", () => {
+  assert.match(
+    PANEL_SRC,
+    /private _comparePreselect: Target \| null = null;/,
+    "the panel holds the compare preselect (S62)",
+  );
+  const open = block(PANEL_SRC, "private _openCompare = (");
+  assert.match(
+    open,
+    /preselect: Target \| null = null/,
+    "_openCompare takes a preselect defaulting to null (S62)",
+  );
+  assert.match(
+    open,
+    /this\._comparePreselect = preselect;/,
+    "the opener path always assigns it, so a plain open clears it (S62)",
+  );
+  for (const [decl, label] of [
+    ["private _onCompareAction = (): void => {", "_onCompareAction"],
+    ["private _onCompareCancel = (): void => {", "_onCompareCancel"],
+    ["private _onCompareSubmit = (event: Event): void => {", "_onCompareSubmit"],
+    ["private _onCompareChange = (): void => {", "_onCompareChange"],
+    ["private _closeCompare(): void {", "_closeCompare"],
+  ]) {
+    const body = block(PANEL_SRC, decl);
+    assert.match(
+      body,
+      /this\._comparePreselect = null/,
+      `${label} must clear the preselect (Antigravity L343@1a2e6c69)`,
+    );
+  }
+  assert.match(
+    PANEL_SRC,
+    /\.preselect=\$\{this\._comparePreselect\}/,
+    "the compare mount passes the preselect (S62)",
+  );
+});
+
+test("the detail's Merge-into-device hint preselects the device and sends nothing (S62, MRG-09)", () => {
+  assert.match(
+    PANEL_SRC,
+    /private _reviewMergePreselect: string \| null = null;/,
+    "the panel holds the picker preselect (S62)",
+  );
+  const branch = ifBranch(PANEL_SRC, 'action === "merge-resembles"');
+  assert.match(branch, /resembles\?\.uuid/, "the preselect uuid comes from the row's hint (S62)");
+  assert.match(
+    branch,
+    /this\._reviewMergePreselect = uuid/,
+    "the branch sets the picker preselect (S62)",
+  );
+  assert.match(
+    branch,
+    /_onReviewMergeDeviceOpen\(\)/,
+    "the branch opens the shipped S26 picker (S62)",
+  );
+  for (const call of ["startMerge", "mergeCandidates", "callWS", "_loadList"]) {
+    assert.ok(
+      !branch.includes(call),
+      `opening the picker from the hint must not ${call} (matrix 123)`,
+    );
+  }
+  assert.match(
+    ifBranch(PANEL_SRC, 'action === "merge-device"'),
+    /this\._reviewMergePreselect = null/,
+    "the shipped 'Merge into device…' opens with nothing pre-checked (S62)",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _onReviewMergeCancel = (): void => {"),
+    /this\._reviewMergePreselect = null/,
+    "_onReviewMergeCancel clears the preselect (S62)",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _onReviewMergeSubmit = async"),
+    /this\._reviewMergePreselect = null/,
+    "_onReviewMergeSubmit clears the preselect (S62)",
+  );
+  assert.match(
+    PANEL_SRC,
+    /\.preselect=\$\{this\._reviewMergePreselect\}/,
+    "the picker mount passes the preselect (S62)",
+  );
+  assert.match(
+    block(PANEL_SRC, "private _onReviewMergeSubmit = async"),
+    /startMerge\(this\.hass/,
+    "the hint's merge write is only the shipped submit (S26, matrix 123)",
   );
 });
 
