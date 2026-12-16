@@ -10,6 +10,7 @@ from custom_components.powerguesser.engine.learning.budget import (
     Usage,
     check_request,
     estimate_tokens,
+    month_cap_reached,
     month_key,
     output_estimate,
     request_cost,
@@ -277,3 +278,65 @@ def test_update_ratio() -> None:
     ratio2, n2 = update_ratio(ratio1, n1, prompt_tokens=3500, n_bytes=10000)
     assert abs(ratio2 - 0.28) < 1e-6
     assert n2 == 2
+
+
+def test_month_cap_reached_boundaries() -> None:
+    """month_cap_reached refuses at the month cap and one below, ignoring run caps."""
+    caps = Caps(
+        month_input=1000,
+        month_output=500,
+        month_cost=10.0,
+        price_input_per_1m=2.0,
+        price_output_per_1m=4.0,
+    )
+    # month_input: equality reached, one below not.
+    assert month_cap_reached(Usage(month_input=1000), caps) == "month_input"
+    assert month_cap_reached(Usage(month_input=999), caps) is None
+    # month_output likewise.
+    assert month_cap_reached(Usage(month_output=500), caps) == "month_output"
+    assert month_cap_reached(Usage(month_output=499), caps) is None
+    # month_cost when both prices are set; equality reached, one below not.
+    assert month_cap_reached(Usage(month_cost=10.0), caps) == "month_cost"
+    assert month_cap_reached(Usage(month_cost=9.999), caps) is None
+    # A None month cost never refuses.
+    assert month_cap_reached(Usage(month_cost=None), caps) is None
+    # Run caps never count against a Start.
+    assert month_cap_reached(Usage(run_input=10**9, run_output=10**9), caps) is None
+
+
+def test_month_cap_reached_cost_requires_both_prices_and_limit() -> None:
+    """The month-cost check needs a cost limit, both prices and a month cost."""
+    assert month_cap_reached(Usage(month_cost=100.0), Caps(month_cost=10.0)) is None
+    assert (
+        month_cap_reached(
+            Usage(month_cost=100.0), Caps(month_cost=10.0, price_input_per_1m=2.0)
+        )
+        is None
+    )
+    assert (
+        month_cap_reached(
+            Usage(month_cost=100.0),
+            Caps(price_input_per_1m=2.0, price_output_per_1m=4.0),
+        )
+        is None
+    )
+
+
+def test_month_cap_reached_order() -> None:
+    """When several month caps are reached, the first of month_input/output/cost wins."""
+    caps = Caps(
+        month_input=100,
+        month_output=100,
+        month_cost=1.0,
+        price_input_per_1m=1.0,
+        price_output_per_1m=1.0,
+    )
+    assert (
+        month_cap_reached(
+            Usage(month_input=100, month_output=100, month_cost=1.0), caps
+        )
+        == "month_input"
+    )
+    assert (
+        month_cap_reached(Usage(month_output=100, month_cost=1.0), caps) == "month_output"
+    )

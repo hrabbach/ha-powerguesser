@@ -296,3 +296,55 @@ test("formatBytes prints common.na for a missing or non-finite size", () => {
   assert.equal(fmt.formatBytes("de", undefined), t("de", "common.na"));
   assert.equal(fmt.formatBytes("de", Number.NaN), t("de", "common.na"));
 });
+
+// --- Phase 20 Training formatters (UI-SPEC S58 "Number and cost display"; D-22, D-23).
+
+test("formatElapsed prints m:ss below an hour and h:mm:ss from an hour", () => {
+  assert.equal(fmt.formatElapsed(0), "0:00");
+  assert.equal(fmt.formatElapsed(59), "0:59");
+  assert.equal(fmt.formatElapsed(252), "4:12");
+  assert.equal(fmt.formatElapsed(3600), "1:00:00");
+  assert.equal(fmt.formatElapsed(3852), "1:04:12");
+  // A negative value (a clock skew) is clamped to 0:00, never a negative clock.
+  assert.equal(fmt.formatElapsed(-5), "0:00");
+});
+
+test("formatElapsed returns null for a missing or non-finite value", () => {
+  assert.equal(fmt.formatElapsed(null), null);
+  assert.equal(fmt.formatElapsed(undefined), null);
+  assert.equal(fmt.formatElapsed(Number.NaN), null);
+  assert.equal(fmt.formatElapsed(Number.POSITIVE_INFINITY), null);
+});
+
+test("formatCount groups by locale and prints plain digits below 1000", () => {
+  assert.equal(fmt.formatCount("en", 0), "0");
+  assert.equal(fmt.formatCount("en", 999), "999");
+  assert.equal(fmt.formatCount("en", 12340), "12,340");
+  assert.equal(fmt.formatCount("de", 12340), "12.340");
+  assert.equal(fmt.formatCount("en", 1234567), "1,234,567");
+  assert.equal(fmt.formatCount("de", 1234567), "1.234.567");
+});
+
+test("formatCount returns null for a missing or non-finite value", () => {
+  assert.equal(fmt.formatCount("en", null), null);
+  assert.equal(fmt.formatCount("en", undefined), null);
+  assert.equal(fmt.formatCount("en", Number.NaN), null);
+  assert.equal(fmt.formatCount("en", Number.POSITIVE_INFINITY), null);
+});
+
+test("formatCost prints 2..4 decimals with the locale mark and no grouping", () => {
+  assert.equal(fmt.formatCost("en", 0.42), "0.42");
+  assert.equal(fmt.formatCost("de", 0.42), "0,42");
+  assert.equal(fmt.formatCost("en", 0.123456), "0.1235");
+  // No thousands grouping, and 2 fraction digits minimum.
+  assert.equal(fmt.formatCost("en", 1234.5), "1234.50");
+  // -0 is normalised to 0.00, never "-0.00".
+  assert.equal(fmt.formatCost("en", -0), "0.00");
+});
+
+test("formatCost prints an em dash for a missing or non-finite value", () => {
+  assert.equal(fmt.formatCost("en", null), "\u2014");
+  assert.equal(fmt.formatCost("en", undefined), "\u2014");
+  assert.equal(fmt.formatCost("en", Number.NaN), "\u2014");
+  assert.equal(fmt.formatCost("en", Number.POSITIVE_INFINITY), "\u2014");
+});

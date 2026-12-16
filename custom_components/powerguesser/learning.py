@@ -14,7 +14,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Coroutine, Literal
 import uuid
 
 import asyncio
@@ -111,6 +111,7 @@ from .engine.learning.budget import (
     Usage,
     check_request,
     estimate_tokens,
+    month_cap_reached,
     month_key,
     output_estimate,
     request_cost,
@@ -148,6 +149,16 @@ from .llm_client import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# D-37: the bounded wait for a pending learning start to settle before a cancel
+# gives up and stays armed. A start still pending after this many seconds answers
+# "requested" (never "nothing") and that run ends as cancelled as soon as it starts.
+CANCEL_START_WAIT_S = 60
+
+# D-37: async_cancel_run's answer. "cancelled" - a learning run was cancelled and
+# the slot is free; "requested" - the bounded wait ran out on a still-pending start
+# and the cancel is armed; "nothing" - no learning run and no armed cancel.
+CancelAnswer = Literal["cancelled", "requested", "nothing"]
 
 WORKER_ENTRY = Path(__file__).parent / "engine" / "worker_entry.py"
 IONICE = shutil.which("ionice")
@@ -203,6 +214,18 @@ def _require_outputs(stage: str, outputs: Mapping[str, Any]) -> Mapping[str, Any
     return outputs
 
 
+# Phase 20 (D-18): the running_job value each exclusive stage publishes while it holds
+# the shared slot. The exclusive stages (back-fill, share bundle, validation) leave
+# running_job None today; naming them lets the panel show which job is busy and lets
+# Cancel refuse a non-learning holder. A stage that is not mapped publishes nothing.
+_EXCLUSIVE_STAGE_JOBS: dict[str, str] = {
+    "backfill": "backfill",
+    "bundle": "bundle",
+    "validate": "validation",
+    "validate_sessions": "validation",
+}
+
+
 def _parse_iso_ms(value: Any) -> int | None:
     """Parse an ISO 8601 timestamp to a millisecond epoch, or None when unusable."""
     if not isinstance(value, str) or not value:
@@ -226,6 +249,42 @@ def _evidence_is_aged(evidence: Mapping[str, Any]) -> bool:
     if parsed is None:
         return True
     return parsed < dt_util.utcnow() - EVIDENCE_REFRESH_AGE
+
+
+async def _await_absorbing_cancel(task: asyncio.Future[Any]) -> Any:
+    """Await ``task`` to completion, absorbing cancels of the awaiting task (D-31, T-20-15).
+
+    A bare ``await asyncio.shield(task)`` keeps the shielded inner task running when the
+    outer is cancelled, but raises out of the shield the moment the outer is cancelled a
+    second time (review OpenCode MEDIUM L124@45c1e89). This loop keeps awaiting the inner
+    task until it is done and then re-raises exactly one ``CancelledError`` when a
+    cancellation was absorbed and the inner task succeeded, so the shielded candidates
+    commit and the stage ``proc.wait()`` both finish before the run ends. The inner task's
+    own result is returned, or its exception re-raised (the commit-error policy).
+    """
+    absorbed = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            absorbed = True
+            if task.done():
+                break
+            continue
+        else:
+            if absorbed:
+                raise asyncio.CancelledError
+            return result
+    if task.cancelled():
+        raise asyncio.CancelledError
+    exc = task.exception()
+    if exc is not None:
+        raise exc
+    if absorbed:
+        raise asyncio.CancelledError
+    return task.result()
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +322,63 @@ class _RoundsState:
     # pass (with_examples False); the ids themselves ride the _async_ask calls.
     example_id_map: dict[str, str] = dataclasses.field(default_factory=dict)
     example_verdicts: list[Any] = dataclasses.field(default_factory=list)
+
+
+def _schedule_time_parts(value: Any) -> tuple[int, int, int]:
+    """Parse a stored ``schedule_time`` "HH:MM:SS" into (hour, minute, second).
+
+    Missing parts default to 03:00:00 and a non-numeric part is dropped, exactly
+    as the arm path has always parsed it, with NO range check:
+    :meth:`LearningSupervisor._async_arm_schedule` hands the parts straight to
+    ``async_track_time_change`` and must behave as before, while
+    :func:`next_scheduled_run_ms` turns an out-of-range part into None instead of
+    raising on every 3 s poll (TRAIN-07).
+    """
+    parts = [int(p) for p in str(value).split(":") if p.strip().isdigit()]
+    hour = parts[0] if len(parts) > 0 else 3
+    minute = parts[1] if len(parts) > 1 else 0
+    second = parts[2] if len(parts) > 2 else 0
+    return hour, minute, second
+
+
+def next_scheduled_run_ms(options: Mapping[str, Any], now: datetime) -> int | None:
+    """The next instant a weekly scheduled run is due, in HA local time (TRAIN-07).
+
+    None unless the schedule option is "weekly". The search starts strictly after
+    ``now``: the cursor is the HA-local now without microseconds plus one second,
+    the step the tracker takes after it fires, so a slot that has just passed is
+    never answered. The hour and weekday are evaluated in the HA time zone (never
+    UTC) with Home Assistant's own ``find_next_time_expression_time``, so a local
+    time that does not exist on that date is skipped and an ambiguous one resolves
+    to its first occurrence, exactly as ``async_track_time_change`` resolves it. A
+    weekday that is not the target is skipped to the next local midnight, so the
+    helper never walks a whole day second by second. An out-of-range part (for
+    example "25:00:00") makes this answer None rather than raising on every poll.
+    The value is "due", not "will run": the gates or a busy slot can still skip it.
+    """
+    if options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE) != "weekly":
+        return None
+    wday_opt = options.get(CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY)
+    target_weekday = WEEKDAYS.index(wday_opt) if wday_opt in WEEKDAYS else 0
+    hour, minute, second = _schedule_time_parts(
+        options.get(CONF_SCHEDULE_TIME, DEFAULT_SCHEDULE_TIME)
+    )
+    cursor = dt_util.as_local(now).replace(microsecond=0) + timedelta(seconds=1)
+    for _ in range(3):
+        if cursor.weekday() != target_weekday:
+            # Skip whole days: move the cursor to the next target local midnight.
+            days_ahead = (target_weekday - cursor.weekday()) % 7 or 7
+            cursor = dt_util.start_of_local_day(cursor) + timedelta(days=days_ahead)
+        try:
+            candidate = dt_util.find_next_time_expression_time(
+                cursor, [second], [minute], [hour]
+            )
+        except ValueError:
+            return None
+        if candidate.weekday() == target_weekday:
+            return int(candidate.timestamp() * 1000)
+        cursor = dt_util.start_of_local_day(candidate) + timedelta(days=1)
+    return None
 
 
 class LearningSupervisor:
@@ -340,6 +456,44 @@ class LearningSupervisor:
         self._prepare_lock = asyncio.Lock()
         self._unsub_refresh: Callable[[], None] | None = None
         self._unsub_schedule: Callable[[], None] | None = None
+        # Phase 20 (TRAIN-06): how many candidates the current run committed, or
+        # None while no commit has happened. Set at each candidates-commit site and
+        # read by _finish_attempt, so a cancel after the commit cannot leave the
+        # sensor's pending count stale (review L410@45c1e89).
+        self._run_candidates: int | None = None
+        # Phase 20 (D-03, D-32): set True only when the user-cancel in-flight estimate is
+        # added (the only flagged estimate of this phase), read by _finish_attempt so the
+        # history row's ``estimated`` flag marks exactly that figure. The no-usage and
+        # timeout estimates in _record_tokens and _on_billable_failure leave it False.
+        self._run_estimated = False
+        # Phase 20 (TRAIN-03, D-09, D-17): the live progress words the panel polls
+        # from coordinator memory. _progress_final flips True when the shadow pass
+        # begins, so every later write reads "final"; _run_started_ms stamps the
+        # progress dict with the run start; _run_caps freezes the run caps the run
+        # started with (D-12). None of these is persisted or exposed on a sensor.
+        self._progress_final = False
+        self._run_started_ms: int | None = None
+        self._run_caps: Caps | None = None
+        # Phase 20 (TRAIN-04, D-11, D-33, D-37): a user cancel. _cancel_requested is
+        # set once per cancel (task.cancel called exactly once) and also armed when the
+        # bounded pending-start wait (CANCEL_START_WAIT_S) runs out; the run's first
+        # check then ends a late start as cancelled. _start_settled is cleared by a
+        # learning start and set in its finally, so a cancel can wait for a pending
+        # start to settle. It starts SET, so a rescore/refit/evidence start window
+        # (which never clears it) falls through at once to the "nothing" answer.
+        self._cancel_requested = False
+        self._start_settled = asyncio.Event()
+        self._start_settled.set()
+        # Phase 20 (TRAIN-07): the cached next scheduled run instant and its key
+        # (schedule, weekday, time, HA time zone), so the 3 s read computes it at
+        # most once per due time (review OpenCode LOW L202@45c1e89). Memory only.
+        self._next_run_key: tuple[Any, ...] | None = None
+        self._next_run_ms: int | None = None
+        # Phase 20 (TRAIN-08, T-20-36): the panel-validation slot lease. While it is
+        # set, _job_active() is true for every other caller, so a panel validation
+        # that answered ok keeps the shared slot through its executor hops and
+        # between its stages; only the holder (identity match) can release it.
+        self._slot_lease: object | None = None
 
     def _build_learning_store_data(self) -> dict[str, Any]:
         """Build dictionary for persisting learning supervisor state."""
@@ -681,13 +835,9 @@ class LearningSupervisor:
         if self.entry.options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE) != "weekly":
             return
 
-        time_str = str(
+        hour, minute, second = _schedule_time_parts(
             self.entry.options.get(CONF_SCHEDULE_TIME, DEFAULT_SCHEDULE_TIME)
         )
-        parts = [int(p) for p in time_str.split(":") if p.strip().isdigit()]
-        hour = parts[0] if len(parts) > 0 else 3
-        minute = parts[1] if len(parts) > 1 else 0
-        second = parts[2] if len(parts) > 2 else 0
 
         self._unsub_schedule = async_track_time_change(
             self.hass,
@@ -696,6 +846,34 @@ class LearningSupervisor:
             minute=minute,
             second=second,
         )
+
+    def next_run_ms(self, now: datetime) -> int | None:
+        """The next-run instant for the current schedule, cached until it is due (TRAIN-07).
+
+        Computed at most once per due time: the result is cached per key
+        (schedule, weekday option, time option, HA time zone) and reused while
+        ``now`` is before the cached instant, so the 3 s panel read does not
+        recompute it. A key change (an options or a time-zone change) or a passed
+        instant recomputes. Memory only (review OpenCode LOW L202@45c1e89).
+        """
+        options = self.entry.options
+        key = (
+            options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE),
+            options.get(CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY),
+            options.get(CONF_SCHEDULE_TIME, DEFAULT_SCHEDULE_TIME),
+            self.hass.config.time_zone,
+        )
+        now_ms = int(now.timestamp() * 1000)
+        if (
+            key == self._next_run_key
+            and self._next_run_ms is not None
+            and now_ms < self._next_run_ms
+        ):
+            return self._next_run_ms
+        value = next_scheduled_run_ms(options, now)
+        self._next_run_key = key
+        self._next_run_ms = value
+        return value
 
     async def _async_on_schedule(self, now: datetime) -> None:
         """Handle weekly scheduled time event."""
@@ -846,6 +1024,37 @@ class LearningSupervisor:
             month_cost=float(month_dict["cost"]) if month_dict.get("cost") is not None else None,
         )
 
+    def _usage_snapshot(self) -> Usage:
+        """A pure read of the run and month figures for the panel read model (T-20-34).
+
+        Unlike :meth:`_get_current_usage`, this never writes: it does not advance the
+        stored month key, does not delete the capped Repairs issue and does not change
+        a capped status. A read in a new month after a capped month answers 0 for the
+        month figures and leaves the stored key for
+        :meth:`_async_handle_month_rollover_if_needed` to reset (the sensor.py:418-426
+        rule; review consensus 3). ``_get_current_usage`` stays as it is for the run's
+        own callers.
+        """
+        data = self.coordinator.data or {}
+        tokens_run = data.get("tokens_run") or {}
+        month_data = data.get("month") or {}
+        if month_data.get("key") == month_key(dt_util.now()):
+            month_input = int(month_data.get("input", 0))
+            month_output = int(month_data.get("output", 0))
+            cost_raw = month_data.get("cost")
+            month_cost = float(cost_raw) if cost_raw is not None else None
+        else:
+            month_input = 0
+            month_output = 0
+            month_cost = None
+        return Usage(
+            run_input=int(tokens_run.get("input", 0)),
+            run_output=int(tokens_run.get("output", 0)),
+            month_input=month_input,
+            month_output=month_output,
+            month_cost=month_cost,
+        )
+
     async def _async_reevaluate_gates(self) -> None:
         """Re-evaluate gates passively when idle or blocked."""
         await self._async_handle_month_rollover_if_needed()
@@ -882,8 +1091,104 @@ class LearningSupervisor:
         await self._async_maybe_evidence(include_aged=True)
 
     def _job_active(self) -> bool:
-        """Return True while a learning run or rescore is running or being started."""
-        return self._start_pending or (self.run_task is not None and not self.run_task.done())
+        """Return True while a job holds the shared slot (run, rescore or a lease).
+
+        Phase 20 (TRAIN-08, T-20-36): a panel validation holds a slot lease for its
+        whole duration, so ``_job_active`` is true for every other caller while the
+        lease is set — even in the executor hops and between the validation stages.
+        """
+        return (
+            self._start_pending
+            or self._run_task_live()
+            or self._slot_lease is not None
+        )
+
+    def _run_task_live(self) -> bool:
+        """True while ``run_task`` is a live (not-yet-done) task.
+
+        The eager task factory can leave ``run_task`` pointing at a finished task
+        (20-03), so every "a run exists yet" reader uses this rather than
+        ``run_task is not None``; :meth:`_job_active` and :meth:`async_cancel_run` share
+        it, so a cancel on a still-pending start is never lost behind a stale finished
+        task.
+        """
+        return self.run_task is not None and not self.run_task.done()
+
+    def async_claim_slot_lease(self) -> object:
+        """Claim the shared job slot for a panel validation (TRAIN-08, T-20-36).
+
+        Synchronous: it raises before any await when a job already holds the slot
+        or the supervisor is stopped, otherwise it stores a fresh lease object and
+        returns it. The lease makes :meth:`_job_active` true for every other caller
+        until :meth:`async_release_slot_lease` clears it, so a panel validation that
+        answered ok cannot lose the slot during its executor hops or between its two
+        stages (review consensus 6, L668@45c1e89).
+        """
+        if self._job_active() or self._stopped:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="already_running",
+            )
+        lease = object()
+        self._slot_lease = lease
+        return lease
+
+    async def async_release_slot_lease(self, lease: object) -> None:
+        """Release a panel-validation slot lease and start queued follow-ups (T-20-36).
+
+        Clears the lease synchronously BEFORE its first await, so a cancellation of
+        the run during the follow-up awaits (an unload that cancels it) cannot leave
+        it set; only the stored lease can be released. Then, unless stopped, it
+        awaits the refit and evidence follow-ups the exclusive stages could not
+        start while the lease held the slot.
+        """
+        if self._slot_lease is lease:
+            self._slot_lease = None
+        if self._stopped:
+            return
+        await self._async_maybe_refit()
+        await self._async_maybe_evidence()
+
+    async def async_cancel_run(self) -> CancelAnswer:
+        """Cancel a learning run: answer only once the job slot is free (TRAIN-04, D-04).
+
+        It cancels only a learning run (``running_job`` ``learning``): every other slot
+        holder (rescore, refit, evidence, back-fill, bundle, validation) and an idle
+        supervisor are left alone and answered ``nothing``. A cancel that arrives while
+        a learning start is pending waits a bounded time for that start to settle, then
+        cancels the started run; if the bounded wait runs out on a still-pending, not
+        refused start, the cancel stays armed and answers ``requested`` (D-37) and the
+        start ends as ``cancelled`` at the run's first check. It never calls
+        :meth:`async_stop` and never sets ``_stopped`` (D-09), so a later Start works.
+        """
+        if self._start_pending and not self._run_task_live():
+            try:
+                async with asyncio.timeout(CANCEL_START_WAIT_S):
+                    await self._start_settled.wait()
+            except TimeoutError:
+                # D-37: re-check synchronously (no await between the check and the arm);
+                # a start still pending and not refused is never answered "nothing".
+                if self._start_pending and not self._run_task_live():
+                    self._cancel_requested = True
+                    return "requested"
+
+        if (self.coordinator.data or {}).get("running_job") != "learning":
+            return "nothing"
+        task = self.run_task
+        if task is None or task.done():
+            return "nothing"
+        # One task.cancel() per cancel, guarded by _cancel_requested (D-11, idempotent):
+        # an already-armed cancel leaves the run to stop itself at its first check.
+        if not self._cancel_requested:
+            self._cancel_requested = True
+            task.cancel()
+        # Lazily import the back-fill precedent's helper (backfill.py does not import
+        # learning.py; panel_api.py imports from .backfill the same way). Suppressing it
+        # only for THIS task means a foreign cancel of the caller still propagates.
+        from .backfill import _await_task_suppressing_foreign_cancel
+
+        await _await_task_suppressing_foreign_cancel(task)
+        return "cancelled"
 
     async def async_request_run(self, trigger: str) -> None:
         """Request a learning run to start in the background (single-flight)."""
@@ -895,13 +1200,32 @@ class LearningSupervisor:
         # Claim the slot before the first await, so a concurrent request or rescore
         # cannot pass the same check (WR-09)
         self._start_pending = True
+        # D-33/D-37: mark the pending-start window open; a cancel waits on this event
+        # until the start settles (or times out and arms). Cleared here, set in the
+        # finally, so only a learning start clears it.
+        self._start_settled.clear()
         try:
             await self._async_request_run_claimed(trigger)
         finally:
+            # D-37, T-20-39: an armed cancel never outlives a start that created no
+            # run task (refused or raised); clear it before releasing the waiters, so
+            # a later Start from any trigger is not cancelled. A stale finished
+            # run_task from a previous run is not "a run exists" (see _run_task_live).
+            if not self._run_task_live():
+                self._cancel_requested = False
             self._start_pending = False
+            self._start_settled.set()
 
     async def _async_request_run_claimed(self, trigger: str) -> None:
         """Check the gates and start the run; the caller holds the start slot."""
+        # D-33: reset the cancel bookkeeping for this start, so a stale armed flag
+        # from a previous run can never cancel the new one.
+        self._cancel_requested = False
+        # Phase 20 (D-07, review consensus 3): the first Start of a new month performs
+        # the persisted month rollover (new key, counters 0, a capped status reset, the
+        # cap issue cleared, gates re-evaluated) before anything reads the month, so the
+        # pre-flight below sees the reset figures. The read model never rolls the month.
+        await self._async_handle_month_rollover_if_needed()
         reason = self._evaluate_endpoint_and_consent()
         if reason is None:
             usable_days = await self._async_get_usable_days()
@@ -933,6 +1257,18 @@ class LearningSupervisor:
                 translation_key=reason,
             )
 
+        # Phase 20 (TRAIN-02, D-07): a month already at its token or cost cap refuses the
+        # Start with cap_reached before any request, worker process or status change. A
+        # month cap is the capped family, not blocked: status and blocked_reason are left
+        # untouched. The slot is already claimed, so no other job adds tokens before the
+        # pre-flight (single-flight).
+        cap = month_cap_reached(self._usage_snapshot(), self._build_caps())
+        if cap is not None:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="cap_reached",
+            )
+
         snapshot = self._build_snapshot()
 
         run_id = uuid.uuid4().hex
@@ -942,13 +1278,15 @@ class LearningSupervisor:
             "powerguesser_learning",
         )
 
-    def _build_snapshot(self) -> RunSnapshot:
-        """Build the run snapshot from the entry; shared by the run, the preview and consent prepare.
+    def _build_caps(self) -> Caps:
+        """Build the run and month caps from the entry options.
 
-        One builder keeps the previewed body and the consent estimate identical to what
-        the run sends (WR-07).
+        Shared by the run snapshot and the panel's read model
+        (:func:`panel_views.learning_state_view`): the read path takes the caps from
+        here and never builds a :class:`RunSnapshot`, which would carry the API key
+        (T-20-03).
         """
-        caps = Caps(
+        return Caps(
             run_input=int(self.entry.options.get(CONF_RUN_INPUT_TOKENS, DEFAULT_RUN_INPUT_TOKENS)),
             run_output=int(self.entry.options.get(CONF_RUN_OUTPUT_TOKENS, DEFAULT_RUN_OUTPUT_TOKENS)),
             month_input=int(self.entry.options.get(CONF_MONTH_INPUT_TOKENS, DEFAULT_MONTH_INPUT_TOKENS)),
@@ -957,6 +1295,56 @@ class LearningSupervisor:
             price_input_per_1m=float(self.entry.options[CONF_PRICE_INPUT]) if self.entry.options.get(CONF_PRICE_INPUT) is not None else None,
             price_output_per_1m=float(self.entry.options[CONF_PRICE_OUTPUT]) if self.entry.options.get(CONF_PRICE_OUTPUT) is not None else None,
         )
+
+    def _set_progress(self, stage: str, round_no: int | None = None) -> None:
+        """Publish a coarse progress word into coordinator memory (TRAIN-03, D-09, D-17).
+
+        Only while a learning run holds the slot: any other job (or no job) leaves the
+        dict untouched. Once the shadow pass has begun (``self._progress_final``) every
+        write reads ``final`` and drops the round, so a run never falls back to
+        ``prepare`` or ``ask``. A write equal to the current stage/round is skipped, so
+        a repair turn inside one round does not re-publish. The dict is a fresh copy
+        carrying the run's original ``started_ms``; it is never persisted.
+        """
+        data = self.coordinator.data or {}
+        if data.get("running_job") != "learning":
+            return
+        if self._progress_final:
+            stage = "final"
+            round_no = None
+        current = data.get("run_progress")
+        if (
+            isinstance(current, dict)
+            and current.get("stage") == stage
+            and current.get("round") == round_no
+        ):
+            return
+        c_data = dict(data)
+        c_data["run_progress"] = {
+            "stage": stage,
+            "round": round_no,
+            "started_ms": self._run_started_ms,
+        }
+        self.coordinator.async_set_updated_data(c_data)
+
+    def _publish_running_job(self, value: str | None) -> None:
+        """Publish ``running_job`` into coordinator memory (Phase 20, D-18).
+
+        Used by the exclusive stages (back-fill, share bundle, validation), which hold
+        the shared slot without starting a learning run. It never touches ``status``
+        (precedent: the evidence stage keeps status, ``_async_run_evidence``).
+        """
+        c_data = dict(self.coordinator.data or {})
+        c_data["running_job"] = value
+        self.coordinator.async_set_updated_data(c_data)
+
+    def _build_snapshot(self) -> RunSnapshot:
+        """Build the run snapshot from the entry; shared by the run, the preview and consent prepare.
+
+        One builder keeps the previewed body and the consent estimate identical to what
+        the run sends (WR-07).
+        """
+        caps = self._build_caps()
 
         return RunSnapshot(
             base_url=str(self.entry.data.get(CONF_LLM_BASE_URL, "")),
@@ -1275,19 +1663,36 @@ class LearningSupervisor:
         }
 
     async def async_run_exclusive_stage(
-        self, stage: str, job_path: Path | str
+        self, stage: str, job_path: Path | str, *, lease: object | None = None
     ) -> dict[str, Any]:
         """Run one worker stage through the shared single-flight job slot.
 
         Raises ServiceValidationError already_running while a learning run,
         rescore, refit or another stage holds the slot. The slot is released
         before queueing a follow-up refit (release-before-follow-up, P4-12).
+
+        ``lease`` (Phase 20, T-20-36) is the caller's panel-validation slot lease:
+        the busy check refuses while stopped, while a start is pending, while an
+        active run_task exists, or while a stored lease that is NOT the caller's is
+        held — so the lease holder's own two stages pass while every other caller is
+        refused.
         """
-        if self._job_active() or self._stopped:
+        if (
+            self._stopped
+            or self._start_pending
+            or self._run_task_live()
+            or (self._slot_lease is not None and self._slot_lease is not lease)
+        ):
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key="already_running",
             )
+        # D-18: name the holder in running_job (back-fill / bundle / validation) after
+        # the busy check and before the task exists, so a racing reader never sees the
+        # slot held with running_job None. Cleared in the finally, before the follow-ups.
+        job = _EXCLUSIVE_STAGE_JOBS.get(stage)
+        if job is not None:
+            self._publish_running_job(job)
         task = self.entry.async_create_background_task(
             self.hass,
             self._async_run_stage(stage, job_path),
@@ -1299,6 +1704,10 @@ class LearningSupervisor:
         finally:
             if self.run_task is task:
                 self.run_task = None
+            if job is not None and (
+                self.coordinator.data or {}
+            ).get("running_job") == job:
+                self._publish_running_job(None)
             await self._async_maybe_refit()
             await self._async_maybe_evidence()
 
@@ -1330,6 +1739,12 @@ class LearningSupervisor:
                 translation_domain=DOMAIN,
                 translation_key="already_running",
             )
+        # D-18: name the holder in running_job, same synchronous region as the task
+        # creation. The clear below must not depend on ``started``: with the eager task
+        # factory the runner can run to completion before the create call returns.
+        job = _EXCLUSIVE_STAGE_JOBS.get(stage)
+        if job is not None:
+            self._publish_running_job(job)
         self._stage_progress = on_progress
         # A one-element holder instead of a closure over the task name: with an
         # eager task factory (HA sets asyncio.eager_task_factory) `_runner` can
@@ -1348,6 +1763,12 @@ class LearningSupervisor:
                 if started and self.run_task is started[0]:
                     self.run_task = None
                 self._stage_progress = None
+                # Clear running_job only while it still holds THIS stage's value, so a
+                # follow-up job's own value is never clobbered. Independent of `started`.
+                if job is not None and (
+                    self.coordinator.data or {}
+                ).get("running_job") == job:
+                    self._publish_running_job(None)
             outputs = _require_outputs(stage, outputs)
             if not cancelled and not self._stopped:
                 await self._async_maybe_refit()
@@ -2769,10 +3190,25 @@ class LearningSupervisor:
     ) -> None:
         """Execute the multi-stage learning run in the background."""
         started = dt_util.utcnow().isoformat()
+        run_started_ms = int(dt_util.utcnow().timestamp() * 1000)
         coord_data = dict(self.coordinator.data)
         coord_data["status"] = "running"
         coord_data["running_job"] = "learning"
+        # Phase 20 (TRAIN-03, D-17): the run start publishes "prepare", which covers
+        # the stage-dir prep, the worker extract, the digest read and the plug-name
+        # lookup. The panel reads this from coordinator memory only.
+        coord_data["run_progress"] = {
+            "stage": "prepare",
+            "round": None,
+            "started_ms": run_started_ms,
+        }
+        self._run_started_ms = run_started_ms
+        self._run_caps = snapshot.caps
+        self._progress_final = False
         coord_data["tokens_run"] = {"input": 0, "output": 0}
+        # Phase 20 (D-22): the run's cost accumulates beside its tokens and resets
+        # with them at run start.
+        coord_data["cost_run"] = None
         coord_data["model_mismatch_run"] = None
         coord_data["trimmed_run"] = 0
         coord_data["captures_left_out_run"] = 0
@@ -2781,14 +3217,39 @@ class LearningSupervisor:
         # D-15a: persist the attempt start before any work, so one save records both
         coord_data["last_attempt"] = self._attempt_record(started, "running", None)
         self.coordinator.async_set_updated_data(coord_data)
-        await self._learning_store.async_save(self._build_learning_store_data())
 
         best_library: list[dict[str, Any]] = []
         window_end_ms: int = 0
         state = _RoundsState()
         self._reached_idle = False
+        self._run_candidates = None
+        # Phase 20 (D-32): reset the estimate flag at run start, so only this run's
+        # user-cancel in-flight estimate can flag its history row.
+        self._run_estimated = False
 
         try:
+            # The start-time save and the history start record sit inside the try,
+            # so a cancel or an error during either ends the run through
+            # _finish_attempt instead of wedging running_job/status at running
+            # (review Antigravity HIGH L382@45c1e89, threat T-20-33).
+            await self._learning_store.async_save(self._build_learning_store_data())
+            run_history = getattr(self.hub, "run_history", None)
+            if run_history is not None:
+                try:
+                    await run_history.async_record_start(
+                        run_id, trigger, _parse_iso_ms(started) or 0
+                    )
+                except Exception:  # noqa: BLE001 - a history write never aborts the run
+                    _LOGGER.warning(
+                        "Learning run %s history start failed", run_id, exc_info=True
+                    )
+
+            # D-37: a start that completed after an armed cancel (the bounded
+            # pending-start wait ran out) ends here, before any worker stage or LLM
+            # request, through the user-cancel branch below.
+            if self._cancel_requested:
+                raise asyncio.CancelledError
+
             fresh_days = await self._async_compute_usable_days()
             validated = fresh_days >= VALIDATED_DAYS
             snapshot = dataclasses.replace(snapshot, validated=validated)
@@ -2847,6 +3308,10 @@ class LearningSupervisor:
                         "dropped": len(meta.get("days", {}).get("dropped", [])),
                     },
                 }
+                # The empty-digest success path saves no candidates record but its run
+                # committed 0 candidates; record that so the history row reads 0, not
+                # null (review Antigravity MEDIUM L329@45c1e89).
+                self._run_candidates = 0
                 await self._async_publish_idle(
                     run_id=run_id,
                     snapshot=snapshot,
@@ -2958,24 +3423,11 @@ class LearningSupervisor:
                     "validated": snapshot.validated,
                     "candidates": [],
                 }
-                self._apply_first_labels(candidates_record["candidates"])
-                await self._route_device_matches(
-                    candidates_record["candidates"], run_id, ended
+                await self._async_run_commit_shielded(
+                    self._async_commit_candidates(
+                        candidates_record, run_id=run_id, stage_dir=stage_dir
+                    )
                 )
-                await self._async_capture_proposals(
-                    stage_dir, run_id, ended, snapshot.validated
-                )
-                await self._candidates_store.async_save(candidates_record)
-                self.candidates = []
-                # UI-SPEC S30: a learning run that stores a new candidate list
-                # clears every merge outcome.
-                await self.review.async_clear_merge_outcomes()
-                # Keep the in-memory record in sync with the store: the
-                # candidates_created_at/candidates_validated properties and the
-                # rescore gate read self._candidates_record, not the store, so
-                # leaving the stale previous record makes memory and store
-                # disagree until a reload (WR-05).
-                self._candidates_record = candidates_record
 
                 await self._async_publish_idle(
                     run_id=run_id,
@@ -2996,22 +3448,11 @@ class LearningSupervisor:
                 "validated": snapshot.validated,
                 "candidates": best_library,
             }
-            self._apply_first_labels(candidates_record["candidates"])
-            await self._route_device_matches(
-                candidates_record["candidates"], run_id, candidates_record["created"]
+            await self._async_run_commit_shielded(
+                self._async_commit_candidates(
+                    candidates_record, run_id=run_id, stage_dir=stage_dir
+                )
             )
-            await self._async_capture_proposals(
-                stage_dir, run_id, candidates_record["created"], snapshot.validated
-            )
-            await self._candidates_store.async_save(candidates_record)
-            self._candidates_record = candidates_record
-            self.candidates = best_library
-            # UI-SPEC S30: a learning run that stores a new candidate list clears
-            # every merge outcome.
-            await self.review.async_clear_merge_outcomes()
-            # A run's candidates arrive with evidence from compile_score, so the
-            # refresh counter starts over (D-12a).
-            self._reset_evidence_failures()
 
             # 8. Complete run: the shadow pass (D-01) runs after the production
             # candidates are saved and before the idle publish.
@@ -3060,12 +3501,9 @@ class LearningSupervisor:
         except LearningCapped as err:
             cap = err.cap
             limit = err.limit
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "capped"
-            c_data["last_error"] = f"cap_reached: {cap}"
-            c_data["last_attempt"] = self._attempt_record(
-                started, "capped", dt_util.utcnow().isoformat()
-            )
+            # The commit runs FIRST and _finish_attempt copies the coordinator data
+            # afterwards, so a write landing during the commit is never clobbered by a
+            # stale pre-commit copy (review OpenCode MEDIUM L71@45c1e89).
             if state.best_library:
                 candidates_record = {
                     "run_id": run_id,
@@ -3074,21 +3512,56 @@ class LearningSupervisor:
                     "validated": snapshot.validated,
                     "candidates": state.best_library,
                 }
-                self._apply_first_labels(candidates_record["candidates"])
-                await self._route_device_matches(
-                    candidates_record["candidates"],
-                    run_id,
-                    candidates_record["created"],
-                )
-                await self._async_capture_proposals(
-                    stage_dir, run_id, candidates_record["created"], snapshot.validated
-                )
-                await self._candidates_store.async_save(candidates_record)
-                self._candidates_record = candidates_record
-                self.candidates = state.best_library
-                await self.review.async_clear_merge_outcomes()
-                c_data["pending_candidates"] = len(self.visible_candidates())
-                self._reset_evidence_failures()
+                try:
+                    await self._async_run_commit_shielded(
+                        self._async_commit_candidates(
+                            candidates_record, run_id=run_id, stage_dir=stage_dir
+                        )
+                    )
+                except asyncio.CancelledError:
+                    # A user cancel inside the capped commit records the run as cancelled
+                    # (status idle); a raw (unload) cancel records it as stopped (D-15) so
+                    # no path leaves the attempt ``running``. This handler is not caught by
+                    # the sibling ``except asyncio.CancelledError`` clause, so the outcome is
+                    # written here for both paths (review OpenCode MEDIUM L125@45c1e89,
+                    # round 2 L3521).
+                    if self._cancel_requested:
+                        await self._finish_attempt(
+                            run_id=run_id,
+                            trigger=trigger,
+                            started=started,
+                            outcome="cancelled",
+                            status="idle",
+                            last_error=None,
+                            suppress_errors=True,
+                        )
+                    else:
+                        await self._finish_attempt(
+                            run_id=run_id,
+                            trigger=trigger,
+                            started=started,
+                            outcome="stopped",
+                            status=self.coordinator.data.get("status"),
+                            last_error=self.coordinator.data.get("last_error"),
+                            suppress_errors=True,
+                        )
+                    raise
+                except Exception as commit_err:  # noqa: BLE001 - a capped commit never escapes the run
+                    # A capped commit that raises is recorded as failed with the commit's
+                    # own error and never escapes the run (review OpenCode MEDIUM
+                    # L125@45c1e89; consensus 2).
+                    _LOGGER.exception(
+                        "Learning run %s capped commit failed: %s", run_id, commit_err
+                    )
+                    await self._finish_attempt(
+                        run_id=run_id,
+                        trigger=trigger,
+                        started=started,
+                        outcome="failed",
+                        status="failed",
+                        last_error=f"{type(commit_err).__name__}: {commit_err}"[:500],
+                    )
+                    return
 
             ir.async_create_issue(
                 self.hass,
@@ -3101,8 +3574,14 @@ class LearningSupervisor:
                 translation_key=ISSUE_LEARNING_CAPPED,
                 translation_placeholders={"cap": cap, "limit": str(limit)},
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="capped",
+                status="capped",
+                last_error=f"cap_reached: {cap}",
+            )
         except LlmAuthError as err:
             _LOGGER.warning("Learning run %s auth failed: %s", run_id, err)
             ir.async_create_issue(
@@ -3117,106 +3596,132 @@ class LearningSupervisor:
                 translation_key=ISSUE_LLM_AUTH,
                 translation_placeholders={"host": endpoint_location(snapshot.base_url).host},
             )
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = f"auth_failed (HTTP {err.status})"[:500]
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error=f"auth_failed (HTTP {err.status})"[:500],
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LlmBudgetError:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = "provider_budget_exceeded"
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error="provider_budget_exceeded",
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LlmTimeoutError:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = "timeout"
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error="timeout",
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LlmConnectError:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = "cannot_connect"
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error="cannot_connect",
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LlmHttpError as err:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = f"http_{err.status}: {err.excerpt}"[:500]
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error=f"http_{err.status}: {err.excerpt}"[:500],
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LlmBadResponse as err:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = str(err.reason)[:500]
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error=str(err.reason)[:500],
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LearningStageError as err:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = f"worker: {err}"[:500]
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error=f"worker: {err}"[:500],
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except LearningRunError as err:
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = str(err.code)[:500]
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error=str(err.code)[:500],
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         except asyncio.CancelledError:
-            # Keep the tokens this run already spent in the persisted month counter (WR-04).
-            # A cancelled (user-stopped) run records its attempt as stopped (D-15).
-            c_data = dict(self.coordinator.data)
-            c_data["last_attempt"] = self._attempt_record(
-                started, "stopped", dt_util.utcnow().isoformat()
-            )
-            self.coordinator.async_set_updated_data(c_data)
-            with contextlib.suppress(Exception):
-                await self._learning_store.async_save(self._build_learning_store_data())
+            # Keep the tokens this run already spent in the persisted month counter
+            # (WR-04). Two distinct causes land here: a USER cancel ends the run as
+            # cancelled/idle with last_error None (D-01, D-35); a raw task.cancel()
+            # (the HA unload/shutdown path) keeps the run's attempt as stopped (D-15),
+            # which the history folds to interrupted (D-21). status and last_error are
+            # left as they were on the stopped path, and both writes sit under
+            # contextlib.suppress so a Store error cannot replace the cancellation
+            # (review consensus 4, L658@45c1e89).
+            if self._cancel_requested:
+                await self._finish_attempt(
+                    run_id=run_id,
+                    trigger=trigger,
+                    started=started,
+                    outcome="cancelled",
+                    status="idle",
+                    last_error=None,
+                    suppress_errors=True,
+                )
+            else:
+                await self._finish_attempt(
+                    run_id=run_id,
+                    trigger=trigger,
+                    started=started,
+                    outcome="stopped",
+                    status=self.coordinator.data.get("status"),
+                    last_error=self.coordinator.data.get("last_error"),
+                    suppress_errors=True,
+                )
             raise
         except Exception as err:
             _LOGGER.exception("Learning run %s failed: %s", run_id, err)
-            c_data = dict(self.coordinator.data)
-            c_data["status"] = "failed"
-            c_data["last_error"] = f"{type(err).__name__}: {err}"[:500]
-            c_data["last_attempt"] = self._attempt_record(
-                started, "failed", dt_util.utcnow().isoformat()
+            await self._finish_attempt(
+                run_id=run_id,
+                trigger=trigger,
+                started=started,
+                outcome="failed",
+                status="failed",
+                last_error=f"{type(err).__name__}: {err}"[:500],
             )
-            self.coordinator.async_set_updated_data(c_data)
-            await self._learning_store.async_save(self._build_learning_store_data())
         finally:
             c_data = dict(self.coordinator.data)
             c_data["running_job"] = None
+            c_data["run_progress"] = None
             self.coordinator.async_set_updated_data(c_data)
+            self._progress_final = False
             # Release the slot before queueing follow-up jobs: while this
             # coroutine runs, run_task is still this (not yet done) task, so
             # _job_active() would otherwise see the slot as occupied.
             self.run_task = None
+            # D-02: after a user cancel NO after-learning validation, refit or
+            # evidence follow-up starts for this run. The _reached_idle flag is
+            # already true during the shadow pass, so the value of _cancel_requested
+            # captured here is the guard that matters.
+            user_cancelled = self._cancel_requested
             # D-13: with the opt-in toggle, a run that reached the idle
             # publish chains exactly one validation (trigger after_learning)
             # after releasing the job slot and before queued refits start.
@@ -3225,6 +3730,7 @@ class LearningSupervisor:
             if (
                 self._reached_idle
                 and not self._stopped
+                and not user_cancelled
                 and bool(
                     self.entry.options.get(
                         CONF_VALIDATE_AFTER_LEARNING,
@@ -3242,10 +3748,176 @@ class LearningSupervisor:
                     _LOGGER.warning(
                         "After-learning validation error: %s", err
                     )
-            # The slot is free again: start a queued union retrain, if any
-            # (D-13, T-04-25).
-            await self._async_maybe_refit()
-            await self._async_maybe_evidence()
+            if not user_cancelled:
+                # The slot is free again: start a queued union retrain, if any
+                # (D-13, T-04-25).
+                await self._async_maybe_refit()
+                await self._async_maybe_evidence()
+            # D-33: this run is over; a stale armed flag must not cancel the next one.
+            self._cancel_requested = False
+
+    async def _finish_attempt(
+        self,
+        *,
+        run_id: str,
+        trigger: str | None,
+        started: str | None,
+        outcome: str,
+        status: str,
+        last_error: str | None,
+        ended: str | None = None,
+        extra: dict[str, Any] | None = None,
+        suppress_errors: bool = False,
+    ) -> None:
+        """Finish one run attempt: publish the coordinator state and write the history row.
+
+        The single seam every outcome of :meth:`_async_run` goes through (D-09). It
+        copies ``self.coordinator.data`` at call time (never a dict a branch copied
+        before its own awaits), sets ``status``/``last_error`` exactly as passed,
+        builds the ``last_attempt`` record from ``started``/``ended``, sets
+        ``pending_candidates`` from ``visible_candidates()`` whenever this run
+        committed candidates (an explicit ``pending_candidates`` in ``extra`` wins),
+        merges ``extra``, publishes, saves the learning store and writes the history
+        row. A history error is logged and never raised; with ``suppress_errors=True``
+        the learning-store save also runs under ``contextlib.suppress(Exception)``
+        (the cancel path, review consensus 4).
+        """
+        ended_iso = ended if ended is not None else dt_util.utcnow().isoformat()
+        c_data = dict(self.coordinator.data)
+        c_data["status"] = status
+        c_data["last_error"] = last_error
+        c_data["last_attempt"] = self._attempt_record(started, outcome, ended_iso)
+        # Phase 20 (D-17): every exit path finishes with no stale progress word.
+        c_data["run_progress"] = None
+        # A cancel after the candidates commit must not leave the sensor's pending
+        # count stale (review L410@45c1e89): set it whenever this run committed.
+        if self._run_candidates is not None:
+            c_data["pending_candidates"] = len(self.visible_candidates())
+        if extra:
+            c_data.update(extra)
+        self.coordinator.async_set_updated_data(c_data)
+        if suppress_errors:
+            with contextlib.suppress(Exception):
+                await self._learning_store.async_save(self._build_learning_store_data())
+        else:
+            await self._learning_store.async_save(self._build_learning_store_data())
+
+        run_history = getattr(self.hub, "run_history", None)
+        if run_history is None:
+            return
+        cost_run = c_data.get("cost_run")
+        try:
+            await run_history.async_finish(
+                run_id,
+                outcome=outcome,
+                ended_ms=_parse_iso_ms(ended_iso),
+                candidates=self._run_candidates,
+                in_tokens=int((c_data.get("tokens_run") or {}).get("input", 0)),
+                out_tokens=int((c_data.get("tokens_run") or {}).get("output", 0)),
+                estimated=self._run_estimated,
+                cost=float(cost_run) if cost_run is not None else None,
+                trigger=trigger,
+                started_ms=_parse_iso_ms(started),
+            )
+        except Exception:  # noqa: BLE001 - a history write never aborts the run
+            _LOGGER.warning(
+                "Learning run %s history finish failed", run_id, exc_info=True
+            )
+
+    async def _async_commit_candidates(
+        self,
+        candidates_record: dict[str, Any],
+        *,
+        run_id: str,
+        stage_dir: Path,
+    ) -> None:
+        """Commit one run's candidate list to every store as a single unit (D-11, D-31).
+
+        The shared tail of all three commit sites (the empty-proposal, the success and the
+        capped path): the "save" progress word, the first-label application, the
+        device-match routing, the capture_refit worker proposals, clearing every merge
+        outcome, the candidates save, the in-memory assignment and resetting the evidence
+        failure counter. The caller runs it through :meth:`_async_run_commit_shielded`, so
+        a user cancel lets the whole unit finish (all-or-nothing on cancel) rather than
+        half-applying it; a mid-commit error propagates and the clear-before-save order
+        keeps the store from landing a list with stale outcomes (WR-03). Each site's own
+        extra writes (``last_run``) stay at the site.
+        """
+        self._set_progress("save")
+        created = candidates_record["created"]
+        candidates = candidates_record["candidates"]
+        self._apply_first_labels(candidates)
+        await self._route_device_matches(candidates, run_id, created)
+        await self._async_capture_proposals(
+            stage_dir, run_id, created, bool(candidates_record.get("validated"))
+        )
+        # UI-SPEC S30: a learning run that stores a new candidate list clears every
+        # merge outcome, so no outcome can point at a candidate of a previous run.
+        # The clear runs BEFORE the candidates save so a mid-commit error can never
+        # leave the store holding a new list with stale outcomes (WR-03): if this
+        # clear raises, the run aborts with the previous (still current) list and no
+        # outcome pointing past it; only then is the new list written.
+        await self.review.async_clear_merge_outcomes()
+        await self._candidates_store.async_save(candidates_record)
+        self.candidates = candidates
+        self._candidates_record = candidates_record
+        # A run's candidates arrive with evidence from compile_score, so the refresh
+        # counter starts over (D-12a).
+        self._reset_evidence_failures()
+        # The 20-01 seam rule: _finish_attempt reads _run_candidates, so the sensor's
+        # pending count always comes from the run that committed (review L410@45c1e89).
+        self._run_candidates = len(candidates)
+
+    async def _async_run_commit_shielded(
+        self, coro: Coroutine[Any, Any, None]
+    ) -> None:
+        """Run the candidates commit behind a shield so it is all-or-nothing on a user cancel (D-31).
+
+        The commit runs as its own task behind ``asyncio.shield``; a user cancel
+        (``_cancel_requested``) lets the whole commit finish through
+        :func:`_await_absorbing_cancel` and then re-raises one ``CancelledError``, so the
+        stores, the device proposals and the merge outcomes all come from the same run
+        (T-20-14). An exception raised by the commit propagates as that exception even when
+        a user cancel was absorbed, so the caller records the run as failed with the
+        commit's own error. A raw (unload) cancel, not a user cancel, cancels the commit as
+        before (D-31).
+
+        The commit's own exception is captured inside the task, so the shielded task never
+        completes with an exception: CPython 3.14 logs one from a shield the awaiter was
+        cancelled out of, which would otherwise surface as an unhandled loop error.
+        """
+        box: dict[str, BaseException] = {}
+
+        async def _guarded() -> None:
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - re-raised by this method
+                box["error"] = exc
+
+        task = asyncio.ensure_future(_guarded())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if self._cancel_requested and not self._stopped:
+                # D-31: let the whole commit finish; any further cancellation is absorbed
+                # by the helper. Re-raise one CancelledError below unless the commit itself
+                # raised, in which case that error is the more informative outcome.
+                try:
+                    await _await_absorbing_cancel(task)
+                except asyncio.CancelledError:
+                    pass
+                if "error" in box:
+                    raise box["error"]
+                raise
+            # A raw (unload) cancel cancels the commit as before.
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise
+        if "error" in box:
+            raise box["error"]
 
     async def _async_publish_idle(
         self,
@@ -3270,23 +3942,29 @@ class LearningSupervisor:
         after-learning validation (D-13).
         """
         self._reached_idle = True
+        # Phase 20 (D-17): the shadow pass re-uses the extract, ask and compile_score
+        # boundaries; the flag makes every later progress write read "final", so a run
+        # never falls back to "prepare" or "ask" once the shadow pass begins.
+        self._progress_final = True
+        self._set_progress("final")
         last_run["shadow"] = await self._async_shadow_pass(
             run_id, snapshot, fresh_days, stage_dir
         )
         last_run["ended"] = dt_util.utcnow().isoformat()
-        c_data = dict(self.coordinator.data)
-        c_data["status"] = "idle"
-        c_data["last_run"] = last_run
-        # A successful run completes the attempt with last_run's own timestamps (the
-        # adjacency truth of must_haves: last_attempt_* == last_run_* on success)
-        c_data["last_attempt"] = self._attempt_record(
-            last_run.get("started"), "success", last_run["ended"]
-        )
-        c_data["pending_candidates"] = pending_candidates
-        c_data["last_error"] = last_error
         ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CAPPED)
-        self.coordinator.async_set_updated_data(c_data)
-        await self._learning_store.async_save(self._build_learning_store_data())
+        # A successful run completes the attempt with last_run's own timestamps (the
+        # adjacency truth of must_haves: last_attempt_* == last_run_* on success) and
+        # forwards its own last_error verbatim (review Antigravity L330@45c1e89).
+        await self._finish_attempt(
+            run_id=run_id,
+            trigger=last_run.get("trigger"),
+            started=last_run.get("started"),
+            ended=last_run["ended"],
+            outcome="success",
+            status="idle",
+            last_error=last_error,
+            extra={"last_run": last_run, "pending_candidates": pending_candidates},
+        )
 
     async def _async_llm_rounds(
         self,
@@ -3436,6 +4114,7 @@ class LearningSupervisor:
 
         job_compile_path = await self.hass.async_add_executor_job(_write_job, 1, None)
 
+        self._set_progress("check")
         compile_out = _require_outputs(
             "compile_score",
             await self._async_run_stage("compile_score", job_compile_path),
@@ -3568,6 +4247,7 @@ class LearningSupervisor:
             # the incumbent library the run already paid for (WR-03).
             try:
                 job_k_path = await self.hass.async_add_executor_job(_write_job, k, incumbent)
+                self._set_progress("check")
                 compile_out_k = _require_outputs(
                     "compile_score",
                     await self._async_run_stage("compile_score", job_k_path),
@@ -4957,7 +5637,11 @@ class LearningSupervisor:
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                await proc.wait()
+                # T-20-15 (review OpenCode MEDIUM L124@45c1e89): await the reaper through
+                # the absorb-and-retry helper, so a second cancellation cannot detach it
+                # before the killed child is reaped. The child is already killed, so the
+                # wait is bounded.
+                await _await_absorbing_cancel(asyncio.ensure_future(proc.wait()))
             if not drain_task.done():
                 drain_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -5068,12 +5752,21 @@ class LearningSupervisor:
         self._add_tokens(prompt_t, comp_t, caps)
         return prompt_t, comp_t, has_usage
 
-    def _add_tokens(self, prompt_t: int, comp_t: int, caps: Caps) -> None:
+    def _add_tokens(
+        self, prompt_t: int, comp_t: int, caps: Caps, *, estimated: bool = False
+    ) -> None:
         """Add tokens (and cost) to the run and month counters and persist them soon.
 
         The delayed save keeps the month counters across a reload or restart that
         cancels the run, also for endpoints that report no usage (WR-04).
+
+        ``estimated=True`` marks only the user-cancel in-flight estimate (D-03, D-32):
+        it sets ``_run_estimated`` so the finished history row carries the flag. Every
+        other caller (the no-usage local estimate in ``_record_tokens`` and the billed
+        timeout/5xx estimate in ``_on_billable_failure``) leaves it False.
         """
+        if estimated:
+            self._run_estimated = True
         c_data = dict(self.coordinator.data)
         tokens_run = c_data.get("tokens_run", {"input": 0, "output": 0})
         tokens_run = {
@@ -5081,6 +5774,19 @@ class LearningSupervisor:
             "output": int(tokens_run.get("output", 0)) + comp_t,
         }
         c_data["tokens_run"] = tokens_run
+
+        # Phase 20 (D-22): accumulate the run's cost beside its tokens, from the same
+        # request_cost value the month counter uses, so a history record's cost is the
+        # run's cost_run at finish and is never re-derived from later prices. It stays
+        # None while request_cost returns None (a price unset).
+        cost_add = request_cost(prompt_t, comp_t, caps)
+        if cost_add is not None:
+            previous_run_cost = c_data.get("cost_run")
+            c_data["cost_run"] = (
+                float(previous_run_cost) if previous_run_cost is not None else 0.0
+            ) + cost_add
+        else:
+            c_data.setdefault("cost_run", None)
 
         curr_month_key = month_key(dt_util.now())
         month_info = c_data.get(
@@ -5090,7 +5796,6 @@ class LearningSupervisor:
         if month_info.get("key") != curr_month_key:
             month_info = {"key": curr_month_key, "input": 0, "output": 0, "cost": None}
 
-        cost_add = request_cost(prompt_t, comp_t, caps)
         new_cost = month_info.get("cost")
         if cost_add is not None:
             new_cost = (float(new_cost) if new_cost is not None else 0.0) + cost_add
@@ -5149,6 +5854,9 @@ class LearningSupervisor:
         calib_n = int(calib_entry["n"]) if calib_entry and "n" in calib_entry else 0
 
         while True:
+            # Phase 20 (D-17): each ask round publishes "ask" with its round number;
+            # a repair turn inside the round re-publishes the same value and is a no-op.
+            self._set_progress("ask", round_no)
             turn_no = turn
             req_to_write = current_body
 
@@ -5172,9 +5880,31 @@ class LearningSupervisor:
 
             await self.hass.async_add_executor_job(_write_req)
 
+            # D-03/D-32, T-20-35: mark the request as being on the wire right before
+            # each attempt and clear the mark as soon as that attempt settles, so the
+            # flag brackets only the window a request is genuinely in flight. A user
+            # cancel that interrupts the call counts it once as a flagged estimate; a
+            # cancel during the retry back-off after any settled attempt — a billed
+            # timeout or 5xx, a connect error, or a retryable 408/429/503 that sleeps up
+            # to 60 s on Retry-After — adds nothing (review OpenCode MEDIUM round 2
+            # L5901).
+            on_wire = [False]
+
+            def _on_attempt_start() -> None:
+                on_wire[0] = True
+
+            def _on_attempt_end() -> None:
+                # The attempt's send has settled (a response or a connect/timeout error):
+                # nothing is on the wire, so the back-off before the next retry is not an
+                # in-flight request. A CancelledError out of the send never reaches here,
+                # so a cancel of the live request still counts.
+                on_wire[0] = False
+
             def _on_billable_failure(will_retry: bool, est_in: int = est_in) -> None:
                 # A timed-out or 5xx attempt may have been billed without usage: count the
-                # worst case, and refuse a retry that would exceed a cap (WR-04).
+                # worst case, and refuse a retry that would exceed a cap (WR-04). The
+                # attempt is no longer on the wire, so clear the flag first.
+                on_wire[0] = False
                 self._add_tokens(est_in, snapshot.max_tokens, snapshot.caps)
                 if will_retry:
                     retry_cap = check_request(
@@ -5183,9 +5913,25 @@ class LearningSupervisor:
                     if retry_cap is not None:
                         raise LearningCapped(retry_cap, getattr(snapshot.caps, retry_cap))
 
-            resp = await client.async_complete(
-                current_body, on_billable_failure=_on_billable_failure
-            )
+            try:
+                resp = await client.async_complete(
+                    current_body,
+                    on_billable_failure=_on_billable_failure,
+                    on_attempt_start=_on_attempt_start,
+                    on_attempt_end=_on_attempt_end,
+                )
+            except asyncio.CancelledError:
+                # D-03: the in-flight request is counted once against the caps as a
+                # conservative estimate — the figure check_request reserved for it
+                # (est_in + max_tokens) — and flagged so the history row reads
+                # estimated (D-32). ``on_wire`` is cleared as soon as any attempt
+                # settles, so a cancel during a retry back-off (after a connect error or
+                # a retryable status that charges nothing) adds nothing.
+                if self._cancel_requested and on_wire[0]:
+                    self._add_tokens(
+                        est_in, snapshot.max_tokens, snapshot.caps, estimated=True
+                    )
+                raise
             self._last_llm_model = resp.model
             if not model_matches(snapshot.model, resp.model):
                 self._record_model_mismatch(snapshot, resp.model)

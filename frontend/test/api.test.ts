@@ -825,3 +825,116 @@ test("ShareJob.code is a required nullable member and ShareSection.counts is inl
     "HomeAssistant.fetchWithAuth is a required member",
   );
 });
+
+// --- Phase 20 Training contract (TRAIN-01; D-10, D-12, D-37) ----------------
+
+test("the learning wrappers send exactly {type} (D-12: Start carries no consent)", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.getLearningState(hass);
+  await shareApi.startLearning(hass);
+  await shareApi.cancelLearning(hass);
+  await shareApi.getLearningHistory(hass);
+  assert.deepEqual(messages, [
+    { type: "powerguesser/learning/state" },
+    { type: "powerguesser/learning/start" },
+    { type: "powerguesser/learning/cancel" },
+    { type: "powerguesser/learning/history" },
+  ]);
+  for (const message of messages) {
+    assert.deepEqual(
+      Object.keys(message),
+      ["type"],
+      "a learning command carries only its type; Start never sends a consent value",
+    );
+  }
+});
+
+test("KNOWN_LEARN_REFUSAL_CODES is the closed six-code set (D-10)", () => {
+  // A Python test (tests/ha/test_learning_panel_api.py) pins this array to
+  // panel_api.LEARN_CODES, so server and panel cannot drift.
+  assert.deepEqual([...shareApi.KNOWN_LEARN_REFUSAL_CODES], [
+    "no_endpoint",
+    "no_consent",
+    "insufficient_data",
+    "already_running",
+    "cap_reached",
+    "invalid_request",
+  ]);
+});
+
+test("LearningRunRecord types its nullable fields and the cancel answer carries requested (D-37)", () => {
+  const source = apiSource();
+  const record = interfaceBlock(source, "LearningRunRecord");
+  for (const field of [
+    "ended_ms",
+    "candidates",
+    "in_tokens",
+    "out_tokens",
+    "cost",
+  ]) {
+    assert.ok(
+      new RegExp(`\\b${field}:\\s*number \\| null;`).test(record),
+      `LearningRunRecord.${field} must be number | null`,
+    );
+  }
+  const answer = interfaceBlock(source, "LearningCancelAnswer");
+  assert.ok(/\bcancelled:\s*boolean;/.test(answer), "cancelled: boolean");
+  assert.ok(/\brequested:\s*boolean;/.test(answer), "requested: boolean");
+  assert.ok(/\bstate:\s*LearningState;/.test(answer), "state: LearningState");
+});
+
+test("LearningRunProgress types started_ms, in_cap and out_cap as nullable (review OpenCode IN-03)", () => {
+  // panel_views.py serialises `null` for the run's start stamp when it is
+  // missing and for the caps while the run caps are unset, so the panel's type
+  // must admit null rather than lie with a bare `number` (which would hide a
+  // missing figure as `0` at the call site).
+  const progress = interfaceBlock(apiSource(), "LearningRunProgress");
+  for (const field of ["started_ms", "in_cap", "out_cap"]) {
+    assert.ok(
+      new RegExp(`\\b${field}:\\s*number \\| null;`).test(progress),
+      `LearningRunProgress.${field} must be number | null`,
+    );
+  }
+  // The figures the server always sends stay non-nullable.
+  for (const field of ["elapsed_s", "in_tokens", "out_tokens"]) {
+    assert.ok(
+      new RegExp(`\\b${field}:\\s*number;`).test(progress),
+      `LearningRunProgress.${field} stays number`,
+    );
+  }
+});
+
+test("runValidation sends exactly {type} for the validation job (TRAIN-08, D-25)", async () => {
+  const { hass, messages } = recordingHass();
+  await shareApi.runValidation(hass);
+  assert.deepEqual(messages, [{ type: "powerguesser/validation/run" }]);
+  assert.deepEqual(
+    Object.keys(messages[0]!),
+    ["type"],
+    "the validation command carries only its type",
+  );
+});
+
+test("LearningState carries the optional schedule and validation blocks (TRAIN-07/08)", () => {
+  const source = apiSource();
+  const state = interfaceBlock(source, "LearningState");
+  assert.match(
+    state,
+    /\bschedule\?:\s*LearningSchedule;/,
+    "an optional schedule block (absent on an older server)",
+  );
+  assert.match(
+    state,
+    /\bvalidation\?:\s*LearningValidation;/,
+    "an optional validation block (absent on an older server)",
+  );
+  const schedule = interfaceBlock(source, "LearningSchedule");
+  assert.match(schedule, /\bon:\s*boolean;/, "on: boolean");
+  assert.match(schedule, /\bnext_ms:\s*number \| null;/, "next_ms: number | null");
+  const validation = interfaceBlock(source, "LearningValidation");
+  assert.match(
+    validation,
+    /\blast_failure:\s*\{ code: string; at_ms: number \} \| null;/,
+    "last_failure: the closed-code failure or null",
+  );
+});

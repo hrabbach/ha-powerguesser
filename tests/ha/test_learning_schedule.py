@@ -490,3 +490,189 @@ async def test_options_save_with_phase_change_still_rearms_schedule(
 
     assert rebuild.call_count == 1
     assert supervisor._unsub_schedule is not None
+
+
+# --- TRAIN-07: the next scheduled run instant, in HA local time (Plan 20-07, Task 1) ---
+
+from custom_components.powerguesser import learning as learning_mod  # noqa: E402
+
+
+def _weekly(wday: str, time_str: str) -> dict[str, Any]:
+    return {
+        CONF_SCHEDULE: "weekly",
+        CONF_SCHEDULE_WEEKDAY: wday,
+        CONF_SCHEDULE_TIME: time_str,
+    }
+
+
+def _ms(*parts: int) -> int:
+    """Millisecond epoch of a UTC datetime built from (y, m, d, h, mi, s)."""
+    y, mo, d, h, mi, s = parts
+    return int(datetime(y, mo, d, h, mi, s, tzinfo=dt_util.UTC).timestamp() * 1000)
+
+
+async def test_next_run_off(hass: HomeAssistant) -> None:
+    """The schedule option off (or absent) gives no next instant."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 7, 12, 0, tzinfo=dt_util.UTC)  # a Sunday
+    assert learning_mod.next_scheduled_run_ms({CONF_SCHEDULE: "off"}, now) is None
+    assert learning_mod.next_scheduled_run_ms({}, now) is None
+
+
+async def test_next_run_later_today(hass: HomeAssistant) -> None:
+    """The slot is later today: the next instant is today at the configured time."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 7, 2, 59, 0, tzinfo=dt_util.UTC)  # Sunday 02:59
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "03:00:00"), now) == _ms(
+        2026, 6, 7, 3, 0, 0
+    )
+
+
+async def test_next_run_exactly_now(hass: HomeAssistant) -> None:
+    """At exactly the configured instant the answer is strictly after now (next week)."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 7, 3, 0, 0, tzinfo=dt_util.UTC)  # Sunday 03:00:00.000
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "03:00:00"), now) == _ms(
+        2026, 6, 14, 3, 0, 0
+    )
+
+
+async def test_next_run_subsecond_past_slot(hass: HomeAssistant) -> None:
+    """A now 500 ms past the slot answers next week, never an instant 500 ms in the past."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 7, 3, 0, 0, 500_000, tzinfo=dt_util.UTC)
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "03:00:00"), now) == _ms(
+        2026, 6, 14, 3, 0, 0
+    )
+
+
+async def test_next_run_earlier_today(hass: HomeAssistant) -> None:
+    """A slot earlier today has passed: the answer is next week."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 7, 3, 1, 0, tzinfo=dt_util.UTC)  # Sunday 03:01
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "03:00:00"), now) == _ms(
+        2026, 6, 14, 3, 0, 0
+    )
+
+
+async def test_next_run_other_weekday(hass: HomeAssistant) -> None:
+    """A different target weekday answers the coming weekday, not today."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 6, 12, 0, tzinfo=dt_util.UTC)  # Saturday 12:00
+    assert learning_mod.next_scheduled_run_ms(_weekly("wed", "03:00:00"), now) == _ms(
+        2026, 6, 10, 3, 0, 0
+    )
+
+
+async def test_next_run_midnight_edge(hass: HomeAssistant) -> None:
+    """A 00:00:00 slot one second after now resolves to that midnight, not a week later."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 6, 23, 59, 59, tzinfo=dt_util.UTC)  # Saturday 23:59:59
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "00:00:00"), now) == _ms(
+        2026, 6, 7, 0, 0, 0
+    )
+
+
+async def test_next_run_local_not_utc(hass: HomeAssistant) -> None:
+    """The hour and weekday are evaluated in the HA time zone, never in UTC."""
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    now = datetime(2026, 1, 10, 23, 30, tzinfo=dt_util.UTC)  # Sunday 00:30 local
+    # This Sunday 03:00 local (01:00 UTC), not the Sunday after (the UTC weekday is Saturday).
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "03:00:00"), now) == _ms(
+        2026, 1, 11, 2, 0, 0
+    )
+
+
+async def test_next_run_dst_gap(hass: HomeAssistant) -> None:
+    """A spring-forward gap skips the missing local time to the next matching weekday."""
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    now = datetime(2026, 3, 28, 11, 0, tzinfo=dt_util.UTC)  # Saturday 12:00 CET
+    # 2026-03-29 has no 02:30 local: the tracker's next match falls on Monday, so
+    # the following Sunday 02:30 CEST is the answer.
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "02:30:00"), now) == _ms(
+        2026, 4, 5, 0, 30, 0
+    )
+
+
+async def test_next_run_dst_repeat(hass: HomeAssistant) -> None:
+    """A fall-back repeat resolves to its first occurrence (fold 0), as the tracker does."""
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    now = datetime(2026, 10, 24, 10, 0, tzinfo=dt_util.UTC)  # Saturday 12:00 CEST
+    got = learning_mod.next_scheduled_run_ms(_weekly("sun", "02:30:00"), now)
+    assert got == _ms(2026, 10, 25, 0, 30, 0)  # 02:30 CEST (fold 0)
+    assert got != _ms(2026, 10, 25, 1, 30, 0)  # not the second, CET occurrence
+
+
+async def test_unknown_weekday_falls_back_to_monday(hass: HomeAssistant) -> None:
+    """An unknown weekday option falls back to Monday, exactly as _async_on_schedule does."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 6, 12, 0, tzinfo=dt_util.UTC)  # Saturday 12:00
+    assert learning_mod.next_scheduled_run_ms(_weekly("xyz", "03:00:00"), now) == _ms(
+        2026, 6, 8, 3, 0, 0
+    )
+
+
+async def test_next_run_malformed_time_is_none(hass: HomeAssistant) -> None:
+    """An out-of-range schedule_time answers None instead of raising on every poll."""
+    await hass.config.async_set_time_zone("UTC")
+    now = datetime(2026, 6, 7, 2, 0, tzinfo=dt_util.UTC)  # Sunday 02:00
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "25:00:00"), now) is None
+    assert learning_mod.next_scheduled_run_ms(_weekly("sun", "03:61:00"), now) is None
+
+
+async def test_next_run_cached_until_due(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next-run instant is cached per key until it has passed, then recomputed."""
+    await hass.config.async_set_time_zone("UTC")
+    entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
+    supervisor = entry.runtime_data.learning
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            CONF_SCHEDULE: "weekly",
+            CONF_SCHEDULE_WEEKDAY: "sun",
+            CONF_SCHEDULE_TIME: "03:00:00",
+        },
+    )
+    await hass.async_block_till_done()
+
+    calls = {"n": 0}
+    real = learning_mod.next_scheduled_run_ms
+
+    def _counting(options: Any, now: Any) -> Any:
+        calls["n"] += 1
+        return real(options, now)
+
+    monkeypatch.setattr(learning_mod, "next_scheduled_run_ms", _counting)
+
+    now = datetime(2026, 6, 7, 2, 0, tzinfo=dt_util.UTC)
+    first = supervisor.next_run_ms(now)
+    again = supervisor.next_run_ms(now)
+    assert calls["n"] == 1, "a read before the due instant must reuse the cache"
+    assert first == again == _ms(2026, 6, 7, 3, 0, 0)
+
+    # Once the cached instant has passed, it recomputes.
+    after = supervisor.next_run_ms(datetime(2026, 6, 7, 4, 0, tzinfo=dt_util.UTC))
+    assert calls["n"] == 2
+    assert after == _ms(2026, 6, 14, 3, 0, 0)
+
+    # An options change recomputes.
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**entry.options, CONF_SCHEDULE_TIME: "04:00:00"},
+    )
+    await hass.async_block_till_done()
+    changed = supervisor.next_run_ms(datetime(2026, 6, 7, 4, 30, tzinfo=dt_util.UTC))
+    assert calls["n"] == 3
+    assert changed == _ms(2026, 6, 14, 4, 0, 0)
+
+    # A time-zone change recomputes.
+    await hass.config.async_set_time_zone("Europe/Berlin")
+    tz_changed = supervisor.next_run_ms(datetime(2026, 6, 7, 4, 30, tzinfo=dt_util.UTC))
+    assert calls["n"] == 4
+    assert isinstance(tz_changed, int)

@@ -52,7 +52,10 @@ for pkg in ["homeassistant", "pytest-homeassistant", "pytest-split", "numpy", "s
 # CI runs this job as `parallel: 6`, so GitLab sets CI_NODE_TOTAL=6 and
 # CI_NODE_INDEX=1..6; pytest-split then selects this shard's tests. Running with
 # STORE_DURATIONS=1 (the manual pytest-durations job) instead does one full,
-# unsplit pass and writes ci/.test_durations for balanced sharding.
+# unsplit pass and writes ci/.test_durations for balanced sharding. When
+# positional test paths are given (the merge-request-only pytest-docs job, as
+# `sh ci/pytest.sh $PYTEST_DOC_TESTS`), one unsplit pass runs exactly those
+# paths; with no arguments the sharded / STORE_DURATIONS behaviour is unchanged.
 #
 # least_duration spreads heavy tests across shards instead of clustering them in
 # a trailing contiguous chunk. --snapshot-warn-unused is required when sharding:
@@ -71,6 +74,13 @@ for pkg in ["homeassistant", "pytest-homeassistant", "pytest-split", "numpy", "s
 SPLITS="${CI_NODE_TOTAL:-1}"
 GROUP="${CI_NODE_INDEX:-1}"
 DURATIONS_PATH="${PYTEST_DURATIONS_PATH:-ci/.test_durations}"
+
+if [ "$#" -gt 0 ]; then
+    exec python3 -m pytest -q -p no:cacheprovider \
+        --snapshot-warn-unused \
+        --timeout=600 \
+        "$@"
+fi
 
 if [ "${STORE_DURATIONS:-0}" = "1" ]; then
     exec python3 -m pytest -q -p no:cacheprovider \

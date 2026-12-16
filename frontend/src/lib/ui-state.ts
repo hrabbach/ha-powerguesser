@@ -14,7 +14,7 @@ import type {
 // `listView`, `keepSelection` and `initialSelection`, and later plans add theirs.
 
 /** The panel's tabs, in strip order (D-14). */
-export type TabId = "review" | "capture" | "devices" | "share";
+export type TabId = "review" | "capture" | "devices" | "share" | "training";
 
 /** The tab strip's keyboard model (UI-SPEC S1).
  *
@@ -23,7 +23,7 @@ export type TabId = "review" | "capture" | "devices" | "share";
  *  visually right, i.e. to the previous tab); Home/End jump to the first/last
  *  tab. Any other key keeps the current tab. */
 export function nextTab(current: TabId, key: string, rtl: boolean): TabId {
-  const ids: TabId[] = ["review", "capture", "devices", "share"];
+  const ids: TabId[] = ["review", "capture", "devices", "share", "training"];
   const last = ids.length - 1;
   if (key === "Home") {
     return ids[0];
@@ -219,7 +219,11 @@ export type DialogKind =
   // ("bkfrm"). Both override cancelLabelKey and submitLabel, so their
   // `${kind}.*` fallbacks are never resolved either.
   | "bkf"
-  | "bkfrm";
+  | "bkfrm"
+  // Phase 20: the Training cancel confirm dialog. The dialog overrides both its
+  // cancel and submit labels, so its `${kind}.*` fallbacks are never resolved
+  // (like `mrgundo`).
+  | "trcancel";
 
 /** The submit label key of a dialog: its `*.cta` text, or `*.pending` while a
  *  request is in flight (UI-SPEC Dialogs, "submit label switches to its
@@ -418,6 +422,11 @@ export function toastKey(action: DialogKind): StringKey {
     case "bkfrm":
       // The Phase 15 remove-history confirm's completion toast.
       return "toast.bkf_removed";
+    case "trcancel":
+      // The Training cancel dialog's toast is composed by the tab from
+      // `cancelToastKey` (D-37); this kind never reaches `toastKey`, and the
+      // cancelled wording is the closest completion toast.
+      return "training.toast.cancelled";
   }
 }
 

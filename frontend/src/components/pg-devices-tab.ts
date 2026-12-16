@@ -186,6 +186,27 @@ export class PgDevicesTab extends LitElement {
     );
   }
 
+  /** Move focus to the validation report card's heading (the Training tab's
+   *  `devices-report` navigation, S57/S59, D-24). The report card is rendered at
+   *  the top of this tab, so its heading exists as soon as this tab has rendered;
+   *  its own render is awaited first, then the card's `focusHeading` focuses the
+   *  `tabindex="-1"` heading (20-08). */
+  focusReportHeading(): void {
+    void this.updateComplete.then(async () => {
+      const card = this.renderRoot.querySelector("pg-validation-report") as
+        | (HTMLElement & {
+            updateComplete: Promise<unknown>;
+            focusHeading(): void;
+          })
+        | null;
+      if (card === null) {
+        return;
+      }
+      await card.updateComplete;
+      card.focusHeading();
+    });
+  }
+
   private _renderList(lang: Lang, view: ListView<DeviceRow>) {
     return html`<div class="list-pane" aria-busy=${view.busy ? "true" : nothing}>
       ${view.busy

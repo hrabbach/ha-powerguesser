@@ -33,7 +33,12 @@ import type {
   DeviceValidation,
   DismissedRun,
   HomeAssistant,
+  LearningMonth,
+  LearningRunProgress,
+  LearningRunRecord,
+  LearningState,
   MergeOutcome,
+  MergeTarget,
   MergeUndo,
   PreviewView,
   ReportView,
@@ -54,7 +59,7 @@ import type { StringKey } from "../src/i18n/en.ts";
 import { previewKey } from "../src/lib/capture-view.ts";
 import { formatBytes, formatWhen } from "../src/lib/format.ts";
 import { t, type Lang } from "../src/lib/i18n.ts";
-import { PRIVACY_FACTS } from "../src/lib/privacy-facts.ts";
+import { PRIVACY_FACTS, privacyFact } from "../src/lib/privacy-facts.ts";
 import { exportFileName } from "../src/lib/share-view.ts";
 import { session } from "../src/lib/store.ts";
 
@@ -81,9 +86,12 @@ export interface ClickSpec {
   /** With `inner` on a select: the option value to choose, then a `change`
    *  event, as a pointer choice would fire it. */
   value?: string;
-  /** A key to press on the matched element (its inner button, or the element):
-   *  a keydown then a keyup, so a roving-tab strip moves. The tab selected after
-   *  the press is appended to `window.__pgKeyLog`. */
+  /** A key to press on the matched element (its inner button, or the element).
+   *  `Enter`/`Space` on a `<button>` focus and activate it the way a real press
+   *  does (`pg-button` carries no key handler of its own, so only a real
+   *  activation opens its dialog); every other key is a synthetic keydown then
+   *  keyup, so a roving-tab strip moves. The tab selected after the press is
+   *  appended to `window.__pgKeyLog`. */
   press?: string;
 }
 
@@ -203,6 +211,17 @@ const UP_POLL_SETTLE_MS = 3300;
 
 const BASE_MS = 1_764_000_000_000;
 const HOUR = 3_600_000;
+
+/** Plan 20-10: the Training surface's fixed "now" (2026-12-14T09:00:00Z). It
+ *  sits with the other constants because the surface registry is built at import,
+ *  before the scenario functions below are reached. */
+const TRAIN_NOW_MS = Date.UTC(2026, 11, 14, 9, 0, 0);
+
+/** Plan 21-05: the resembled device uuid/name shared by the Resembles fixtures.
+ *  They sit here, above the registry, because `resemblesScenarios()` runs at
+ *  import (before the builder functions below are reached). */
+const RS_UUID = "dev-resembles-0001";
+const RS_DEVICE = "Kettle";
 
 /** `count` occurrence starts, newest first, one hour apart. */
 function starts(count: number): number[] {
@@ -1877,6 +1896,39 @@ export const surfaces: Record<string, Surface> = {
       [1280, 900],
     ],
     scenarios: shareScenarios(),
+  },
+  // --- Plan 20-10: the Training surface (UI-SPEC S52-S59, matrix items 93-115) --
+  // `open` switches to the Training tab. The surface declares five widths: the
+  // 320 px floor, the 360 px phone reference, the 640x450 cell (a 1280x900 window
+  // at 200 % zoom, also the D-38 band probe), 768 and 1280 px. `audit.mjs`
+  // therefore probes 4 themes x 2 languages x 5 widths = 40 page loads.
+  training: {
+    open: [{ tag: "button", key: "tab.training" }],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: trainingScenarios(),
+  },
+  // --- Plan 21-05: the Resembles surface (UI-SPEC S60-S63, matrix 116-126) -----
+  // `open` selects the first Review candidate (the Review tab is the default, as
+  // on the traces surface); the detail then shows the S61 block. Five widths: the
+  // 320 px floor, the 360 px phone reference, the 640x450 cell (a 1280x900 window
+  // at 200 % zoom, OQ15), 768 and 1280 px. `audit.mjs` therefore probes
+  // 4 themes x 2 languages x 5 widths = 40 page loads.
+  resembles: {
+    open: [{ tag: "pg-candidate-row", index: 0 }],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: resemblesScenarios(),
   },
   // --- Plan 11-04: the Compare surface (UI-SPEC S4, S5) -----------------------
   // The `open` steps select the first candidate and press Compare with…, so the
@@ -4041,15 +4093,18 @@ function shareScenarios(): Scenario[] {
       },
     },
     {
-      // The four-tab strip by keyboard: ArrowRight wraps to Review, End reaches
-      // Share, Home reaches Review, ArrowLeft wraps back to Share.
+      // The five-tab strip by keyboard (D-36, D-13): ArrowRight/Home/End/ArrowLeft
+      // cycle all five and wrap at both ends; the steps land back on Share so the
+      // heading probe holds.
       name: "tab-keys",
       answers: shareAnswers({ state: shareReady() }),
       steps: [
         { tag: "button", key: "tab.share", press: "ArrowRight" },
+        { tag: "button", key: "tab.training", press: "ArrowRight" },
         { tag: "button", key: "tab.review", press: "End" },
-        { tag: "button", key: "tab.share", press: "Home" },
+        { tag: "button", key: "tab.training", press: "Home" },
         { tag: "button", key: "tab.review", press: "ArrowLeft" },
+        { tag: "button", key: "tab.training", press: "ArrowLeft" },
       ],
       cells: { "SHR.tabs.share": "share.heading" },
     },
@@ -4100,18 +4155,28 @@ function upAttempt(ms: number, outcome: StringKey, code: string): UpCell {
 /** The ten values of the data-use card with the placeholders the card passes. */
 function upPrivacyCells(host: string): UpCell[] {
   const na: ProbeParam = (lang) => t(lang, "common.na");
+  // The card prints the owner-supplied fact or `common.na` for an unset one, so
+  // the probe follows the facts: a filled-in owner fact must not fail the probe.
+  const fact = (value: string): ProbeParam => privacyFact(value) ?? na;
   return [
     "share.priv.heading",
     "share.priv.lead",
-    ["share.priv.controller", { name: na, address: na, mailbox: PRIVACY_FACTS.mailbox }],
+    [
+      "share.priv.controller",
+      {
+        name: fact(PRIVACY_FACTS.controllerName),
+        address: fact(PRIVACY_FACTS.controllerAddress),
+        mailbox: fact(PRIVACY_FACTS.mailbox),
+      },
+    ],
     "share.priv.purpose",
     "share.priv.data",
     ["share.priv.recipient", { host }],
-    ["share.priv.country", { country: na }],
+    ["share.priv.country", { country: fact(PRIVACY_FACTS.country) }],
     "share.priv.conn",
     "share.priv.retention",
     "share.priv.rights",
-    ["share.priv.deletion", { mailbox: PRIVACY_FACTS.mailbox }],
+    ["share.priv.deletion", { mailbox: fact(PRIVACY_FACTS.mailbox) }],
     "share.priv.basis",
     "share.priv.link",
   ];
@@ -4933,4 +4998,941 @@ function residualAnswer(overrides: Partial<ResidualAnswer> = {}): ResidualAnswer
     loaded_at_ms: end,
     ...overrides,
   };
+}
+
+// --- Plan 20-10: the Training surface fixture builders (UI-SPEC S52-S59) ------
+// A fixed "now" (2026-12-14T09:00:00Z) so every time reads the same; the tab
+// stamps times through `formatWhen` in the HA zone (main.ts's default Europe/Berlin).
+
+/** The month-to-date token block (D-07, D-29). */
+function trainMonth(over: Partial<LearningMonth> = {}): LearningMonth {
+  return { in_tokens: 120_000, in_cap: 600_000, out_tokens: 40_000, out_cap: 600_000, ...over };
+}
+
+/** A `learning/state` read model (D-29, D-37): idle, weekly schedule on, the
+ *  validation block present (S57). */
+function trainState(over: Partial<LearningState> = {}): LearningState {
+  return {
+    running_job: null,
+    cancelling: false,
+    run: null,
+    month: trainMonth(),
+    schedule: { on: true, next_ms: TRAIN_NOW_MS + 86_400_000 },
+    validation: { last_failure: null },
+    ...over,
+  };
+}
+
+/** A running run's progress block (the five stage codes). */
+function trainRun(over: Partial<LearningRunProgress> = {}): LearningRunProgress {
+  return {
+    stage: "prepare",
+    round: null,
+    started_ms: TRAIN_NOW_MS - 120_000,
+    elapsed_s: 132,
+    in_tokens: 12_000,
+    out_tokens: 3_400,
+    in_cap: 256_000,
+    out_cap: 128_000,
+    ...over,
+  };
+}
+
+/** The state a successful Start returns. */
+function trainRunningState(over: Partial<LearningState> = {}): LearningState {
+  return trainState({ running_job: "learning", run: trainRun(), ...over });
+}
+
+/** One history record (D-19..D-23): a finished panel run that succeeded. */
+function trainRecord(over: Partial<LearningRunRecord> = {}): LearningRunRecord {
+  return {
+    id: "run-1",
+    started_ms: TRAIN_NOW_MS - 3_600_000,
+    ended_ms: TRAIN_NOW_MS - 3_540_000,
+    trigger: "panel",
+    outcome: "success",
+    candidates: 3,
+    in_tokens: 12_340,
+    out_tokens: 4_200,
+    estimated: false,
+    cost: 0.42,
+    ...over,
+  };
+}
+
+/** Twenty mixed runs (S58): the five outcomes plus an unknown one, the four
+ *  triggers plus an unknown one, an estimated run, a no-end run (null tokens,
+ *  null candidates, null cost) and a 7-digit token figure with a 4-decimal cost
+ *  (the S58 backstops). */
+function trainingMixedRuns(): LearningRunRecord[] {
+  const triggers = ["schedule", "button", "service", "panel", "bogus"];
+  const outcomes = ["success", "failed", "capped", "cancelled", "interrupted", "bogus"];
+  const runs: LearningRunRecord[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    const started = TRAIN_NOW_MS - (i + 1) * 3_600_000;
+    runs.push(
+      trainRecord({
+        id: `run-${i + 1}`,
+        started_ms: started,
+        ended_ms: i === 5 ? null : started + 1_800_000,
+        trigger: triggers[i % triggers.length],
+        outcome: outcomes[i % outcomes.length],
+        candidates: i === 7 ? null : (i * 2) % 9,
+        in_tokens: i === 5 ? null : i === 0 ? 1_234_567 : 10_000 + i,
+        out_tokens: i === 5 ? null : i === 0 ? 2_345_678 : 2_000 + i,
+        estimated: i === 2,
+        cost: i === 3 ? null : i === 0 ? 12.3456 : 0.42 + i,
+      }),
+    );
+  }
+  return runs;
+}
+
+interface TrainingFixtureOpts {
+  /** The `learning/state` read mode. */
+  read?: "ok" | "held" | "error" | "not_loaded" | "forbidden";
+  /** The `learning/history` read mode. */
+  history?: "ok" | "held" | "error";
+  /** The `devices/report` answer, or a held / error read. */
+  report?: ReportView | "held" | "error";
+  /** The `learning/start` answer: ok, held, a thrown error, or a typed refusal. */
+  start?: "ok" | "held" | "error" | { code: string; days_remaining?: number };
+  /** The state a successful Start returns (defaults to a running state). */
+  startState?: LearningState;
+  /** The `learning/cancel` answer. */
+  cancel?: "held" | "error" | { cancelled: boolean; requested: boolean; state?: LearningState };
+  /** The `validation/run` answer: ok, held, error, or a typed refusal code. */
+  runValidation?: "ok" | "held" | "error" | string;
+  /** The state a successful Run validation returns (defaults to a validation job). */
+  validationState?: LearningState;
+}
+
+/** Scenario-driven answers for the Training surface: the learning reads and
+ *  writes plus `devices/report`, from the active scenario. `state` is the first
+ *  read; `runs` the history rows. A later read after a write returns the write's
+ *  own state, so a running view and its ending read are consistent. */
+function trainingAnswers(
+  state: LearningState,
+  runs: LearningRunRecord[] | null = [],
+  opts: TrainingFixtureOpts = {},
+): () => Record<string, unknown> {
+  return () => {
+    const base = backfillAnswers({})();
+    let current = state;
+    const read = opts.read ?? "ok";
+    const history = opts.history ?? "ok";
+    const report = opts.report ?? reportOf("none");
+    const start = opts.start ?? "ok";
+    const cancel = opts.cancel ?? { cancelled: true, requested: false };
+    const runValidation = opts.runValidation ?? "ok";
+    return {
+      ...base,
+      "powerguesser/learning/state":
+        read === "held"
+          ? HELD
+          : () => {
+              if (read === "error") {
+                throw { code: "unknown", message: "boom" };
+              }
+              if (read === "not_loaded") {
+                throw { code: "not_loaded", message: "not loaded" };
+              }
+              if (read === "forbidden") {
+                throw { code: "unauthorized", message: "administrators only" };
+              }
+              return { ok: true, state: current };
+            },
+      "powerguesser/learning/history":
+        history === "held"
+          ? HELD
+          : () => {
+              if (history === "error") {
+                throw { code: "unknown", message: "boom" };
+              }
+              return { ok: true, runs: runs ?? [] };
+            },
+      "powerguesser/devices/report": () => {
+        if (report === "held") {
+          return HELD;
+        }
+        if (report === "error") {
+          throw { code: "unknown", message: "boom" };
+        }
+        return report;
+      },
+      "powerguesser/learning/start": () => {
+        if (start === "held") {
+          return HELD;
+        }
+        if (start === "error") {
+          throw { code: "unknown", message: "boom" };
+        }
+        if (start === "ok") {
+          const next = opts.startState ?? trainRunningState();
+          current = next;
+          return { ok: true, state: next };
+        }
+        return {
+          ok: false,
+          refused: {
+            code: start.code,
+            details:
+              start.days_remaining === undefined
+                ? {}
+                : { days_remaining: start.days_remaining },
+          },
+        };
+      },
+      "powerguesser/learning/cancel": () => {
+        if (cancel === "held") {
+          return HELD;
+        }
+        if (cancel === "error") {
+          throw { code: "unknown", message: "boom" };
+        }
+        // A later `learning/state` read must show the post-cancel state, not the
+        // stale pre-cancel one: assign the answer's own state to `current` like
+        // Start and Run validation do (review OpenCode MEDIUM).
+        const next = cancel.state ?? trainState({ cancelling: true });
+        current = next;
+        return {
+          ok: true,
+          cancelled: cancel.cancelled,
+          requested: cancel.requested,
+          state: next,
+        };
+      },
+      "powerguesser/validation/run": () => {
+        if (runValidation === "held") {
+          return HELD;
+        }
+        if (runValidation === "error") {
+          throw { code: "unknown", message: "boom" };
+        }
+        if (runValidation === "ok") {
+          const next = opts.validationState ?? trainState({ running_job: "validation" });
+          current = next;
+          return { ok: true, state: next };
+        }
+        return { ok: false, refused: { code: runValidation, details: {} } };
+      },
+    };
+  };
+}
+
+/** The Training scenarios: one per UI-SPEC fixture state, in the Verification
+ *  Matrix's order (the page states, the card-1 states, the busy holders, the
+ *  refusals, the Start in flight, the Cancel dialog, the history, the validation
+ *  card and the XSS slot). A function, so the registry above calls it at import. */
+function trainingScenarios(): Scenario[] {
+  const startClick: ClickSpec[] = [{ tag: "pg-button", key: "training.start.cta" }];
+  const cancelOpen: ClickSpec[] = [{ tag: "pg-button", key: "training.cancel.cta" }];
+  // The dialog's submit shares the card Cancel's label, so it is the second match.
+  const cancelSubmit: ClickSpec[] = [
+    { tag: "pg-button", key: "training.cancel.cta" },
+    { tag: "pg-button", key: "training.cancel.cta", index: 1 },
+  ];
+  const runValidationClick: ClickSpec[] = [
+    { tag: "pg-button", key: "training.validation.run" },
+  ];
+  const failure = { code: "http_500", at_ms: TRAIN_NOW_MS - 60_000 };
+  const withValidation = (over: Partial<LearningState> = {}) => trainState(over);
+  const running = trainState({ running_job: "learning", run: trainRun() });
+  const bigMonth = trainMonth({
+    in_tokens: 1_234_567,
+    in_cap: 6_000_000,
+    out_tokens: 2_345_678,
+    out_cap: 6_000_000,
+  });
+
+  // Card 1 running: each stage word (round 1 and 3 for the ask stage).
+  const stageScenarios: Scenario[] = (
+    [
+      ["run-prepare", "prepare", null, "training.stage.prepare"],
+      ["run-ask-1", "ask", 1, null],
+      ["run-ask-3", "ask", 3, null],
+      ["run-check", "check", null, "training.stage.check"],
+      ["run-save", "save", null, "training.stage.save"],
+      ["run-final", "final", null, "training.stage.final"],
+    ] as [string, string, number | null, StringKey | null][]
+  ).map(([name, stage, round, key]) => ({
+    name,
+    answers: trainingAnswers(
+      trainState({ running_job: "learning", run: trainRun({ stage, round }) }),
+    ),
+    cells: {
+      "TR.stage":
+        key !== null
+          ? key
+          : { key: "training.stage.ask" as StringKey, params: { n: round as number } },
+    },
+  }));
+
+  // The refusals (S54): each code plus an unknown one, days_remaining 1 and 5.
+  const refusalScenarios: Scenario[] = (
+    [
+      ["refuse-no-endpoint", "no_endpoint", undefined, "training.refused.no_endpoint"],
+      ["refuse-no-consent", "no_consent", undefined, "training.refused.no_consent"],
+      ["refuse-insufficient-1", "insufficient_data", 1, null],
+      ["refuse-insufficient-5", "insufficient_data", 5, null],
+      ["refuse-already-running", "already_running", undefined, "training.refused.already_running"],
+      ["refuse-cap", "cap_reached", undefined, "training.refused.cap_reached"],
+      ["refuse-unknown", "mystery", undefined, null],
+      ["refuse-xss", XSS_NAME, undefined, null],
+    ] as [string, string, number | undefined, StringKey | null][]
+  ).map(([name, code, days, key]) => {
+    let cells: Record<string, CellProbe>;
+    if (key !== null) {
+      cells = { "TR.refused": key };
+    } else if (code === "insufficient_data") {
+      cells = {
+        "TR.refused": {
+          key: (days === 1
+            ? "training.refused.insufficient_data.one"
+            : "training.refused.insufficient_data.other") as StringKey,
+          params: { n: days as number },
+        },
+      };
+    } else {
+      cells = {
+        "TR.refused": { key: "training.refused.unknown" as StringKey, params: { code } },
+      };
+    }
+    return {
+      name,
+      answers: trainingAnswers(trainState(), [], {
+        start: days === undefined ? { code } : { code, days_remaining: days },
+      }),
+      steps: startClick,
+      cells,
+    };
+  });
+
+  const scenarios: Scenario[] = [
+    // The page states (S59).
+    {
+      name: "loading",
+      answers: trainingAnswers(trainState(), [], { read: "held" }),
+      cells: { "TR.loading": "common.loading" },
+    },
+    {
+      name: "error",
+      answers: trainingAnswers(trainState(), [], { read: "error" }),
+      cells: { "TR.err": "training.error.heading" },
+    },
+    {
+      name: "not-loaded",
+      answers: trainingAnswers(trainState(), [], { read: "not_loaded" }),
+      cells: { "TR.nl": "error.not_loaded" },
+    },
+    {
+      name: "forbidden",
+      answers: trainingAnswers(trainState(), [], { read: "forbidden" }),
+      cells: { "TR.fb": "training.forbidden.body" },
+    },
+    {
+      name: "offline",
+      answers: trainingAnswers(trainState()),
+      offline: true,
+      cells: { "TR.offline.idle": "training.status.idle" },
+    },
+    // Card 1 idle (S53).
+    {
+      name: "idle-weekly",
+      answers: trainingAnswers(trainState()),
+      cells: { "TR.idle": "training.status.idle", "TR.next.on": "training.row.next" },
+    },
+    {
+      name: "idle-off",
+      answers: trainingAnswers(trainState({ schedule: { on: false, next_ms: null } })),
+      cells: { "TR.next.off": "training.next.off" },
+    },
+    {
+      name: "idle-near-caps",
+      answers: trainingAnswers(trainState({ month: bigMonth })),
+      cells: { "TR.idle.near": "training.status.idle" },
+    },
+    {
+      name: "idle-at-caps",
+      answers: trainingAnswers(
+        trainState({ month: trainMonth({ in_tokens: 600_000, out_tokens: 600_000 }) }),
+      ),
+      cells: { "TR.idle.at": "training.status.idle" },
+    },
+    ...stageScenarios,
+    {
+      name: "run-big",
+      answers: trainingAnswers(
+        trainState({
+          running_job: "learning",
+          run: trainRun({ in_tokens: 1_234_567, out_tokens: 2_345_678, in_cap: 6_000_000, out_cap: 6_000_000 }),
+        }),
+      ),
+      cells: { "TR.big": "training.stage.prepare" },
+    },
+    // Cancelling (S53): a real cancel and the D-37 armed cancel.
+    {
+      name: "cancelling",
+      answers: trainingAnswers(trainState({ running_job: "learning", cancelling: true, run: trainRun() })),
+      cells: { "TR.cancelling": "training.status.cancelling" },
+    },
+    {
+      name: "armed-cancel",
+      answers: trainingAnswers(trainState({ cancelling: true })),
+      cells: { "TR.armed": "training.status.cancelling" },
+    },
+    // The busy slot (D-18): every holder plus an unknown one.
+    ...(
+      [
+        ["busy-backfill", "backfill", "training.busy.backfill"],
+        ["busy-bundle", "bundle", "training.busy.bundle"],
+        ["busy-validation", "validation", "training.busy.validation"],
+        ["busy-refit", "refit", "training.busy.refit"],
+        ["busy-rescore", "rescore", "training.busy.rescore"],
+        ["busy-evidence", "evidence", "training.busy.evidence"],
+        ["busy-unknown", "mystery", "training.busy.unknown"],
+      ] as [string, string, StringKey][]
+    ).map(([name, job, key]) => ({
+      name,
+      answers: trainingAnswers(trainState({ running_job: job })),
+      cells: { "TR.busy": key },
+    })),
+    ...refusalScenarios,
+    // The Start in flight (S53).
+    {
+      name: "start-pending",
+      answers: trainingAnswers(trainState(), [], { start: "held" }),
+      steps: startClick,
+      cells: { "TR.start.pending": "training.start.pending" },
+    },
+    // The Cancel dialog (S55): open, in flight and with an error.
+    {
+      name: "cancel-open",
+      answers: trainingAnswers(running),
+      steps: cancelOpen,
+      cells: { "TR.cancel.title": "training.cancel.title" },
+    },
+    {
+      name: "cancel-flight",
+      answers: trainingAnswers(running, [], { cancel: "held" }),
+      steps: cancelSubmit,
+      cells: { "TR.cancel.pending": "training.cancel.pending" },
+    },
+    {
+      name: "cancel-error",
+      answers: trainingAnswers(running, [], { cancel: "error" }),
+      steps: cancelSubmit,
+      cells: {
+        "TR.cancel.error": { key: "training.cancel.error" as StringKey, params: { code: "unknown" } },
+      },
+    },
+    // The last-run card and the history (S56, S58).
+    {
+      name: "no-history",
+      answers: trainingAnswers(trainState(), []),
+      cells: { "TR.last.empty": "training.last.empty" },
+    },
+    {
+      name: "one-run",
+      answers: trainingAnswers(trainState(), [trainRecord()]),
+      cells: { "TR.last.heading": "training.last.heading" },
+    },
+    {
+      name: "twenty-runs",
+      answers: trainingAnswers(trainState(), trainingMixedRuns()),
+      cells: { "TR.history.heading": "training.history.heading" },
+    },
+    {
+      name: "interrupted-null",
+      answers: trainingAnswers(trainState(), [
+        trainRecord({ ended_ms: null, in_tokens: null, out_tokens: null, candidates: null, cost: null }),
+      ]),
+      cells: { "TR.na": "common.na" },
+    },
+    {
+      name: "history-error",
+      answers: trainingAnswers(trainState(), [], { history: "error" }),
+      cells: { "TR.history.error": "training.history.error" },
+    },
+    // The validation card (S57): each report state and the failures.
+    {
+      name: "val-none",
+      answers: trainingAnswers(withValidation(), [], { report: reportOf("none") }),
+      cells: { "TR.val.none": "training.validation.none" },
+    },
+    {
+      name: "val-refused",
+      answers: trainingAnswers(withValidation(), [], {
+        report: reportOf("refused", { reason: "no_shadow_set" }),
+      }),
+      cells: { "TR.val.chip": "report.state.refused" },
+    },
+    {
+      name: "val-not-passed",
+      answers: trainingAnswers(withValidation(), [], {
+        report: reportOf("not_passed", { measured: 3 }),
+      }),
+      cells: { "TR.val.chip": "report.state.not_passed" },
+    },
+    {
+      name: "val-passed",
+      answers: trainingAnswers(withValidation(), [], {
+        report: reportOf("passed", { measured: 12, passed: 10 }),
+      }),
+      cells: { "TR.val.chip": "report.state.passed" },
+    },
+    {
+      name: "val-failed-kept",
+      answers: trainingAnswers(withValidation({ validation: { last_failure: failure } }), [], {
+        report: reportOf("passed", { measured: 12, passed: 10 }),
+      }),
+      cells: { "TR.val.chip": "training.validation.chip.failed" },
+    },
+    {
+      name: "val-failed-nokeep",
+      answers: trainingAnswers(withValidation({ validation: { last_failure: failure } }), [], {
+        report: reportOf("none"),
+      }),
+      cells: {
+        "TR.val.fail": {
+          key: "training.validation.failed_nokeep" as StringKey,
+          params: { code: failure.code },
+        },
+      },
+    },
+    {
+      name: "val-failed-nokeptime",
+      answers: trainingAnswers(withValidation({ validation: { last_failure: failure } }), [], {
+        report: reportOf("passed", { generated_ms: null, measured: 12, passed: 10 }),
+      }),
+      cells: { "TR.val.chip": "training.validation.chip.failed" },
+    },
+    {
+      name: "val-read-error",
+      answers: trainingAnswers(withValidation(), [], { report: "error" }),
+      cells: { "TR.val.readerr": "training.validation.read_error" },
+    },
+    {
+      name: "val-run-pending",
+      answers: trainingAnswers(withValidation(), [], { runValidation: "held" }),
+      steps: runValidationClick,
+      cells: { "TR.val.pending": "training.validation.pending" },
+    },
+    {
+      name: "val-run-refused",
+      answers: trainingAnswers(withValidation(), [], { runValidation: "already_running" }),
+      steps: runValidationClick,
+      cells: { "TR.val.refused": "training.refused.already_running" },
+    },
+    {
+      name: "val-run-error",
+      answers: trainingAnswers(withValidation(), [], { runValidation: "error" }),
+      steps: runValidationClick,
+      cells: {
+        "TR.val.err": { key: "error.generic" as StringKey, params: { code: "unknown" } },
+      },
+    },
+  ];
+  // A scenario that clicks settles for 300 ms so no probe reads a frame inside a
+  // control's 120 ms background fade.
+  return scenarios.map((scenario) =>
+    scenario.steps !== undefined ? { ...scenario, settle: scenario.settle ?? 300 } : scenario,
+  );
+}
+
+// --- Plan 21-05: the Resembles surface (UI-SPEC S60-S63, matrix 116-126) -------
+// One Review candidate per scenario; the surface `open` selects the first row so
+// the detail shows its S61 block. Each scenario carries its own `answers()` so
+// both hint dialogs can open from the shipped data (`session.devices` comes from
+// `devices/list`, the Merge button's visibility from `review/list.merge_targets`).
+
+/** A resemblance hint object, with optional overrides. */
+function rsHints(over: {
+  uuid?: string;
+  device?: string | null;
+  this?: { step_w: number | null; dur_s: number | null };
+  other?: { step_w: number | null; dur_s: number | null };
+} = {}): NonNullable<CandidateRow["resembles"]> {
+  return {
+    uuid: over.uuid ?? RS_UUID,
+    device: over.device === undefined ? RS_DEVICE : over.device,
+    this: over.this ?? { step_w: 850, dur_s: 720 },
+    other: over.other ?? { step_w: 900, dur_s: 780 },
+  };
+}
+
+/** A switched Review row carrying a resemblance hint, with optional overrides. */
+function resemblesRow(over: Partial<CandidateRow> = {}): CandidateRow {
+  return {
+    ...ROW,
+    name: "Kettle",
+    kind: "switched",
+    overlaps: null,
+    resembles: rsHints(),
+    ...over,
+  };
+}
+
+/** The S26 merge target for the hinted device. */
+function resemblesTarget(uuid = RS_UUID, name: string | null = RS_DEVICE): MergeTarget {
+  return {
+    uuid,
+    name,
+    unvalidated: false,
+    via: "class_holdout",
+    merge_pending: false,
+    expect_v: 1,
+  };
+}
+
+/** The standard `resembles` answers: the hinted row, its device in the picker
+ *  list, and the merge target that turns the Merge button on. */
+function resemblesAnswers(opts: {
+  row?: CandidateRow;
+  mergeTargets?: MergeTarget[];
+  devices?: DeviceRow[];
+} = {}): () => Record<string, unknown> {
+  const row = opts.row ?? resemblesRow();
+  const mergeTargets = opts.mergeTargets ?? [resemblesTarget()];
+  const devices = opts.devices ?? [devRow({ uuid: RS_UUID, name: RS_DEVICE })];
+  return () => ({
+    "powerguesser/info": { api_version: 1, bundle_hash: null },
+    "powerguesser/review/list": {
+      candidates: [row],
+      total: 1,
+      truncated: false,
+      orphan_count: 0,
+      merge_targets: mergeTargets,
+      merge_hidden_n: 0,
+    },
+    "powerguesser/review/candidate": { candidate: row, evidence: devEvidence() },
+    "powerguesser/devices/list": { devices, total: devices.length },
+    // The detail answers for the requested uuid, so a below-fold scenario that
+    // asks for the hinted device is consistent with it being last in `devices`
+    // (IN-05); a request with no matching row falls back to the first.
+    "powerguesser/devices/detail": (msg: Record<string, unknown>) =>
+      devDetail(devices.find((row) => row.uuid === String(msg.uuid ?? "")) ?? devices[0] ?? devRow()),
+    "powerguesser/devices/report": reportOf("passed"),
+    "powerguesser/traces": () => ({ state: "ready", traces: [] }),
+  });
+}
+
+/** The nine cell probes of a hinted cell (the row chip, the detail chip, the
+ *  title, the table, the note and the two buttons). The chip and button keys
+ *  differ per scenario (a known name, an unknown name, or the combined wording). */
+function rsCells(opts: {
+  chip: StringKey;
+  chipParams?: Record<string, ProbeParam>;
+  compare: StringKey;
+  compareParams?: Record<string, ProbeParam>;
+  merge?: { key: StringKey; params?: Record<string, ProbeParam> };
+}): Record<string, CellProbe> {
+  const chip: CellProbe = opts.chipParams
+    ? { key: opts.chip, params: opts.chipParams }
+    : opts.chip;
+  const cells: Record<string, CellProbe> = {
+    "S60.row-chip": chip,
+    "S60.detail-chip": chip,
+    "S61.title": chip,
+    "S61.col-this": "resembles.col_this",
+    "S61.row-step": "profile.step",
+    "S61.row-duration": "profile.duration",
+    "S61.note": "resembles.note",
+    "S61.compare": opts.compareParams
+      ? { key: opts.compare, params: opts.compareParams }
+      : opts.compare,
+  };
+  if (opts.merge) {
+    cells["S61.merge"] = opts.merge.params
+      ? { key: opts.merge.key, params: opts.merge.params }
+      : opts.merge.key;
+  }
+  return cells;
+}
+
+/** The known-name cell probes (the base hinted state, with the Merge button). */
+function rsKnownCells(merge = true): Record<string, CellProbe> {
+  return rsCells({
+    chip: "chip.resembles",
+    chipParams: { device: RS_DEVICE },
+    compare: "resembles.compare",
+    compareParams: { device: RS_DEVICE },
+    merge: merge ? { key: "resembles.merge", params: { device: RS_DEVICE } } : undefined,
+  });
+}
+
+/** The Resembles scenarios (a function, so the registry above calls it at
+ *  import). Covers every UI-SPEC fixture state and matrix item 116-126; each
+ *  scenario declares at least one cell, and the union across them is the nine
+ *  `rsCells` probes (audit.mjs MIN_CELLS = 9). */
+function resemblesScenarios(): Scenario[] {
+  const OTHER_UUID = "dev-other-0002";
+  const LONG_NAME = "x".repeat(40);
+  /** The wait a dialog scenario that pre-checks a row needs before the probes:
+   *  the submit flips from its `aria-disabled` fill to the filled accent, and
+   *  `pg-button` fades that fill over 120 ms (the `Scenario.settle` rule the
+   *  write scenarios follow). Without it the contrast probe can read a frame
+   *  mid-fade and report the filled submit as `contrast 1.00`. */
+  const DIALOG_SETTLE = 400;
+  const compareClick: ClickSpec[] = [
+    { tag: "pg-button", key: "resembles.compare", params: { device: RS_DEVICE } },
+  ];
+  const mergeClick: ClickSpec[] = [
+    { tag: "pg-button", key: "resembles.merge", params: { device: RS_DEVICE } },
+  ];
+  const keyboardCompare: ClickSpec[] = [
+    { tag: "pg-button", key: "resembles.compare", params: { device: RS_DEVICE }, press: "Enter" },
+  ];
+  // The shipped "Merge into device." button: with the hinted device absent from
+  // merge_targets the hint's Merge button is not rendered (canMerge is false), so
+  // the shipped opener is the one to prove "nothing preselected" (matrix 122).
+  const shippedMergeClick: ClickSpec[] = [{ tag: "pg-button", key: "action.merge_device" }];
+  const otherDevices = (n: number, withTarget: boolean): DeviceRow[] => {
+    const list = Array.from({ length: n }, (_, i) =>
+      devRow({ uuid: `dev-other-${i}`, name: `Device ${i}` }),
+    );
+    return withTarget ? [devRow({ uuid: RS_UUID, name: RS_DEVICE }), ...list] : list;
+  };
+  const otherTargets = (n: number, withTarget: boolean): MergeTarget[] => {
+    const list = Array.from({ length: n }, (_, i) => resemblesTarget(`dev-other-${i}`, `Device ${i}`));
+    return withTarget ? [resemblesTarget(), ...list] : list;
+  };
+
+  return [
+    // --- A lone Resembles chip, no overlaps (S60) -----------------------------
+    {
+      name: "hint-resembles",
+      answers: resemblesAnswers(),
+      cells: rsKnownCells(),
+    },
+    // A second Overlaps device: two chips, Resembles first.
+    {
+      name: "hint-two-devices",
+      answers: resemblesAnswers({
+        row: resemblesRow({
+          overlaps: { device: "Oven", uuid: OTHER_UUID },
+        }),
+      }),
+      cells: rsKnownCells(),
+    },
+    // The same device in overlaps and resembles: one combined chip.
+    {
+      name: "hint-combined",
+      answers: resemblesAnswers({
+        row: resemblesRow({ overlaps: { device: RS_DEVICE, uuid: RS_UUID } }),
+      }),
+      cells: rsCells({
+        chip: "chip.resembles_overlaps",
+        chipParams: { device: RS_DEVICE },
+        compare: "resembles.compare",
+        compareParams: { device: RS_DEVICE },
+        merge: { key: "resembles.merge", params: { device: RS_DEVICE } },
+      }),
+    },
+    // An overlaps with a null uuid never combines: two chips.
+    {
+      name: "hint-overlaps-null-uuid",
+      answers: resemblesAnswers({
+        row: resemblesRow({ overlaps: { device: "Oven", uuid: null } }),
+      }),
+      cells: rsKnownCells(),
+    },
+    // An unknown device name: the `_unknown` chip and button keys.
+    {
+      name: "hint-unknown",
+      answers: resemblesAnswers({ row: resemblesRow({ resembles: rsHints({ device: null }) }) }),
+      cells: rsCells({
+        chip: "chip.resembles_unknown",
+        compare: "resembles.compare_unknown",
+        merge: { key: "resembles.merge_unknown" },
+      }),
+    },
+    // An unknown name combined with the same device.
+    {
+      name: "hint-unknown-combined",
+      answers: resemblesAnswers({
+        row: resemblesRow({
+          resembles: rsHints({ device: null }),
+          overlaps: { device: null, uuid: RS_UUID },
+        }),
+      }),
+      cells: rsCells({
+        chip: "chip.resembles_overlaps_unknown",
+        compare: "resembles.compare_unknown",
+        merge: { key: "resembles.merge_unknown" },
+      }),
+    },
+    // An unknown name next to a different overlaps device.
+    {
+      name: "hint-unknown-two",
+      answers: resemblesAnswers({
+        row: resemblesRow({
+          resembles: rsHints({ device: null }),
+          overlaps: { device: null, uuid: OTHER_UUID },
+        }),
+      }),
+      cells: rsCells({
+        chip: "chip.resembles_unknown",
+        compare: "resembles.compare_unknown",
+        merge: { key: "resembles.merge_unknown" },
+      }),
+    },
+    // A 40-character unbroken name breaks anywhere (S60, matrix 117).
+    {
+      name: "hint-long-name",
+      answers: resemblesAnswers({
+        row: resemblesRow({ resembles: rsHints({ device: LONG_NAME }) }),
+      }),
+      cells: rsCells({
+        chip: "chip.resembles",
+        chipParams: { device: LONG_NAME },
+        compare: "resembles.compare",
+        compareParams: { device: LONG_NAME },
+        merge: { key: "resembles.merge", params: { device: LONG_NAME } },
+      }),
+    },
+    // The Phase 10 XSS name in resembles.device renders as text (T-21-14).
+    {
+      name: "hint-xss-name",
+      answers: resemblesAnswers({
+        row: resemblesRow({ resembles: rsHints({ device: XSS_NAME }) }),
+      }),
+      cells: rsCells({
+        chip: "chip.resembles",
+        chipParams: { device: XSS_NAME },
+        compare: "resembles.compare",
+        compareParams: { device: XSS_NAME },
+      }),
+    },
+    // Null figures on both sides print common.na (S61).
+    {
+      name: "hint-null-figures",
+      answers: resemblesAnswers({
+        row: resemblesRow({
+          resembles: rsHints({
+            this: { step_w: null, dur_s: null },
+            other: { step_w: null, dur_s: null },
+          }),
+        }),
+      }),
+      cells: { ...rsKnownCells(), "S61.na": "common.na" },
+    },
+    // A 4-digit step and a 1 h 25 min duration (matrix 120).
+    {
+      name: "hint-figures-large",
+      answers: resemblesAnswers({
+        row: resemblesRow({
+          resembles: rsHints({
+            this: { step_w: 1200, dur_s: 5100 },
+            other: { step_w: 1100, dur_s: 60 },
+          }),
+        }),
+      }),
+      cells: rsKnownCells(),
+    },
+    // A merge_targets list without the hinted uuid hides the Merge button.
+    {
+      name: "hint-no-merge",
+      answers: resemblesAnswers({
+        mergeTargets: [resemblesTarget(OTHER_UUID, "Oven")],
+      }),
+      cells: rsKnownCells(false),
+    },
+    // A row with a merge_outcome and a hint keeps both (S30 + S61). Named so it
+    // does not read as a `hint-merge-*` dialog scenario: every `hint-compare-*` /
+    // `hint-merge-*` scenario opens its dialog from the hint, so audit.ts fails a
+    // shut dialog for them (matrix 122).
+    {
+      name: "hint-with-outcome",
+      answers: resemblesAnswers({
+        row: resemblesRow({
+          merge_outcome: {
+            reason: "dismissed",
+            at_ms: Date.UTC(2026, 11, 14, 9, 0),
+            current_S: 0.5,
+            new_S: 0.53,
+            target_name: "Kettle",
+          },
+        }),
+      }),
+      cells: rsKnownCells(),
+    },
+    // A switched row with no hint: nothing renders (E2 empty).
+    {
+      name: "nohint-switched",
+      answers: resemblesAnswers({
+        row: { ...ROW, name: "Kettle", kind: "switched", overlaps: null, resembles: null },
+        mergeTargets: [],
+      }),
+      cells: { "S61.none": "action.compare" },
+    },
+    // A program row with no hint.
+    {
+      name: "nohint-program",
+      answers: resemblesAnswers({
+        row: { ...ROW, name: "Kettle", kind: "program", overlaps: null, resembles: null },
+        mergeTargets: [],
+      }),
+      cells: { "S61.none": "action.compare" },
+    },
+    // --- The two dialogs opened from the hint (S62, matrix 122) --------------
+    // The scenarios that pre-check a row settle past the submit's fill fade
+    // (DIALOG_SETTLE above).
+    // Compare, the device at the top of the list.
+    {
+      name: "hint-compare-top",
+      answers: resemblesAnswers({ devices: otherDevices(3, true) }),
+      steps: compareClick,
+      settle: DIALOG_SETTLE,
+      cells: { "S62.compare.cta": "compare.cta" },
+    },
+    // Compare, the device below the 8-row fold.
+    {
+      name: "hint-compare-below-fold",
+      answers: resemblesAnswers({ devices: [...otherDevices(11, false), devRow({ uuid: RS_UUID, name: RS_DEVICE })] }),
+      steps: compareClick,
+      settle: DIALOG_SETTLE,
+      cells: { "S62.compare.cta": "compare.cta" },
+    },
+    // Compare, the device absent from the list: nothing preselected, so the
+    // submit never leaves its disabled fill and no settle is needed.
+    {
+      name: "hint-compare-absent",
+      answers: resemblesAnswers({ devices: otherDevices(3, false) }),
+      steps: compareClick,
+      cells: { "S62.compare.cta": "compare.cta" },
+    },
+    // Merge-into-device, the device at the top of the list.
+    {
+      name: "hint-merge-top",
+      answers: resemblesAnswers({ mergeTargets: otherTargets(3, true) }),
+      steps: mergeClick,
+      settle: DIALOG_SETTLE,
+      cells: { "S62.merge.cta": "mrg.cand.cta" },
+    },
+    // Merge-into-device, the device below the 8-row fold.
+    {
+      name: "hint-merge-below-fold",
+      answers: resemblesAnswers({ mergeTargets: [...otherTargets(11, false), resemblesTarget()] }),
+      steps: mergeClick,
+      settle: DIALOG_SETTLE,
+      cells: { "S62.merge.cta": "mrg.cand.cta" },
+    },
+    // The shipped "Merge into device." with the hinted device absent from the
+    // list: the hint's Merge button is gone and the picker opens unchecked.
+    {
+      name: "hint-merge-shipped",
+      answers: resemblesAnswers({ mergeTargets: otherTargets(3, false) }),
+      steps: shippedMergeClick,
+      cells: { "S62.merge.cta": "mrg.cand.cta" },
+    },
+    // The Compare dialog opened by keyboard (Enter on the hint button).
+    {
+      name: "hint-compare-keyboard",
+      answers: resemblesAnswers({ devices: otherDevices(3, true) }),
+      steps: keyboardCompare,
+      settle: DIALOG_SETTLE,
+      cells: { "S62.compare.cta": "compare.cta" },
+    },
+  ];
 }

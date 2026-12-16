@@ -34,6 +34,13 @@ export class PgNotice extends LitElement {
         color: var(--pg-text);
       }
 
+      /* The text span takes the notice's free width so slotted block content
+         (the S61 figures table) can use it; single-line notices look the same. */
+      .notice > span {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+
       pg-icon {
         flex: 0 0 auto;
         width: 20px;

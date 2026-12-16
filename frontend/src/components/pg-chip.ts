@@ -23,6 +23,8 @@ export class PgChip extends LitElement {
     css`
       :host {
         display: inline-flex;
+        min-width: 0;
+        max-width: 100%;
       }
 
       .chip {
@@ -35,6 +37,8 @@ export class PgChip extends LitElement {
         border-radius: 8px;
         background: var(--pg-chip);
         color: var(--pg-text);
+        overflow-wrap: anywhere;
+        text-align: start;
       }
 
       .chip.preview {

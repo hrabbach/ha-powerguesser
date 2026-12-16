@@ -14,6 +14,7 @@ import {
   reportBodyKey,
   reportChipKey,
   reportDetailsOffered,
+  reportReasonText,
   validationChip,
 } from "../src/lib/devices-view.ts";
 import type { DeviceDrift, DeviceRow } from "../src/lib/api.ts";
@@ -223,5 +224,50 @@ test("outcomeReasonKey names the nine known codes and falls back to unknown (S30
   }
   assert.equal(outcomeReasonKey("weird_code"), "mrg.out.reason.unknown");
   assert.equal(outcomeReasonKey(null), "mrg.out.reason.unknown");
+});
+
+// --- The shared report reason wording (S14/S57, D-24) -----------------------
+
+test("reportReasonText names each known reason exactly as the report card did (D-24)", () => {
+  // The report card's former private _reason moved here unchanged; these golden
+  // strings are what the card rendered before for the same inputs, so the shared
+  // helper (reused by the Training validation card in 20-09) cannot drift.
+  assert.equal(
+    reportReasonText("en", "no_shadow_set", null),
+    "there is no learned data set to validate yet. Run learning first.",
+  );
+  assert.equal(
+    reportReasonText("en", "grid_mismatch", null),
+    "the meter's sample interval changed since learning.",
+  );
+  assert.equal(
+    reportReasonText("en", "event_types_mismatch", null),
+    "the enabled event types changed since learning.",
+  );
+  assert.equal(
+    reportReasonText("en", "insufficient_data", {
+      min_usable_days: 5,
+      min_covered_holdout_days: 3,
+    }),
+    "there is not enough data: at least 5 usable days and 3 covered holdout days are needed.",
+  );
+});
+
+test("reportReasonText prints common.na for a missing threshold and {code} for an unknown code (D-24)", () => {
+  assert.equal(
+    reportReasonText("en", "insufficient_data", null),
+    "there is not enough data: at least n/a usable days and n/a covered holdout days are needed.",
+  );
+  // A code the table does not know reaches the output only as its {code}.
+  assert.equal(reportReasonText("en", "weird_code", null), "reason code weird_code.");
+  assert.equal(reportReasonText("en", null, null), "reason code n/a.");
+  // The German wording is its own; thresholds are substituted without a decimal.
+  assert.equal(
+    reportReasonText("de", "insufficient_data", {
+      min_usable_days: 5,
+      min_covered_holdout_days: 3,
+    }),
+    "es sind zu wenig Daten vorhanden: mindestens 5 nutzbare Tage und 3 abgedeckte Prüftage nötig.",
+  );
 });
 

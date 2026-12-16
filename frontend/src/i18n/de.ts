@@ -32,9 +32,25 @@ export const de: Record<StringKey, string> = {
   "chip.capture": "Aus Erfassungen",
   "chip.overlaps": "Überschneidet sich mit {device}",
   "chip.overlaps_unknown": "Überschneidet sich mit einem bestätigten Gerät",
+  "chip.resembles": "Ähnelt {device}",
+  "chip.resembles_unknown": "Ähnelt einem bestätigten Gerät",
+  "chip.resembles_overlaps": "Ähnelt {device} und überschneidet sich damit",
+  "chip.resembles_overlaps_unknown":
+    "Ähnelt einem bestätigten Gerät und überschneidet sich damit",
   "chip.similar_dismissed": "Ähnlich zu einem verworfenen Kandidaten",
   "chip.merged": "{n} zusammengeführt",
   "chip.plug_session": "Steckdosen-Sitzung aktiv",
+
+  "resembles.col_this": "Dieser Kandidat",
+  "resembles.col_device_unknown": "Bestätigtes Gerät",
+  "resembles.table_label":
+    "Typischer Sprung und typische Dauer dieses Kandidaten und von {device}",
+  "resembles.device_generic": "einem bestätigten Gerät",
+  "resembles.compare": "Mit {device} vergleichen",
+  "resembles.compare_unknown": "Mit dem bestätigten Gerät vergleichen",
+  "resembles.merge": "In {device} zusammenführen…",
+  "resembles.merge_unknown": "In das bestätigte Gerät zusammenführen…",
+  "resembles.note": "Zusammengeführt wird nur nach ausdrücklicher Bestätigung.",
 
   "detail.empty": "Kandidaten auswählen, um die Belege zu sehen.",
   "detail.share_validated":
@@ -271,6 +287,7 @@ export const de: Record<StringKey, string> = {
   "tab.capture": "Erfassung",
   "tab.devices": "Geräte",
   "tab.share": "Teilen",
+  "tab.training": "Training",
   "nav.refresh_tab": "Ansicht aktualisieren",
   "nav.back_devices": "Zurück zu den Geräten",
   "nav.back_compare": "Zurück zu {name}",
@@ -531,7 +548,7 @@ export const de: Record<StringKey, string> = {
   "report.state.not_passed": "Gemessen, nicht bestanden",
   "report.state.passed": "Bestanden",
   "report.none":
-    "Noch kein Validierungsbericht. Die Aktion run_validation in Home Assistant ausführen, um einen zu erstellen.",
+    "Noch kein Validierungsbericht. Einen im Tab „Training“ starten oder die Aktion run_validation in Home Assistant ausführen.",
   "report.refused": "Der letzte Validierungslauf wurde abgelehnt: {reason}",
   "report.reason.no_shadow_set":
     "es gibt noch keinen gelernten Datensatz zum Validieren. Zuerst einen Lernlauf starten.",
@@ -1158,4 +1175,133 @@ export const de: Record<StringKey, string> = {
     "Es wurde nichts gesendet: Die Einwilligung zum Hochladen hat sich geändert. Auf der Karte zum Hochladen steht, was zu tun ist.",
   "banner.upload_busy":
     "Ein Hochladen läuft bereits. Erneut versuchen, wenn es beendet ist.",
+
+  // Phase 20: Training tab (UI-SPEC "Full string table", German column; D-13,
+  // D-17, D-18, D-20..D-23, D-37). Impersonal phrasing (no du/Sie); „…" quotes.
+  // The last-wave validation keys ship in 20-08.
+  "training.heading": "Training",
+  "training.lead":
+    "Ein Lauf sendet Zusammenfassungen der Leistungsdaten an den eingerichteten LLM-Endpunkt und schlägt Geräte zur Prüfung vor. Der Start hier durchläuft dieselben Prüfungen wie die Taste „Learn devices“.",
+  "training.row.status": "Status",
+  "training.row.next": "Nächster geplanter Lauf",
+  "training.row.month_in": "Eingabe-Tokens in diesem Monat",
+  "training.row.month_out": "Ausgabe-Tokens in diesem Monat",
+  "training.row.stage": "Schritt",
+  "training.row.elapsed": "Laufzeit",
+  "training.row.run_in": "Eingabe-Tokens, dieser Lauf",
+  "training.row.run_out": "Ausgabe-Tokens, dieser Lauf",
+  "training.status.idle": "Bereit",
+  "training.status.busy": "Belegt",
+  "training.status.cancelling": "Wird abgebrochen…",
+  "training.stage.prepare": "Daten werden vorbereitet",
+  "training.stage.ask": "Das Modell wird befragt, Runde {n}",
+  "training.stage.check": "Ergebnisse werden geprüft",
+  "training.stage.save": "Kandidaten werden gespeichert",
+  "training.stage.final": "Abschlussprüfung",
+  "training.val.of": "{used} von {cap}",
+  "training.next.off": "Zeitplan ist aus",
+  "training.start.cta": "Training starten",
+  "training.start.pending": "Wird gestartet…",
+  "training.cancel.cta": "Lauf abbrechen",
+  "training.cancel.pending": "Wird abgebrochen…",
+  "training.reason.busy": "Warten, bis der andere Auftrag beendet ist.",
+  "training.refused.no_endpoint":
+    "Es ist kein LLM-Endpunkt eingerichtet, daher wurde nichts gestartet. Zuerst einen Endpunkt einrichten.",
+  "training.refused.no_consent":
+    "Die Weitergabe von Daten an den LLM-Endpunkt wurde noch nicht bestätigt, daher wurde nichts gestartet. Zuerst den Hinweis zur Datenweitergabe bestätigen.",
+  "training.refused.insufficient_data.one":
+    "Es liegt noch nicht genug Verlauf vor. Etwa {n} weiterer Tag an Daten wird benötigt.",
+  "training.refused.insufficient_data.other":
+    "Es liegt noch nicht genug Verlauf vor. Etwa {n} weitere Tage an Daten werden benötigt.",
+  "training.refused.already_running":
+    "Ein anderer Auftrag läuft, daher wurde nichts gestartet. Erneut versuchen, wenn er beendet ist.",
+  "training.refused.cap_reached":
+    "Das monatliche Token- oder Kostenlimit ist bereits erreicht, daher wurde nichts gestartet. Die Limits werden zum Monatsbeginn zurückgesetzt oder lassen sich in der Konfiguration erhöhen.",
+  "training.refused.unknown":
+    "Der Lauf konnte nicht gestartet werden ({code}). Es wurde nichts geändert.",
+  "training.action.configure": "Konfiguration öffnen",
+  "training.action.repairs": "Reparaturen öffnen",
+  "training.busy.backfill":
+    "Das Nachtragen des Verlaufs läuft. Der Start ist möglich, sobald es beendet ist.",
+  "training.busy.bundle":
+    "Eine Profildatei wird erstellt. Der Start ist möglich, sobald sie fertig ist.",
+  "training.busy.validation":
+    "Die Validierung läuft. Der Start ist möglich, sobald sie beendet ist.",
+  "training.busy.refit":
+    "Eine Neuanpassung läuft. Der Start ist möglich, sobald sie beendet ist.",
+  "training.busy.rescore":
+    "Eine Neubewertung läuft. Der Start ist möglich, sobald sie beendet ist.",
+  "training.busy.evidence":
+    "Belege werden aktualisiert. Der Start ist möglich, sobald dies beendet ist.",
+  "training.busy.unknown":
+    "Ein anderer Auftrag läuft. Der Start ist möglich, sobald er beendet ist.",
+  "training.cancel.title": "Diesen Trainingslauf abbrechen?",
+  "training.cancel.body":
+    "Der Lauf wird jetzt beendet, noch nicht gespeicherte Kandidaten werden verworfen. Bereits gesendete Anfragen zählen weiterhin gegen die Token- und Kostenlimits, als Schätzung. Sonst wird nichts geändert.",
+  "training.cancel.keep": "Weiterlaufen lassen",
+  "training.cancel.error":
+    "Der Lauf konnte nicht abgebrochen werden. Erneut versuchen. ({code})",
+  "training.toast.cancelled": "Lauf abgebrochen.",
+  "training.toast.cancel_requested":
+    "Abbruch angefordert. Der Lauf stoppt, sobald er startet.",
+  "training.toast.nothing_to_cancel": "Es lief kein Lauf.",
+  "training.toast.run_ended": "Der Lauf ist beendet: {outcome}.",
+  "training.last.heading": "Letzter Lauf",
+  "training.last.empty":
+    "Noch kein Lauf. Hier erscheinen Läufe, die hier, mit der Taste „Learn devices“ oder nach Zeitplan gestartet wurden.",
+  "training.last.candidates": "Gefundene Kandidaten",
+  "training.last.note.failed": "Details stehen im Home-Assistant-Protokoll.",
+  "training.last.note.capped":
+    "Ein Token- oder Kostenlimit hat diesen Lauf gestoppt. Die Limits lassen sich in der Konfiguration erhöhen.",
+  "training.last.note.cancelled":
+    "Dieser Lauf wurde abgebrochen. Bereits gesendete Anfragen sind als Schätzung eingerechnet.",
+  "training.last.note.interrupted":
+    "Home Assistant wurde während dieses Laufs beendet oder neu gestartet.",
+  "training.history.heading": "Frühere Läufe",
+  "training.history.error": "Der Verlauf der Läufe konnte nicht geladen werden.",
+  "training.history.note":
+    "~ kennzeichnet eine Schätzung. Die Kosten verwenden die eigenen Preise in der eigenen Einheit.",
+  "training.col.started": "Gestartet",
+  "training.col.duration": "Dauer",
+  "training.col.trigger": "Auslöser",
+  "training.col.outcome": "Ergebnis",
+  "training.col.candidates": "Kandidaten",
+  "training.col.tokens": "Tokens",
+  "training.col.cost": "Kosten",
+  "training.col.cost_aria": "Kosten in der eigenen Preiseinheit",
+  "training.when.title": "Gestartet {start}, beendet {end}",
+  "training.when.title_open": "Gestartet {start}",
+  "training.tokens.title": "Eingabe {in}, Ausgabe {out}",
+  "training.tokens.title_est": "Geschätzt. Eingabe {in}, Ausgabe {out}",
+  "training.cost.title": "Kosten in der eigenen Preiseinheit",
+  "training.cost.title_est": "Geschätzte Kosten in der eigenen Preiseinheit",
+  "training.cost.unset": "Beide Preise festlegen, um die Kosten zu sehen.",
+  "training.trigger.schedule": "Zeitplan",
+  "training.trigger.button": "Taste",
+  "training.trigger.service": "Dienst",
+  "training.trigger.panel": "Panel",
+  "training.outcome.success": "Erfolgreich",
+  "training.outcome.failed": "Fehlgeschlagen",
+  "training.outcome.capped": "Limit erreicht",
+  "training.outcome.cancelled": "Abgebrochen",
+  "training.outcome.interrupted": "Unterbrochen",
+  "training.validation.heading": "Validierung",
+  "training.validation.lead":
+    "Prüft die gelernten Geräte anhand zurückgehaltener Tage und der Steckdosen-Sitzungen. Es wird nichts an das LLM gesendet.",
+  "training.validation.none":
+    "Noch kein Validierungsbericht. Die Validierung ausführen, um einen zu erstellen.",
+  "training.validation.run": "Validierung ausführen",
+  "training.validation.pending": "Wird gestartet…",
+  "training.validation.open": "Den vollständigen Bericht öffnen",
+  "training.validation.chip.failed": "Lauf fehlgeschlagen",
+  "training.validation.failed":
+    "Die letzte Validierung ist fehlgeschlagen ({code}). Der Bericht vom {when} blieb erhalten.",
+  "training.validation.failed_nokeep":
+    "Die letzte Validierung ist fehlgeschlagen ({code}). Es gibt keinen früheren Bericht.",
+  "training.validation.read_error":
+    "Der Validierungsbericht konnte nicht geladen werden.",
+  "training.toast.validation_done": "Validierung abgeschlossen.",
+  "training.error.heading": "Training konnte nicht geladen werden",
+  "training.forbidden.body":
+    "Nur Administratoren können Trainingsläufe starten oder verfolgen.",
 };

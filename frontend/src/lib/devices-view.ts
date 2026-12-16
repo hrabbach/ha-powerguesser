@@ -91,6 +91,43 @@ export function reportDetailsOffered(state: ReportView["state"]): boolean {
   return state !== "none";
 }
 
+/** The refusal reason codes the report names itself (UI-SPEC S14); any other
+ *  code reads `report.reason.unknown` with its raw `{code}`. */
+const KNOWN_REPORT_REASONS = [
+  "no_shadow_set",
+  "grid_mismatch",
+  "event_types_mismatch",
+  "insufficient_data",
+] as const;
+
+/** The reason sentence of a refused report (UI-SPEC S14, D-24).
+ *
+ *  The one wording shared by `pg-validation-report` and the Training validation
+ *  card: a known code names itself, the `insufficient_data` sentence taking its
+ *  two thresholds (`common.na` when one is missing); any other code reads
+ *  `report.reason.unknown` with its raw `{code}` (never as prose, T-20-32). The
+ *  behaviour is exactly the report card's former private `_reason`, moved here
+ *  so both surfaces compose one sentence (D-24). */
+export function reportReasonText(
+  lang: Lang,
+  code: string | null,
+  thresholds: ReportView["thresholds"],
+): string {
+  const known = (KNOWN_REPORT_REASONS as readonly string[]).includes(code ?? "");
+  const key = known
+    ? (`report.reason.${code}` as StringKey)
+    : "report.reason.unknown";
+  const params: Record<string, string | number> = {
+    code: code ?? t(lang, "common.na"),
+  };
+  if (key === "report.reason.insufficient_data") {
+    params.min_usable_days = thresholds?.min_usable_days ?? t(lang, "common.na");
+    params.min_covered_holdout_days =
+      thresholds?.min_covered_holdout_days ?? t(lang, "common.na");
+  }
+  return t(lang, key, params);
+}
+
 // --- Proposal card rules (S15; PROP-01, D-02, D-25) -------------------------
 
 /** The decimals the card shows for a score (UI-SPEC S15: 4). */

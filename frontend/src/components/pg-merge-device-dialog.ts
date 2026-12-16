@@ -3,8 +3,10 @@
 // A `pg-dialog` (native modal) with one radio group of the confirmed switched
 // devices a candidate can be merged into. The rows reuse `pg-compare-dialog`'s
 // geometry (44 px hit area, 8 px gap, 1 px dividers, a 352 px / 8-row scroll, an
-// 18 px drawn mark) so no new control style exists. Nothing is pre-selected; the
-// submit is the filled `mrg.cand.cta`, disabled until a device is picked and
+// 18 px drawn mark) so no new control style exists. An optional `preselect`
+// (a device uuid, S62) pre-checks the matching row on open and is ignored when
+// absent from the list; the shipped openers pass none, so nothing is checked.
+// The submit is the filled `mrg.cand.cta`, disabled until a device is picked and
 // hidden entirely when there is none to pick (the S26 empty state). The row meta
 // is the validation words (`dev.chip.*` from `unvalidated`/`via`) and, when the
 // device already carries a merge, ` · chip.merge_pending`. Names and text are
@@ -21,16 +23,27 @@ export class PgMergeDeviceDialog extends PgDialog {
   static properties = {
     ...PgDialog.properties,
     targets: { attribute: false },
+    preselect: { attribute: false },
   };
 
   declare targets: MergeTarget[];
+  declare preselect: string | null;
 
   private static _seq = 0;
   private _pick: MergeTarget | null = null;
   private readonly _group = `merge-device-${(PgMergeDeviceDialog._seq += 1)}`;
 
   open(): void {
-    this._pick = null;
+    this._pick =
+      this.preselect != null
+        ? ((this.targets ?? []).find(
+            (target) => target.uuid === this.preselect,
+          ) ?? null)
+        : null;
+    // `_pick` is a plain private field and PgDialog.open() requests no render;
+    // without this the pre-checked radio would not show and the submit would
+    // stay disabled (S62, Antigravity L338-342@1a2e6c69).
+    this.requestUpdate();
     super.open();
     const empty = (this.targets ?? []).length === 0;
     void this.updateComplete.then(() => {
@@ -69,10 +82,16 @@ export class PgMergeDeviceDialog extends PgDialog {
   }
 
   private _focusFirst(): void {
-    const input = this.renderRoot.querySelector<HTMLInputElement>(
-      "input[type='radio']",
-    );
+    // The pre-checked row (when the hint preselected one) takes focus, else the
+    // first row (S62); a picked row below the 8-row fold is scrolled into view
+    // without re-ordering the list.
+    const input =
+      this.renderRoot.querySelector<HTMLInputElement>(
+        "input[type='radio']:checked",
+      ) ??
+      this.renderRoot.querySelector<HTMLInputElement>("input[type='radio']");
     input?.focus();
+    input?.scrollIntoView({ block: "nearest" });
   }
 
   /** The empty state's initial focus: its cancel button (UI-SPEC S26 empty). */

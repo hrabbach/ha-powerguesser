@@ -25,7 +25,7 @@ sidebar entry at all.
 - The panel makes **no external requests**. Everything it needs comes from your Home Assistant
   instance; the bundle is served from the integration itself.
 
-The panel has four tabs: **Review**, **Capture**, **Devices** and **Share**.
+The panel has five tabs: **Review**, **Capture**, **Devices**, **Share** and **Training**.
 
 ## Review
 
@@ -46,6 +46,14 @@ Select a row to see its detail:
   traces side by side, aligned at the switch-on step, with the 10th-to-90th-percentile band and a
   difference table. A switched device's step and a program's plateau are **not comparable**, and
   the view says so.
+
+When a switched candidate looks like a confirmed device — a similar typical step and duration — its row
+and its detail show a **Resembles {device}** hint with both devices' typical step and duration side by
+side. The hint is a resemblance, never a score, and it never merges anything on its own. When the
+hint names the device **Overlaps** already names, they become a single **Resembles and overlaps {device}**
+chip. Two buttons open the existing dialogs with that device already picked: **Compare with {device}**
+opens the comparison, and **Merge into {device}…** opens the merge-into-device picker. Nothing is merged
+until you confirm it there.
 
 Actions on a candidate:
 
@@ -309,6 +317,48 @@ German translation in [PRIVACY.de.md](PRIVACY.de.md). Read it before you consent
 - **Withdrawing.** **Withdraw consent** stops all uploads at once and removes the sharing ID from this
   device. Files already received are kept until they expire (24 months), unless you ask for their removal
   by email.
+
+## Training
+
+The **Training** tab starts a learning run, follows it while it goes, cancels it, and shows the
+runs so far — the panel's version of the **Learn devices** button. **Start training** runs the
+**same checks** as that button and the `learn` service: an LLM endpoint set up, the data-sharing
+notice confirmed, enough history, no other job running and the monthly token and cost limits not
+already reached. It never confirms data sharing for you; if sending data has not been confirmed
+yet, it stops and asks you to confirm the notice first.
+
+- **Start training** — begins a run. When a check is not met, the reason appears under the button
+  with the next step: **Open Configure** to set the endpoint or raise the limits, or **Open
+  Repairs** to confirm the data-sharing notice. Nothing is started until every check passes.
+- **The live view.** While a run goes, the card shows the current **stage** (preparing data,
+  asking the model, checking results, saving candidates, a final check), the **elapsed** time and
+  the **tokens** used this run against the run's limits. It refreshes every 3 seconds **only while
+  a run is going and the tab is visible** — there is no percentage and no time remaining. When
+  another job holds the shared slot (a back-fill, a share build, a validation, a refit, a rescore
+  or an evidence update) the card names it and **Start training** waits.
+- **Cancel run** — asks first, then stops the run: **Keep running** by default, **Cancel run** to
+  confirm. A cancelled run ends as **Cancelled**; requests already sent to the endpoint still
+  count against your token and cost limits, **as an estimate** (marked `~`), and nothing else
+  follows a cancelled run (no refit, no evidence update, no validation). The dialog waits until
+  the run has actually stopped.
+- **Last run** — the newest finished run, with its outcome, start time, duration, candidates
+  found, tokens and cost, and a sentence for a **Failed**, **Cap reached**, **Cancelled** or
+  **Interrupted** run.
+- **Run history** — the **last 20 runs**, newest first, each with its start time, duration, the
+  trigger (Scheduled, Button, Service or Panel), outcome, candidates, tokens and cost. A run that
+  Home Assistant stopped or restarted during reads **Interrupted**. `~` marks an estimated figure.
+  **Cost** is a bare number in **your own price unit** (no currency symbol), and a dash when the
+  two prices are not both set.
+- **Next scheduled run** — the status rows show when the weekly schedule will next start a run
+  (**Next scheduled run**), or **Schedule is off**.
+- **Run validation** and **Open the full report** — the **Validation** card starts a validation
+  run, shows its outcome (No report / Refused / Measured, did not pass / Passed, or **Run
+  failed**), and links to the full report through **Open the full report**, which switches to the
+  Devices tab and moves focus to the report.
+
+The tab polls `learning/state` every 3 seconds **only while a job is running and the tab is
+visible**; it reads nothing while it is idle, hidden or offline. Leaving the tab clears its poll
+and returns to a fresh read when you come back.
 
 ## Dismissing runs
 
