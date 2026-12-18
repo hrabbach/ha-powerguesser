@@ -25,13 +25,13 @@ from pytest_homeassistant.common import (
     mock_restore_cache,
 )
 
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.const import CAPTURES_STORE_KEY, DOMAIN
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from custom_components.powerguesser.sensor import CaptureStatusSensor
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -290,17 +290,8 @@ async def test_unlabelled_new_device_capture_names_later(
     assert hub.learning.candidate_label(visible[0]).startswith("Unnamed capture")
     sig = visible[0]["signature_id"]
 
-    # Rename the preview through the options-flow rename step.
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig}
-    )
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": "Kettle"}
-    )
+    # Rename the preview through the shared review backend.
+    await review_actions.async_rename_candidate(hub, sig, "Kettle")
 
     listed = await _capture_list(hass)
     entry_list = next(

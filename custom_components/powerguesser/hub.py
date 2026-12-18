@@ -30,6 +30,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import PowerConverter
 
+from . import settings
 from .bootstrap import BootstrapRunner, load_stored_report
 from .buffer_writer import BufferWriter
 from .const import (
@@ -206,10 +207,11 @@ class PowerGuesserHub:
                     self._async_follow_rename(old_entity_id, entity_id)
                 )
                 return
+            phase_opts = settings.options_view(self.entry)
             phase_eids = {
-                self.entry.options[k]
+                phase_opts[k]
                 for k in PHASE_OPTION_ROLES
-                if k in self.entry.options and self.entry.options[k]
+                if k in phase_opts and phase_opts[k]
             }
             refs = set(self.model.referenced_entity_ids) | phase_eids
             if entity_id in refs or old_entity_id in refs:
@@ -301,8 +303,9 @@ class PowerGuesserHub:
         gross_or_metered = set(self.model.gross_entity_ids) | set(self.model.metered_entity_ids)
         phase_specs: list[ChannelSpec] = []
         phase_eids: list[str] = []
+        phase_opts = settings.options_view(self.entry)
         for opt_key, role in PHASE_OPTION_ROLES.items():
-            eid = self.entry.options.get(opt_key)
+            eid = phase_opts.get(opt_key)
             if not eid:
                 continue
             if eid in gross_or_metered:
@@ -383,7 +386,7 @@ class PowerGuesserHub:
 
         specs.extend(session_specs)
 
-        phase_invert = bool(self.entry.options.get(CONF_INVERT_PHASES, False))
+        phase_invert = bool(settings.option(self.entry, CONF_INVERT_PHASES, False))
         id_map = await self.hass.async_add_executor_job(
             functools.partial(
                 self.writer.db.ensure_channels,
@@ -728,9 +731,10 @@ class PowerGuesserHub:
         if old_entity_id in self.profilers:
             self.profilers[new_entity_id] = self.profilers.pop(old_entity_id)
 
+        options = settings.options_view(self.entry)
         phase_keys = [
             k
-            for k, v in self.entry.options.items()
+            for k, v in options.items()
             if v == old_entity_id and k in PHASE_OPTION_ROLES
         ]
         if (
@@ -738,7 +742,7 @@ class PowerGuesserHub:
             and not self._stopped
             and self.entry.state is ConfigEntryState.LOADED
         ):
-            new_options = dict(self.entry.options)
+            new_options = dict(options)
             for k in phase_keys:
                 new_options[k] = new_entity_id
             self.hass.config_entries.async_update_entry(
@@ -774,10 +778,11 @@ class PowerGuesserHub:
         so the 10 s tick path does no state lookups and the per-tick timing
         measures the detector alone.
         """
-        invert = bool(self.entry.options.get(CONF_INVERT_PHASES, False))
+        invert = bool(settings.option(self.entry, CONF_INVERT_PHASES, False))
+        phase_opts = settings.options_view(self.entry)
         vals: list[float] = []
         for key in (CONF_PHASE_L1, CONF_PHASE_L2, CONF_PHASE_L3):
-            entity_id = self.entry.options.get(key)
+            entity_id = phase_opts.get(key)
             if not entity_id:
                 return None
             watts = parse_watts(self.hass.states.get(entity_id))

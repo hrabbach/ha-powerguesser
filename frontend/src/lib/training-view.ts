@@ -29,8 +29,15 @@ import { t, tn, type Lang } from "./i18n.ts";
  *  (UI-SPEC S53 poll; D-05, D-29). */
 export const TRAINING_POLL_MS = 3000;
 
-/** The in-HA navigation target a refusal's next action can carry (UI-SPEC S59). */
-export type TrainingNavTarget = "ha-configure" | "ha-repairs" | "devices-report";
+/** The in-panel navigation target a refusal's next action can carry (UI-SPEC S59,
+ *  S81). Every target stays inside the panel: the Training tab scrolls to and
+ *  focuses the card or the consent control it names. No target leaves the panel
+ *  any more (`no_consent` moved to the consent block in plan 22-08). */
+export type TrainingNavTarget =
+  | "devices-report"
+  | "settings-llm"
+  | "settings-consent"
+  | "settings-budget";
 
 /** The four states of card 1 (UI-SPEC State machine). */
 export type CardState = "cancelling" | "running" | "busy" | "idle";
@@ -297,20 +304,25 @@ export function refusalView(
     case "no_endpoint":
       return {
         text: t(lang, "training.refused.no_endpoint"),
-        actionLabel: "training.action.configure",
-        target: "ha-configure",
+        actionLabel: "training.action.llm",
+        target: "settings-llm",
       };
     case "no_consent":
+      // Retargeted to the panel's own consent block (Plan 22-08, S81, D-16): the
+      // grant lives in the LLM card's consent block below, so the answer never
+      // leaves the panel.
       return {
         text: t(lang, "training.refused.no_consent"),
-        actionLabel: "training.action.repairs",
-        target: "ha-repairs",
+        actionLabel: "training.action.consent",
+        target: "settings-consent",
       };
     case "cap_reached":
+      // Retargeted to the panel's own limits card (Plan 22-05, A-9, S81): the card
+      // below is where a limit is raised, so the answer never leaves the panel.
       return {
         text: t(lang, "training.refused.cap_reached"),
-        actionLabel: "training.action.configure",
-        target: "ha-configure",
+        actionLabel: "training.action.budget",
+        target: "settings-budget",
       };
     case "insufficient_data": {
       const days = Number(daysRemaining);

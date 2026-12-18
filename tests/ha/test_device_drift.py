@@ -4,13 +4,14 @@ The detector's ClosedEpisode stream feeds each confirmed device's LiveDrift
 tracker inside DeviceRuntime._drain_step; a changed verdict writes the D-16
 flags (drift, drift_reason, drift_since) into the record's validation dict,
 both device sensors publish them after unvalidated and before retired, the
-diagnostic sensor shows drift_evidence, and the Review list appends
-" — drift detected". Drift only sets flags: it never changes versions,
+diagnostic sensor shows drift_evidence, and the panel's devices list flags
+the device ``drift``. Drift only sets flags: it never changes versions,
 active_v, uuid, name or entity ids, never creates a Repairs issue, clears
 after one good evaluation, survives restarts, and resets on version
 activation (D-22).
 """
 
+import itertools
 from typing import Any
 
 import pytest
@@ -34,8 +35,8 @@ from custom_components.powerguesser.const import (
 from custom_components.powerguesser.engine.validation.drift import LiveDrift
 
 from tests.conftest import (
+    async_mark_retired,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_shadow_set,
     async_set_power,
     async_setup_via_flow,
@@ -62,6 +63,39 @@ WINDOW_A = "2026-11-10"
 WINDOW_B = "2026-11-17"
 WINDOW_C = "2026-11-24"
 WINDOW_D = "2026-12-01"
+
+
+_IDS = itertools.count(1)
+
+
+async def _device_rows(ws: Any) -> list[dict[str, Any]]:
+    """The panel's devices list: one row per confirmed device with its drift flag."""
+    await ws.send_json({"id": next(_IDS), "type": "powerguesser/devices/list"})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]["devices"]
+
+
+async def _connect_at_frozen_time(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    admin_user: Any,
+    credential: Any,
+) -> Any:
+    """Connect an admin websocket client with a token minted at the frozen time.
+
+    The pre-made ``hass_access_token`` expires 30 minutes after it was created,
+    and a test that drives ten episodes advances the frozen clock past that, so a
+    client opened with it is refused with ``auth_invalid``. Minting a fresh token
+    here keeps the JWT's iat/exp window around the moment the client connects
+    (the same helper ``test_backfill_manager.py`` carries).
+    """
+    await hass.auth.async_link_user(admin_user, credential)
+    refresh = await hass.auth.async_create_refresh_token(
+        admin_user, "powerguesser-test", credential=credential
+    )
+    token = hass.auth.async_create_access_token(refresh)
+    return await hass_ws_client(hass, access_token=token)
 
 
 async def _rise_on(hass: HomeAssistant, freezer: Any, watts: float) -> None:
@@ -155,6 +189,7 @@ def _validation_eid(hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str) -> s
 async def test_low_match_scores_set_drift_on_both_sensors_and_review(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -217,12 +252,10 @@ async def test_low_match_scores_set_drift_on_both_sensors_and_review(
         assert attrs["drift_since"] == stored["since"]
         assert dt_util.parse_datetime(attrs["drift_since"]) == since_dt
 
-    # The Review list labels the device with the D-16 drift note.
-    res = await async_open_options_step(hass, entry, "review")
-    assert res["type"] == "form"
-    opts = res["data_schema"].schema["candidate"].config["options"]
-    assert len(opts) == 1
-    assert opts[0]["label"].endswith(" — drift detected")
+    # The devices list flags the device with the D-16 drift note.
+    rows = await _device_rows(await hass_ws_client(hass))
+    assert len(rows) == 1
+    assert rows[0]["drift"] is True
 
     # Drift only sets flags: versions, active_v, uuid, name and entity ids
     # are unchanged, and no Repairs issue was created.
@@ -237,6 +270,9 @@ async def test_low_match_scores_set_drift_on_both_sensors_and_review(
 async def test_drift_clears_after_one_good_evaluation(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_admin_user: Any,
+    hass_admin_credential: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -286,10 +322,10 @@ async def test_drift_clears_after_one_good_evaluation(
         assert attrs["drift_since"] is None
     assert devices.record(dev_uuid)["validation"]["drift"]["drift"] is False
 
-    res = await async_open_options_step(hass, entry, "review")
-    opts = res["data_schema"].schema["candidate"].config["options"]
-    assert opts[0]["label"].endswith(" — confirmed device")
-    assert "drift detected" not in opts[0]["label"]
+    ws = await _connect_at_frozen_time(hass, hass_ws_client, hass_admin_user, hass_admin_credential)
+    rows = await _device_rows(ws)
+    assert (rows[0]["drift"], rows[0]["update_available"]) == (False, False)
+    assert rows[0]["drift"] is False
 
 
 async def test_insufficient_evidence_visible(
@@ -668,6 +704,7 @@ def _device_drift_attrs(devices: Any, entry: ConfigEntry, label: str) -> dict[st
 async def test_class_holdout_drift_flags_devices_showing_the_class(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -725,11 +762,10 @@ async def test_class_holdout_drift_flags_devices_showing_the_class(
         assert attrs["validation_error_pct"] == 30.0
         assert attrs["unvalidated"] is False
 
-    # The Review list labels the device with the D-16 drift note.
-    res_review = await async_open_options_step(hass, entry, "review")
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    assert len(opts) == 1
-    assert opts[0]["label"].endswith(" — drift detected")
+    # The devices list flags the device with the D-16 drift note.
+    rows = await _device_rows(await hass_ws_client(hass))
+    assert len(rows) == 1
+    assert rows[0]["drift"] is True
 
     # The record itself carries no class-holdout drift: the flags are derived
     # from the validation Store's class entry at read time (D-26 (3)).
@@ -773,7 +809,7 @@ async def test_class_holdout_drift_only_where_the_class_figure_is_shown(
 
     # Retire Kettle B into Kettle A: its signature becomes an alias and it
     # keeps its class, but it is no longer confirmed (D-12).
-    await devices.async_retire(uuid_b, into=uuid_a)
+    await async_mark_retired(entry.runtime_data, uuid_b, uuid_a)
 
     monkeypatch.setattr(
         LearningSupervisor,

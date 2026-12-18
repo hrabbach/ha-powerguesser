@@ -43,6 +43,7 @@ from homeassistant.helpers.start import async_at_started
 from homeassistant.helpers.storage import Store
 import homeassistant.util.dt as dt_util
 
+from . import settings
 from .const import (
     BUFFER_DIR,
     CONF_SHARE_ENDPOINT,
@@ -548,10 +549,10 @@ class ShareUploadManager:
         """Today's drift against the consent (empty without a consent)."""
         return renewal_codes(
             self._store.consent,
-            url=resolve_endpoint(self.entry.options),
+            url=resolve_endpoint(settings.options_view(self.entry)),
             schema_version=SCHEMA_VERSION,
             text_version=CONSENT_TEXT_VERSION,
-            window_now=self.entry.options.get(CONF_SHARE_WINDOW, False) is True,
+            window_now=settings.option(self.entry, CONF_SHARE_WINDOW, False) is True,
         )
 
     def _allowed_url(self, *, scheduled: bool = False) -> str:
@@ -561,7 +562,7 @@ class ShareUploadManager:
         8d880fc): turning the schedule off while the build runs sends nothing.
         Synchronous: it is called with no await between it and entering the post call.
         """
-        url = resolve_endpoint(self.entry.options)
+        url = resolve_endpoint(settings.options_view(self.entry))
         consent = self._store.consent
         if consent is None or url is None or self._renewal():
             raise _NotAllowed
@@ -588,7 +589,7 @@ class ShareUploadManager:
         sharing ID and a new random schedule offset; ``schedule_allowed`` is False
         after any consent (OQ-8, D-10).
         """
-        url = resolve_endpoint(self.entry.options)
+        url = resolve_endpoint(settings.options_view(self.entry))
         # A JSON boolean is an int in Python: true must not pass as version 1.
         if (
             not _is_int(consent_text_version)
@@ -603,7 +604,7 @@ class ShareUploadManager:
             "endpoint_origin": current_origin(url),
             "schema_version": SCHEMA_VERSION,
             "consent_text_version": CONSENT_TEXT_VERSION,
-            "scope_window": self.entry.options.get(CONF_SHARE_WINDOW, False) is True,
+            "scope_window": settings.option(self.entry, CONF_SHARE_WINDOW, False) is True,
             "schedule_allowed": False,
             "donor_id": str(uuid.uuid4()),
             "given_at": dt_util.utcnow().isoformat(),
@@ -680,7 +681,7 @@ class ShareUploadManager:
     def _check_start_allowed(self) -> None:
         if (
             self._store.consent is None
-            or resolve_endpoint(self.entry.options) is None
+            or resolve_endpoint(settings.options_view(self.entry)) is None
             or self._renewal()
         ):
             raise _refuse("share_consent_required")
@@ -1231,7 +1232,7 @@ class ShareUploadManager:
         id leave the server (D-11); ISO strings become integer milliseconds here
         and nowhere else.
         """
-        url = resolve_endpoint(self.entry.options)
+        url = resolve_endpoint(settings.options_view(self.entry))
         consent = self._store.consent
         status = self._store.status
         build = share_view.get("build")

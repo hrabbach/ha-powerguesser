@@ -6,11 +6,9 @@ import logging
 from typing import Any
 import pytest
 
-from homeassistant.components.repairs import FlowType
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 
-from custom_components.powerguesser import repairs
 from custom_components.powerguesser.const import (
     DOMAIN,
     ISSUE_LLM_AUTH,
@@ -403,14 +401,14 @@ async def test_empty_devices_finishes_idle_with_zero_candidates(
     assert len(supervisor.candidates) == 0
 
 
-async def test_auth_failure_raises_fixable_issue_and_keeps_power_sensors(
+async def test_auth_failure_raises_a_linked_issue_and_keeps_power_sensors(
     hass: HomeAssistant,
     energy_manager: object,
     std_prefs: dict,
     aioclient_mock: object,
     inprocess_worker: object,
 ) -> None:
-    """HTTP 401 raises fixable llm_auth Repairs issue and keeps power sensors running."""
+    """HTTP 401 raises a non-fixable, linked llm_auth Repairs issue and keeps power sensors running."""
     entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
 
     def _responder(request_data: Any) -> dict[str, Any]:
@@ -439,26 +437,14 @@ async def test_auth_failure_raises_fixable_issue_and_keeps_power_sensors(
     assert gross_state is not None
     assert gross_state.state != "unavailable"
 
-    # Repairs issue created and fixable
+    # Repairs issue created: not fixable, links to the LLM endpoint card, no data
     issue_reg = ir.async_get(hass)
     issue = issue_reg.async_get_issue(DOMAIN, ISSUE_LLM_AUTH)
     assert issue is not None
-    assert issue.is_fixable is True
+    assert issue.is_fixable is False
+    assert issue.learn_more_url == "homeassistant://powerguesser/training/llm"
+    assert issue.data is None
     assert issue.translation_placeholders == {"host": "llm.test"}
-
-    # Fix flow opens options
-    flow = await repairs.async_create_fix_flow(hass, ISSUE_LLM_AUTH, issue.data)
-    assert isinstance(flow, repairs.LlmAuthRepairFlow)
-    res_init = await flow.async_step_init()
-    assert res_init["type"].name == "FORM"
-    assert res_init["step_id"] == "confirm"
-
-    res_confirm = await flow.async_step_confirm({})
-    assert res_confirm["type"].name == "ABORT"
-    assert res_confirm["reason"] == "open_options"
-    next_flow = res_confirm.get("next_flow")
-    assert next_flow is not None
-    assert next_flow[0] == FlowType.OPTIONS_FLOW
 
 
 async def test_auth_issue_clears_after_successful_run(
@@ -493,65 +479,6 @@ async def test_auth_issue_clears_after_successful_run(
     assert supervisor.run_task is not None
     await supervisor.run_task
 
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_LLM_AUTH) is None
-
-
-async def test_auth_issue_clears_after_successful_probe(
-    hass: HomeAssistant,
-    energy_manager: object,
-    std_prefs: dict,
-    aioclient_mock: object,
-) -> None:
-    """Successful probe in options flow clears the llm_auth Repairs issue."""
-    entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
-    issue_reg = ir.async_get(hass)
-    ir.async_create_issue(
-        hass,
-        DOMAIN,
-        ISSUE_LLM_AUTH,
-        is_fixable=True,
-        is_persistent=False,
-        severity=ir.IssueSeverity.ERROR,
-        translation_key=ISSUE_LLM_AUTH,
-    )
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_LLM_AUTH) is not None
-
-    # Mock probe response
-    probe_resp = {
-        "id": "probe-1",
-        "object": "chat.completion",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": json.dumps({"ok": True, "word": "pong", "n": 7}),
-                },
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 50, "completion_tokens": 10},
-    }
-    mock_llm(aioclient_mock, "http://llm.test/v1", lambda req: {"status": 200, "json": probe_resp})
-
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": "llm_endpoint"}
-    )
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        {
-            "llm_base_url": "http://llm.test/v1",
-            "llm_api_key": "sk-new-valid-key",
-            "llm_model": "model-1",
-        },
-    )
-    assert result["type"].name == "SHOW_PROGRESS"
-    await hass.async_block_till_done()
-
-    result = await hass.config_entries.options.async_configure(result["flow_id"])
-    assert result["type"].name == "CREATE_ENTRY"
-    await hass.async_block_till_done()
     assert issue_reg.async_get_issue(DOMAIN, ISSUE_LLM_AUTH) is None
 
 
@@ -922,8 +849,12 @@ async def test_refine_auth_error_raises_issue_and_finishes_idle(
     assert data["status"] == "idle"
     assert "refinement stopped: auth_failed (HTTP 401)" in data["last_error"]
 
-    # Repairs issue was raised
-    assert issue_reg.async_get_issue(DOMAIN, ISSUE_LLM_AUTH) is not None
+    # Repairs issue was raised, with the same three properties as the run's own failure
+    issue = issue_reg.async_get_issue(DOMAIN, ISSUE_LLM_AUTH)
+    assert issue is not None
+    assert issue.is_fixable is False
+    assert issue.learn_more_url == "homeassistant://powerguesser/training/llm"
+    assert issue.data is None
     assert len(supervisor.candidates) == 1
 
 

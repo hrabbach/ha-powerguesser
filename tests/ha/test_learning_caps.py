@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+from pathlib import Path
 from typing import Any
 import pytest
 
@@ -165,6 +166,17 @@ async def test_run_cap_stops_before_sending(
     assert issue.is_persistent is False
     assert issue.severity == ir.IssueSeverity.WARNING
     assert issue.translation_placeholders == {"cap": "run_input", "limit": "1000"}
+    # D-09: the notice links to the Token and cost limits card of the panel
+    assert issue.learn_more_url == "homeassistant://powerguesser/training/budget"
+    descriptions = json.loads(
+        (
+            Path(__file__).parents[2]
+            / "custom_components"
+            / "powerguesser"
+            / "strings.json"
+        ).read_text(encoding="utf-8")
+    )["issues"]["learning_capped"]["description"]
+    assert "Token and cost limits" in descriptions
 
 
 async def test_cap_during_refinement_keeps_incumbent(

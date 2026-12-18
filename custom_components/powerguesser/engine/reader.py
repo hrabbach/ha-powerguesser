@@ -42,6 +42,19 @@ def read_range(
     return result
 
 
+def grid_len(start_ms: int, end_ms: int, step_ms: int) -> int:
+    """The one sample-count rule for every grid built over a window (D-21).
+
+    ``ceil``, never round-half-to-even: a window of 94612.5 steps at a 32 s grid
+    holds 94613 samples, and every array, mask and index over that window is
+    sized from this same count. An empty or inverted window holds no sample,
+    matching ``resample_zoh``'s early return.
+    """
+    if end_ms <= start_ms:
+        return 0
+    return math.ceil((end_ms - start_ms) / step_ms)
+
+
 def resample_zoh(
     rows: Sequence[tuple[int, int | None]],
     start_ms: int,
@@ -54,7 +67,7 @@ def resample_zoh(
     """
     if end_ms <= start_ms:
         return np.empty(0, dtype=np.float64)
-    num_points = math.ceil((end_ms - start_ms) / step_ms)
+    num_points = grid_len(start_ms, end_ms, step_ms)
     if not rows:
         return np.full(num_points, np.nan, dtype=np.float64)
 

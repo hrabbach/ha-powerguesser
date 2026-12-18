@@ -15,7 +15,14 @@ import { readFileSync } from "node:fs";
 
 import { evidenceHostOf, flashReasons, textExcept } from "../dev/audit.ts";
 import { surfaces } from "../dev/fixtures.ts";
-import type { LearningState } from "../src/lib/api.ts";
+import type {
+  DeviceVersion,
+  LearningState,
+  LlmSettingsState,
+  PhaseCheckState,
+  PhaseSettingsState,
+  SessionsState,
+} from "../src/lib/api.ts";
 
 const XHTML = "http://www.w3.org/1999/xhtml";
 const SVG = "http://www.w3.org/2000/svg";
@@ -944,4 +951,595 @@ test("the harness activates a button for Enter/Space instead of only dispatching
   );
   const keyboard = surfaces.resembles.scenarios.find((s) => s.name === "hint-compare-keyboard");
   assert.ok(keyboard?.steps?.some((step) => step.press === "Enter"), "the keyboard scenario presses Enter");
+});
+
+// --- Phase 22 plan 22-11: the Settings surfaces (UI-SPEC S70-S81, matrix ------
+// 127-147) -------------------------------------------------------------------
+
+const SETTINGS_WIDTHS = [
+  [320, 640],
+  [360, 740],
+  [640, 450],
+  [768, 900],
+  [1280, 900],
+];
+
+test("the three settings surfaces are registered at the five UI-SPEC widths (matrix 146)", () => {
+  for (const [name, openTag] of [
+    ["settings", "button"],
+    ["settings-devices", "button"],
+    ["versions", "pg-device-row"],
+  ] as [string, string][]) {
+    const surface = surfaces[name];
+    assert.ok(surface, `the ${name} surface is registered in fixtures.ts`);
+    assert.deepEqual(surface.widths, SETTINGS_WIDTHS, `${name} declares the five UI-SPEC widths`);
+    assert.ok(
+      surface.open.some((step) => step.tag === openTag),
+      `${name} opens through <${openTag}>`,
+    );
+  }
+  assert.equal(
+    FIXTURES_SRC.split("\n  settings: {").length - 1,
+    1,
+    "fixtures.ts defines exactly one settings surface",
+  );
+  assert.equal(
+    FIXTURES_SRC.split('\n  "settings-devices": {').length - 1,
+    1,
+    "fixtures.ts defines exactly one settings-devices surface",
+  );
+  assert.equal(
+    FIXTURES_SRC.split("\n  versions: {").length - 1,
+    1,
+    "fixtures.ts defines exactly one versions surface",
+  );
+});
+
+test("every settings surface declares at least nine distinct cells (MIN_CELLS)", () => {
+  for (const name of ["settings", "settings-devices", "versions"]) {
+    const surface = surfaces[name];
+    assert.ok(surface, `the ${name} surface is registered`);
+    assert.ok(surface.scenarios.length >= 1, `the ${name} surface has scenarios`);
+    const union = new Set<string>();
+    for (const scenario of surface.scenarios) {
+      assert.ok(
+        Object.keys(scenario.cells).length >= 1,
+        `${name}/${scenario.name} declares at least one cell probe`,
+      );
+      Object.keys(scenario.cells).forEach((cell) => union.add(cell));
+    }
+    // Task 1's tracer is the `settings` surface; task 2 brings all three to the
+    // nine-cell floor.
+    assert.ok(union.size >= 9, `${name} declares ${union.size} distinct cells (>= 9)`);
+    const names = surface.scenarios.map((s) => s.name);
+    assert.equal(new Set(names).size, names.length, `${name} scenario names are unique`);
+  }
+});
+
+test("the settings tracer scenario carries the S70, S72, S73 and S74-S76 cells", () => {
+  const scenario = surfaces.settings.scenarios.find((s) => s.name === "populated");
+  assert.ok(scenario, "the settings surface has its populated tracer scenario");
+  for (const cell of [
+    "S70.heading",
+    "S72.heading",
+    "S72.cta",
+    "S72.key.chip",
+    "S73.heading",
+    "S73.chip",
+    "S73.grant",
+    "S74.heading",
+    "S75.heading",
+    "S76.heading",
+  ]) {
+    assert.ok(cell in scenario.cells, `the tracer declares the ${cell} probe`);
+  }
+});
+
+test("audit.ts exports settingsSurfaceReasons and rowCheckReasons runs it (matrix 127, 128)", async () => {
+  const audit = await import("../dev/audit.ts");
+  assert.equal(typeof audit.settingsSurfaceReasons, "function");
+  assert.match(
+    AUDIT_SRC,
+    /export function settingsSurfaceReasons/,
+    "audit.ts exports settingsSurfaceReasons",
+  );
+  assert.match(
+    AUDIT_SRC,
+    /surface === "settings-devices"[\s\S]{0,80}settingsSurfaceReasons\(\)/,
+    "rowCheckReasons runs the settings reasons for the settings-devices surface",
+  );
+  assert.match(
+    AUDIT_SRC,
+    /surface === "settings" \|\|[\s\S]{0,80}surface === "settings-devices"/,
+    "rowCheckReasons lists all three settings surfaces",
+  );
+});
+
+test("the settings fixture types mirror the read models of lib/api.ts", () => {
+  // A compile-time pin with a runtime witness: the builders must accept every
+  // field of the read models the cards consume.
+  const llm: Partial<LlmSettingsState> = {
+    base_url: "https://llm.example.test:11434/v1",
+    model: "test-model",
+    llm_api_key_set: true,
+    probe: { probed_at_ms: 1, model_returned: "test-model", model_mismatch: false },
+    job: { status: "running", code: null, started_ms: 1, finished_ms: null },
+    consent: {
+      state: "needed",
+      endpoint: "https://llm.example.test:11434",
+      location: "remote",
+      transport: "https",
+      model: "test-model",
+      names: true,
+      estimate: { bytes: 1, tokens: 2 },
+    },
+  };
+  const phases: Partial<PhaseSettingsState> = {
+    l1: "sensor.power_0",
+    l2: null,
+    l3: null,
+    invert: true,
+    choices: [{ id: "sensor.power_0", label: "Power 0" }],
+    truncated: true,
+    expect: "ph-1",
+  };
+  const check: Partial<PhaseCheckState> = { result: "ok", phase_w: 1, grid_w: 2 };
+  const sessions: Partial<SessionsState> = {
+    active: [
+      {
+        id: "s-1",
+        plug: "sensor.power_0",
+        plug_label: "Plug 0",
+        target_label: null,
+        started_ms: 1,
+        planned_end_ms: null,
+      },
+    ],
+    history: [
+      {
+        id: "s-0",
+        plug_label: "Plug 0",
+        target_label: "Kettle",
+        started_ms: 1,
+        ended_ms: 2,
+        end_reason: "plug_metered",
+      },
+    ],
+    history_truncated: true,
+    targets: [
+      { value: "candidate_sig-trace", label: "Kettle", kind: "candidate" },
+      { value: "device_dev-1", label: "Oven", kind: "device" },
+    ],
+    plugs: [{ id: "sensor.power_0", label: "Power 0" }],
+    plugs_truncated: true,
+  };
+  const version: Partial<DeviceVersion> = {
+    v: 3,
+    source: "merge",
+    accepted_at_ms: null,
+    active: true,
+    merge: { rolled_back: false },
+    undoes_merge: true,
+  };
+  assert.equal(Object.keys(llm).length, 6);
+  assert.equal(Object.keys(phases).length, 7);
+  assert.equal(Object.keys(check).length, 3);
+  assert.equal(Object.keys(sessions).length, 6);
+  assert.equal(Object.keys(version).length, 6);
+});
+
+test("every UI-SPEC settings fixture state is a scenario (matrix 127-147)", () => {
+  const want = {
+    settings: [
+      "populated",
+      "cards-loading",
+      "cards-error",
+      "cards-not-loaded",
+      "llm-no-endpoint",
+      "llm-key-set",
+      "llm-no-key",
+      "llm-untested",
+      "llm-model-mismatch",
+      "llm-testing",
+      "llm-probe-failed-invalid-auth",
+      "llm-probe-failed-cannot-connect",
+      "llm-probe-failed-model-unusable",
+      "llm-job-conflict",
+      "llm-refused-invalid-url",
+      "llm-refused-model-required",
+      "llm-refused-already-running",
+      "llm-refused-unknown-code",
+      "llm-dirty",
+      "llm-discarded",
+      "llm-remove-endpoint",
+      "llm-long-text",
+      "consent-granted",
+      "consent-needed-with-estimate",
+      "consent-local-http-no-names",
+      "consent-endpoint-changed",
+      "consent-granted-ok",
+      "consent-long-origin",
+      "budget-blank-optionals",
+      "budget-large-numbers",
+      "budget-refused-range",
+      "budget-refused-cross-field",
+      "budget-refused-max-above-run-cap",
+      "budget-saved",
+      "schedule-off",
+      "schedule-weekly",
+      "schedule-refused-time",
+      "options-consent-notice",
+      "options-saved",
+      "options-names-desc",
+      "training-refuse-no-endpoint",
+      "training-refuse-no-consent",
+      "training-refuse-cap-reached",
+      "training-refuse-long-text",
+      "key-sentinel-after-save",
+      "key-sentinel-after-discard",
+      "key-sentinel-offline",
+      "key-sentinel-unmounted",
+      "xss-every-binding",
+      "offline",
+    ],
+    "settings-devices": [
+      "populated",
+      "cards-loading",
+      "cards-error",
+      "phases-one",
+      "phases-three",
+      "phases-stored-not-in-list",
+      "phases-truncated-300",
+      "phases-other-sensor",
+      "phases-other-sensor-empty-blocks",
+      "phases-other-sensor-not-power",
+      "check-ok",
+      "check-inverted",
+      "check-mismatch",
+      "check-skipped",
+      "check-in-flight",
+      "check-error",
+      "phases-refused-duplicate",
+      "phases-refused-self-reference",
+      "phases-refused-is-source",
+      "phases-stale",
+      "phases-clear-notice",
+      "sessions-one-running",
+      "sessions-ten-running",
+      "sessions-twenty-history",
+      "sessions-history-truncated",
+      "sessions-target-gone",
+      "sessions-long-plug",
+      "sessions-start-refused-plug-in-session",
+      "sessions-start-refused-target-gone",
+      "sessions-start-refused-end-past",
+      "sessions-start-refused-plug-is-source",
+      "sessions-start-refused-self-reference",
+      "sessions-start-typed-plug-not-power",
+      "sessions-end-target-gone",
+      "sessions-ended-ok",
+      "sessions-started-ok",
+      "sessions-plugs-truncated",
+      "devices-empty-list",
+      "devices-forbidden",
+      "offline",
+      "xss-every-binding",
+    ],
+    versions: [
+      "one-version",
+      "three-versions",
+      "twenty-versions",
+      "sixty-versions",
+      "versions-missing-time",
+      "versions-long-text",
+      "rename-without-name-expect",
+      "rename-open",
+      "rename-name-invalid",
+      "rename-conflict-stale",
+      "rename-ok",
+      "rename-generic-error",
+      "rollback-open",
+      "rollback-merge-note",
+      "rollback-conflict",
+      "rollback-generic-error",
+      "rollback-ok",
+      "both-conflicts-one-detail",
+      "stale-reload-keeps-selection",
+      "offline",
+    ],
+  } as const;
+  for (const [surface, names] of Object.entries(want)) {
+    const have = surfaces[surface].scenarios.map((s) => s.name);
+    for (const name of names) {
+      assert.ok(have.includes(name), `${surface} is missing the "${name}" scenario (matrix 127-147)`);
+    }
+  }
+});
+
+test("audit.ts exports versionsSurfaceReasons and the behaviour reasons (matrix 129-147)", async () => {
+  const audit = await import("../dev/audit.ts");
+  assert.equal(typeof audit.versionsSurfaceReasons, "function");
+  assert.equal(typeof audit.settingsBehaviourReasons, "function");
+  assert.match(AUDIT_SRC, /export function versionsSurfaceReasons\(\): string\[\]/);
+  assert.match(AUDIT_SRC, /export function settingsBehaviourReasons\(\): string\[\]/);
+  for (const matrix of ["129", "131", "132", "133", "136", "137", "138", "139", "140", "141", "147"]) {
+    assert.ok(
+      new RegExp(`matrix ${matrix}`, "i").test(AUDIT_SRC),
+      `audit.ts names matrix ${matrix} in its settings reasons`,
+    );
+  }
+  assert.match(
+    AUDIT_SRC,
+    /surface === "versions"[\s\S]{0,80}versionsSurfaceReasons\(\)/,
+    "rowCheckReasons runs the versions reasons for the versions surface",
+  );
+});
+
+test("the settings audit reads the RESOLVED focus and name (22-REVIEW-FIX, matrix 132/141)", () => {
+  // Matrix 141: the End focus is asserted from the ACTIVE ELEMENT, not the call —
+  // the gap that let both session-write blockers through.
+  assert.match(
+    AUDIT_SRC,
+    /scenario === "sessions-ended-ok"[\s\S]{0,500}deepActiveElement\(\)/,
+    "matrix 141 asserts the resolved active element after the End write",
+  );
+  assert.match(
+    AUDIT_SRC,
+    /focus is on <body> after the End session write \(matrix 141\)/,
+    "matrix 141 fails when the focus is destroyed",
+  );
+  // Matrix 132: the password field's accessible NAME, resolved from its label,
+  // not merely that a label element exists.
+  assert.match(
+    AUDIT_SRC,
+    /aria-labelledby[\s\S]{0,300}no accessible name \(matrix 132\)/,
+    "matrix 132 resolves the key input's accessible name",
+  );
+});
+
+test("the forced-colours pass covers the three new surfaces (matrix 130)", () => {
+  const mjs = readFileSync(new URL("../dev/audit.mjs", import.meta.url), "utf8");
+  for (const surface of ["settings", "settings-devices", "versions"]) {
+    assert.ok(
+      mjs.includes(`surface === "${surface}"`),
+      `audit.mjs extends the forced-colours pass to ${surface}`,
+    );
+  }
+  for (const shot of [
+    "llm-card",
+    "consent-block",
+    "phases-card",
+    "sessions-card",
+    "versions-card",
+    "rollback-dialog",
+    "rename-dialog",
+  ]) {
+    assert.ok(mjs.includes(`["${shot}"`), `audit.mjs screenshots the ${shot} state`);
+  }
+});
+
+// --- Phase 23 plan 01: the deep-link surface (D-09, D-19) ----------------------
+
+const DEEP_SCENARIOS = [
+  "deep-llm-cold",
+  "deep-llm-no-endpoint",
+  "deep-llm-slow-state",
+  "deep-budget-cold",
+  "deep-llm-while-open",
+  "deep-budget-while-open",
+  "deep-llm-card-error",
+  "deep-budget-card-error",
+  "deep-hand-tab",
+  "deep-unknown",
+  "deep-llm-from-detail",
+  "deep-unknown-from-detail",
+];
+
+test("the deep-link surface is registered with an empty open list and the five widths", () => {
+  const surface = surfaces["deep-link"];
+  assert.ok(surface, "the deep-link surface is registered in fixtures.ts");
+  assert.deepEqual(surface.open, [], "each scenario sets its own route");
+  assert.deepEqual(surface.widths, SETTINGS_WIDTHS, "the five matrix widths");
+  assert.equal(
+    FIXTURES_SRC.split('\n  "deep-link": {').length - 1,
+    1,
+    "fixtures.ts defines exactly one deep-link surface",
+  );
+});
+
+test("the deep-link surface carries the twelve scenarios and at least nine distinct cells", () => {
+  const surface = surfaces["deep-link"];
+  assert.deepEqual(
+    surface.scenarios.map((s) => s.name),
+    DEEP_SCENARIOS,
+    "the scenarios named in the plan, each once",
+  );
+  const union = new Set<string>();
+  for (const scenario of surface.scenarios) {
+    assert.ok(Object.keys(scenario.cells).length >= 1, `${scenario.name} declares a cell`);
+    Object.keys(scenario.cells).forEach((cell) => union.add(cell));
+  }
+  assert.ok(union.size >= 9, `deep-link declares ${union.size} distinct cells (>= 9)`);
+});
+
+test("every scenario sets a route before the mount or after its steps", () => {
+  for (const scenario of surfaces["deep-link"].scenarios) {
+    assert.ok(
+      scenario.route !== undefined || scenario.routeAfter !== undefined,
+      `${scenario.name} sets a route`,
+    );
+  }
+  const byName = new Map(surfaces["deep-link"].scenarios.map((s) => [s.name, s]));
+  for (const name of ["deep-llm-while-open", "deep-budget-while-open"]) {
+    assert.deepEqual(
+      byName.get(name)?.steps,
+      [{ tag: "button", key: "tab.devices" }],
+      `${name} starts from the Devices tab`,
+    );
+  }
+  const hand = byName.get("deep-hand-tab");
+  assert.ok(hand?.route !== undefined && hand.routeAfter !== undefined);
+  assert.notEqual(hand.routeAfter, hand.route, "a new route object");
+  assert.deepEqual(hand.routeAfter, hand.route, "with the same path");
+  for (const name of ["deep-llm-from-detail", "deep-unknown-from-detail"]) {
+    assert.deepEqual(
+      byName.get(name)?.steps,
+      [{ tag: "pg-candidate-row", index: 0 }],
+      `${name} opens a Review candidate first`,
+    );
+  }
+});
+
+test("rowCheckReasons runs deepLinkReasons and the three shared reasons for deep-link only", async () => {
+  const audit = await import("../dev/audit.ts");
+  assert.equal(typeof audit.deepLinkReasons, "function");
+  assert.match(AUDIT_SRC, /export function deepLinkReasons/);
+  const body = AUDIT_SRC.slice(AUDIT_SRC.indexOf("export function rowCheckReasons"));
+  const start = body.indexOf('surface === "deep-link"');
+  const branch = body
+    .slice(start, body.indexOf("\n  }\n", start))
+    .replace(/\/\/.*$/gm, "");
+  for (const reason of [
+    "deepLinkReasons()",
+    "settingsSurfaceReasons()",
+    "phoneLayoutReasons()",
+    "tabStripReasons()",
+  ]) {
+    assert.ok(branch.includes(reason), `the deep-link branch runs ${reason}`);
+  }
+  assert.ok(
+    !branch.includes("settingsBehaviourReasons"),
+    "the save and consent steps of the two settings surfaces are not run here",
+  );
+});
+
+test("main.ts sets the route and records one sample per animation frame", () => {
+  const main = readFileSync(new URL("../dev/main.ts", import.meta.url), "utf8");
+  assert.match(main, /panel\.route = route/, "the route is set before the panel is mounted");
+  assert.match(main, /panel\.route = scenario\.routeAfter/, "routeAfter is set on the mounted panel");
+  assert.match(main, /requestAnimationFrame\(tick\)/, "one sample per animation frame");
+  assert.match(main, /sampleDeepFrame\(\)/, "the sample is the tab and the focused element's top edge");
+  assert.match(main, /state\.routeFrame = /, "the frame count at routeAfter is recorded");
+});
+
+test("every scenario the surface registers has an expectation in deepLinkReasons", () => {
+  for (const name of DEEP_SCENARIOS) {
+    assert.ok(
+      AUDIT_SRC.includes(`"${name}": {`),
+      `audit.ts holds the V1 to V5 expectation of ${name}`,
+    );
+  }
+  for (const code of ["V1", "V2", "V3", "V4", "V5"]) {
+    assert.ok(AUDIT_SRC.includes(`fail("${code}"`), `deepLinkReasons reports ${code}`);
+  }
+});
+
+// --- Phase 23 plan 02: the grid-meter line passes the visual matrix (D-14, D-19) --
+
+const GRID_SCENARIOS = [
+  "phases-grid-sensors",
+  "phases-grid-sensors-none",
+  "phases-grid-sensors-long",
+  "phases-grid-sensors-xss",
+];
+
+test("the settings-devices surface carries the four grid-meter scenarios, each with the frame series", () => {
+  const byName = new Map(surfaces["settings-devices"].scenarios.map((s) => [s.name, s]));
+  for (const name of GRID_SCENARIOS) {
+    const scenario = byName.get(name);
+    assert.ok(scenario, `settings-devices has the ${name} scenario`);
+    assert.equal(scenario.gridLine, true, `${name} records the line's frame series`);
+    assert.ok(Object.keys(scenario.cells).length >= 1, `${name} declares a cell probe`);
+  }
+  // The scenarios that save and re-read carry both presses, so V11 can compare the box.
+  for (const name of ["phases-grid-sensors", "phases-grid-sensors-none"]) {
+    const keys = (byName.get(name)?.steps ?? []).map((s) => s.key);
+    assert.deepEqual(keys, ["settings.phases.cta", "nav.refresh_tab"], `${name}: Save phases, then a re-read`);
+  }
+  const rows = (name: string): { id: string; label: string }[] => {
+    const answers = byName.get(name)?.answers() ?? {};
+    const state = (answers["powerguesser/settings/phases/state"] as () => { state: PhaseSettingsState })()
+      .state;
+    return state.grid_device_sensors;
+  };
+  assert.equal(rows("phases-grid-sensors").length, 3, "three sensors");
+  assert.equal(rows("phases-grid-sensors-none").length, 0, "none found");
+  const long = rows("phases-grid-sensors-long");
+  assert.equal(long.length, 8, "eight sensors");
+  for (const row of long) {
+    assert.equal(row.id.length, 60, "an unbroken 60-character id");
+    assert.ok(!/\s/.test(row.id) && row.label === row.id, "no break opportunity in the label");
+  }
+  assert.ok(
+    rows("phases-grid-sensors-xss").some((row) => row.label.includes("<img")),
+    "a hostile friendly name",
+  );
+});
+
+test("rowCheckReasons runs gridSensorLineReasons for the settings-devices surface", async () => {
+  const audit = await import("../dev/audit.ts");
+  assert.equal(typeof audit.gridSensorLineReasons, "function");
+  assert.equal(typeof audit.gridLineSeriesReasons, "function");
+  assert.match(AUDIT_SRC, /export function gridSensorLineReasons\(\): string\[\]/);
+  assert.match(
+    AUDIT_SRC,
+    /surface === "settings-devices"\)\s*\{[^}]*?reasons\.push\(\.\.\.gridSensorLineReasons\(\)\)/,
+    "rowCheckReasons runs it for settings-devices only",
+  );
+  for (const code of ["V8", "V9", "V10", "V11"]) {
+    assert.ok(AUDIT_SRC.includes(`"${code}"`), `gridSensorLineReasons reports ${code}`);
+  }
+});
+
+test("main.ts records one line sample per animation frame and a mark at every step", () => {
+  const main = readFileSync(new URL("../dev/main.ts", import.meta.url), "utf8");
+  assert.match(main, /scenario\.gridLine === true/, "only the scenarios that ask for it");
+  assert.match(main, /sampleGridLine\(\)/, "the sample is the line's box and text");
+  assert.match(main, /state\.lineMarks/, "a mark before the steps, after each press and at the end");
+  assert.match(main, /state\.lineFrames/, "the frame series from the mount");
+});
+
+test("gridLineSeriesReasons: a line there from the first populated frame and a stable box pass", async () => {
+  const { gridLineSeriesReasons } = await import("../dev/audit.ts");
+  const frame = (over: Record<string, unknown> = {}) => ({
+    ready: true,
+    present: true,
+    text: "x",
+    top: 10,
+    left: 16,
+    width: 256,
+    height: 36,
+    ...over,
+  });
+  const loading = frame({ ready: false, present: false });
+  const mark = (when: string, over: Record<string, unknown> = {}) => ({ when, sample: frame(over) });
+  assert.deepEqual(
+    gridLineSeriesReasons([loading, loading, frame(), frame(), frame()], [mark("before"), mark("end")]),
+    [],
+  );
+  // The line appears one frame after the card is populated.
+  assert.match(
+    gridLineSeriesReasons([loading, frame({ present: false }), frame()], [mark("before"), mark("end")]).join("|"),
+    /V11.*missing in 1 of 2/,
+  );
+  // The card never reaches its populated form, in a frame or at a mark.
+  assert.match(
+    gridLineSeriesReasons([loading, loading], [mark("before", { ready: false, present: false })]).join("|"),
+    /V11.*never/,
+  );
+  // Few frames, but a mark with the populated card: no verdict on the frames alone.
+  assert.deepEqual(gridLineSeriesReasons([loading], [mark("before"), mark("the end")]), []);
+  // The box moves after a press.
+  for (const over of [{ top: 12 }, { height: 54 }, { width: 240 }, { left: 20 }]) {
+    assert.match(
+      gridLineSeriesReasons([frame()], [mark("before"), mark("after Save phases", over)]).join("|"),
+      /V11.*after Save phases/,
+      `a move of ${JSON.stringify(over)} is reported`,
+    );
+  }
+  // A sub-half-pixel difference is rounding, not a move.
+  assert.deepEqual(
+    gridLineSeriesReasons([frame()], [mark("before"), mark("end", { top: 10.3, height: 36.4 })]),
+    [],
+  );
 });

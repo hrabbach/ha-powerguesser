@@ -18,11 +18,11 @@ from pytest_homeassistant.common import (
     async_fire_time_changed,
 )
 
+from custom_components.powerguesser import settings_actions
 from custom_components.powerguesser.const import DOMAIN
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from tests.conftest import (
     async_confirm_candidate,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -516,13 +516,8 @@ async def test_device_target_session_leaves_the_remainder_unchanged(
     await _drive_grid(hass, freezer, 4)
     before = float(hass.states.get("sensor.powerguesser_remainder_power").state)
 
-    menu = await async_open_options_step(hass, entry, "plug_sessions")
-    form = await hass.config_entries.options.async_configure(
-        menu["flow_id"], {"next_step_id": "session_start"}
-    )
-    await hass.config_entries.options.async_configure(
-        form["flow_id"],
-        {"plug": "sensor.test_plug_power", "target": f"device_{device_uuid}"},
+    await settings_actions.async_start_session(
+        hub, "sensor.test_plug_power", f"device_{device_uuid}", None
     )
     await hass.async_block_till_done()
 

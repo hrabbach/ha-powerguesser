@@ -8,12 +8,15 @@ whose figure rules are decided from the live device view (never the report's
 
 import copy
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.engine.validation.constants import (
     MIN_COVERED_HOLDOUT_DAYS,
     MIN_USABLE_DAYS,
@@ -25,6 +28,7 @@ from custom_components.powerguesser.const import (
     VALIDATION_STORE_KEY,
 )
 from tests.conftest import (
+    async_mark_retired,
     async_confirm_candidate,
     async_set_power,
     async_setup_via_flow,
@@ -276,7 +280,7 @@ async def test_list_excludes_retired(
     devices = entry.runtime_data.devices
     oven = devices.device_for_signature("sig-oven")
     toaster = devices.device_for_signature("sig-toaster")
-    await devices.async_retire(toaster, into=oven)
+    await async_mark_retired(entry.runtime_data, toaster, oven)
 
     ws = await hass_ws_client(hass)
     rows = _rows(await _devices(ws))
@@ -578,7 +582,7 @@ async def test_detail_gone_conflict(
     devices = entry.runtime_data.devices
     oven = devices.device_for_signature("sig-oven")
     toaster = devices.device_for_signature("sig-toaster")
-    await devices.async_retire(toaster, into=oven)
+    await async_mark_retired(entry.runtime_data, toaster, oven)
 
     ws = await hass_ws_client(hass)
     unknown = await _detail(ws, "no-such-uuid", 1)
@@ -918,3 +922,138 @@ async def test_report_leaks_no_entity_ids(
     assert "entity_id" not in blob
     assert "plug_channel" not in blob
     assert "channel" not in blob
+
+
+# --- D-07: a confirmed device is no merge source; deleting it is the way back --
+
+
+async def _ws(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    await ws.send_json(message)
+    return await ws.receive_json()
+
+
+async def test_a_duplicate_deleted_in_home_assistant_merges_back_as_a_candidate(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The way to merge two confirmed devices after D-07: delete the duplicate, then merge it back.
+
+    The deleted device's record stays as unconfirmed, its entities go with its
+    subentry, it returns to Review as a candidate with a token, and the panel
+    merges it into the other device: a pending merge with its signature, the
+    candidate hidden from Review (the refit itself is out of scope here).
+    """
+    entry = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        [
+            make_switched_candidate("sig-oven", "Oven", rise_w=2200.0),
+            make_switched_candidate("sig-toaster", "Toaster", rise_w=900.0),
+        ],
+    )
+    hub = entry.runtime_data
+    devices = hub.devices
+    monkeypatch.setattr(type(hub.learning), "async_request_refit", AsyncMock())
+    oven = devices.device_for_signature("sig-oven")
+    toaster = devices.device_for_signature("sig-toaster")
+    assert oven is not None and toaster is not None
+
+    sub = next(
+        s
+        for s in entry.get_subentries_of_type("device")
+        if s.data.get("device_uuid") == toaster
+    )
+    registry = er.async_get(hass)
+
+    def _toaster_entities() -> list[str]:
+        return [
+            e.entity_id
+            for e in er.async_entries_for_config_entry(registry, entry.entry_id)
+            if e.config_subentry_id == sub.subentry_id
+        ]
+
+    assert _toaster_entities()
+    hass.config_entries.async_remove_subentry(entry, sub.subentry_id)
+    await hass.async_block_till_done()
+    assert devices.record(toaster)["status"] == "unconfirmed"
+    assert _toaster_entities() == []
+
+    ws = await hass_ws_client(hass)
+    listed = await _ws(ws, {"id": 1, "type": "powerguesser/review/list"})
+    assert listed["success"], listed
+    row = next(
+        r for r in listed["result"]["candidates"] if r["signature_id"] == "sig-toaster"
+    )
+    assert row["expect"]
+
+    start = await _ws(
+        ws,
+        {
+            "id": 2,
+            "type": "powerguesser/devices/merge/start",
+            "uuid": oven,
+            "expect_v": devices.record(oven)["active_v"],
+            "sources": [{"signature_id": "sig-toaster", "expect": row["expect"]}],
+        },
+    )
+    assert start["success"], start
+    marker = devices.pending_merge(oven)
+    assert marker is not None
+    assert [s["signature_id"] for s in marker["sources"]] == ["sig-toaster"]
+    relisted = await _ws(ws, {"id": 3, "type": "powerguesser/review/list"})
+    assert "sig-toaster" not in [r["signature_id"] for r in relisted["result"]["candidates"]]
+
+
+async def test_a_device_source_is_refused(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """A confirmed device cannot be a merge source: invalid_request, nothing written (D-07)."""
+    entry = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        [
+            make_switched_candidate("sig-oven", "Oven", rise_w=2200.0),
+            make_switched_candidate("sig-toaster", "Toaster", rise_w=900.0),
+        ],
+    )
+    devices = entry.runtime_data.devices
+    oven = devices.device_for_signature("sig-oven")
+    toaster = devices.device_for_signature("sig-toaster")
+    before = _store_snapshot(hass_storage)
+
+    ws = await hass_ws_client(hass)
+    answer = await _ws(
+        ws,
+        {
+            "id": 1,
+            "type": "powerguesser/devices/merge/start",
+            "uuid": oven,
+            "expect_v": devices.record(oven)["active_v"],
+            "sources": [
+                {
+                    "signature_id": f"device_{toaster}",
+                    "expect": "0" * review_actions.TOKEN_LEN,
+                }
+            ],
+        },
+    )
+
+    assert answer["success"] is False, answer
+    assert answer["error"]["code"] == "invalid_request"
+    assert devices.pending_merge(oven) is None
+    assert devices.record(toaster)["status"] == "confirmed"
+    assert _store_snapshot(hass_storage) == before

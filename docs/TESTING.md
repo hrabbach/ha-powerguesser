@@ -54,7 +54,7 @@ The suite (about 190 test files) is split into three directories by concern:
     intervals, LLM wire format, phases, prefs model, reader, self-check, settle logic,
     traces, the bootstrap rows and the no-HA-imports guard.
 - **`tests/ha/`** — real Home Assistant flows through `pytest-homeassistant`:
-  config/options flows, consent, buffer writing and maintenance, learning schedule,
+  the config flow, the Configure pointer screen, consent, buffer writing and maintenance, learning schedule,
   caps and gates, device detection/drift/merge/proposals/sensors/lifecycle,
   validation service, diagnostics, repairs issues, LLM client and replay, plug
   capture, back-fill, the Share (upload) feature, dismissals, the review flow, the
@@ -70,8 +70,8 @@ The suite (about 190 test files) is split into three directories by concern:
 
 `tests/fixtures/` holds shared data: a reference day CSV, preference variants,
 the consent-text lock, learning fixtures (`synth.py`, `fake_llm.py`), LLM cassettes
-(`client.json`, `litellm.json`, `probe.json`), trace/program generators, the panel
-format golden file (`panel/golden.json`), and `upgrade/<tag>/` stored-data fixtures
+(`client.json`, `litellm.json`, `probe.json`), trace/program generators, the fixed
+format fixture of the panel's formatters (`panel/golden.json`), and `upgrade/<tag>/` stored-data fixtures
 written by earlier released versions (see `tests/fixtures/upgrade/README.md` for how
 they are regenerated).
 
@@ -85,8 +85,8 @@ they are regenerated).
   `tests/fixtures/consent_text_lock.json`.
 - `tests/ha/test_upgrade_fixtures.py` — loads data written by earlier releases and
   proves candidates, devices, energy totals and captures survive.
-- `tests/ha/test_panel_parity.py` — panel mutations and the options flow produce the
-  same stored result on the same seeded store.
+- `tests/ha/test_panel_parity.py` — the panel's review and proposal commands write
+  exactly the pinned stored result on the same seeded store.
 
 ### Panel tests (Python side)
 
@@ -105,9 +105,8 @@ they are regenerated).
 - `tests/ha/test_panel_devices.py` — the `powerguesser/devices/*` commands: the
   validated-vs-split figure rules, drift "insufficient evidence", the four report
   states, and that no entity id leaks into a payload.
-- `tests/ha/test_panel_api.py`, `test_panel_registration.py` and
-  `test_panel_format_golden.py` — the command surface, panel registration, and the
-  display-formatter golden file shared with the frontend tests.
+- `tests/ha/test_panel_api.py` and `test_panel_registration.py` — the command surface
+  and the panel registration.
 
 ## Frontend suites
 
@@ -130,8 +129,8 @@ The review panel's frontend (`frontend/`) has its own toolchain, separate from p
   - `network.test.ts` fails on any external call in `frontend/src` or the committed
     bundle.
   - `format.test.ts` pins the display formatters against
-    `tests/fixtures/panel/golden.json`, generated and re-checked by
-    `tests/ha/test_panel_format_golden.py` from the real Python formatters.
+    `tests/fixtures/panel/golden.json`, a fixed fixture: no Python formatter
+    generates or re-checks it any more.
 
 The committed bundle is a build artefact; see "Panel frontend" in DEVELOPMENT.md for the
 build command and the drift rule.

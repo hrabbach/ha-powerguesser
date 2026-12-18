@@ -160,8 +160,8 @@ Guided capture teaches PowerGuesser one real device run without waiting for a le
 reachable from the dashboard (a `sensor.powerguesser_capture_status` enum sensor, the
 `button.powerguesser_start_capture` / `button.powerguesser_stop_capture` buttons, the
 `select.powerguesser_capture_target` select and the `text.powerguesser_capture_label` text — all
-reading one `CaptureManager` through a dispatcher signal), from the options-flow **Capture** menu,
-from the panel's Capture tab, and from the seven admin services below. When a capture reaches a
+reading one `CaptureManager` through a dispatcher signal), from the panel's Capture tab, and from
+the seven admin services below. When a capture reaches a
 terminal state, `CaptureManager` fires one `powerguesser` event with `type: capture_finished` (ids
 and numbers only; the capture label never travels on the bus — an automation reads it through
 `capture_list`).
@@ -227,7 +227,8 @@ the capture's own tolerance box and the learned boxes, returning a top-k list an
 (engine/capture/earlier_runs.py) replays the captured signature over a bounded lookback ending at
 the rise and returns `{n, basis}`. Both are advisory only, isolated per computation, and never
 strand or fail the capture. The result is stored on the record (`result.similar`, `earlier_runs`)
-and shown in `capture_list`, the status sensor, the options flow and Review before Confirm.
+returned by `capture_list`, carried by the status sensor's `last_result` and shown on the panel's
+Capture tab for the newest capture.
 
 Captures also reach the learning request as labelled **examples**. One HA-side builder,
 `LearningSupervisor._round1_request`, is the single caller of `prompts.build_request` for the
@@ -340,10 +341,10 @@ never serves, lists or deletes stored bundles over the network.
 | `ShareManager` / `ExportView` | `custom_components/powerguesser/share.py` | Profile bundle build orchestration (name-free job, `bundle` worker stage, retention) and the authenticated download view. |
 | bundle builder and schema | `custom_components/powerguesser/engine/export/` | HA-free allow-list builder (`build_bundle`, `canonical`, `pack`) and the frozen schema v1 spec with its validator and JSON Schema (`to_json_schema`, `validate_bundle`). |
 | `ShareUploadManager` / `ShareUploadStore` | `custom_components/powerguesser/share_upload.py` | The optional profile upload: its own consent Store bound to endpoint origin, schema version, consent-text version and power-window scope, the random sharing ID, the weekly schedule and status, and the single outbound POST. Consent is re-checked immediately before the POST; any drift pauses uploads until the user consents again. |
-| `review_actions` | `custom_components/powerguesser/review_actions.py` | Shared review backend for the options flow and the panel, including the expect-token stale-candidate guard: confirm / rename / dismiss / merge for candidates and devices with typed errors, plus `evidence_view` and `evidence_text`. |
+| `review_actions` | `custom_components/powerguesser/review_actions.py` | Shared review backend of the panel's commands, including the expect-token stale-candidate guard: confirm / rename / dismiss / merge for candidates and devices with typed errors, plus `evidence_view` (the evidence value and its state). |
 | `panel_api` | `custom_components/powerguesser/panel_api.py` | The panel's admin-gated websocket commands (`powerguesser/*`) across every family — `review/*` (list, candidate, confirm, rename, dismiss, merge), `occurrence/*`, `traces`, `compare`, `capture/*` (state, start, stop, cancel, trace, delete, reassign, residual, preview, create), `devices/*` (list, detail, proposal, merge, report), `backfill/*`, `share/*`, `learning/*` (state, start, cancel, history) and `validation/run` — plus panel registration, the single-file static bundle route and the content-hash cache busting. |
 | `panel_views` | `custom_components/powerguesser/panel_views.py` | Pure payload shapers for the panel: `evidence_payload`, `candidate_row`, `compare_side`/`compare_diff`, `device_row`/`device_detail`, `report_view`, `capture_view`/`preview_view`, `learning_state_view` and `learning_history_view`. They build new dicts from fixed key lists, so no entity id, channel number or signature id leaks, and every figure is null (never a coerced 0) when it is not a measured value. |
-| Panel frontend | `frontend/` (Lit source) → `custom_components/powerguesser/panel/powerguesser-panel.js` (committed bundle) | The panel UI: a Review / Capture / Devices / Share / Training tab strip over `pg-*` Lit elements — power-trace tiles and overlay, the weekday-by-hour heatmap, the median-trace compare view, the residual chart with the armed window selection, the capture preview/Create flow, the devices/validation/drift views, the back-fill card and dialogs, the Share tab (preview, categories, consent, upload) and the Training tab (start, live stage and tokens, cancel, last run, the 20-run history and validation) — with the `--pg-*` theme tokens, the en/de string tables and the display formatters that mirror the options flow. See [PANEL.md](PANEL.md). |
+| Panel frontend | `frontend/` (Lit source) → `custom_components/powerguesser/panel/powerguesser-panel.js` (committed bundle) | The panel UI: a Review / Capture / Devices / Share / Training tab strip over `pg-*` Lit elements — power-trace tiles and overlay, the weekday-by-hour heatmap, the median-trace compare view, the residual chart with the armed window selection, the capture preview/Create flow, the devices/validation/drift views, the back-fill card and dialogs, the Share tab (preview, categories, consent, upload) and the Training tab (start, live stage and tokens, cancel, last run, the 20-run history and validation) — with the `--pg-*` theme tokens, the en/de string tables and the display formatters (`format.ts`, pinned by the fixed fixture `tests/fixtures/panel/golden.json`). See [PANEL.md](PANEL.md). |
 | `build_evidence` / evidence statistics | `custom_components/powerguesser/engine/learning/evidence.py` | HA-free per-candidate evidence: recent occurrences, rhythm, power/energy profile, heuristic hints and, at `EVIDENCE_VERSION` 2, the `heat` block (7 x 24 wall-clock run counts in the HA time zone, bucketed by `zoneinfo`, `None` without a usable zone — never a UTC fallback). Pure, so the flow, the worker stage and the panel reuse it. |
 | `CaptureManager` | `custom_components/powerguesser/capture.py` | Guided-capture Store (`powerguesser.captures`), the seven admin services, read-time preview candidates, capture priors and anchors for reconciliation, and the orphan Repairs issue. The drawn-window flow shares one read-only `_snap_job` between the dry-run preview (`async_preview_window`, which writes nothing) and the commit (`async_capture_window` with the `expect` re-snap guard: a differing authoritative re-snap raises `CaptureResnapped` before the first write). |
 | `engine/trace.py` | `custom_components/powerguesser/engine/trace.py` | HA-free trace/residual reads: `minmax_buckets` (min/max pairs in time order, so a one-sample spike survives and an all-missing bucket is a gap), `run_window`, `read_trace`/`read_run` (one occurrence through the learner's residual), `align_stats` (per-sample median/p10/p90 across rise-aligned runs for the compare view) and `read_residual` (the day-chunked min/max residual for the chart, equal to one unchunked read). |
@@ -356,7 +357,7 @@ never serves, lists or deletes stored bundles over the network.
 ```text
 custom_components/powerguesser/        Home Assistant integration package
 ├── __init__.py                        Setup/unload, admin services (learn, preview_learning_payload, run_validation, capture_window/start/stop/cancel/list/delete/reassign, backfill_device)
-├── config_flow.py                     Config/options flow and device subentries
+├── config_flow.py                     Config flow, the Configure pointer screen and device subentries
 ├── panel_api.py                       Panel websocket commands, registration, static bundle route
 ├── panel/powerguesser-panel.js        The committed review-panel bundle (built from frontend/)
 ├── hub.py, buffer_writer.py           Runtime coordinator and buffer write path

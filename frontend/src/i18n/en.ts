@@ -609,7 +609,7 @@ export const en = {
   "prop.validation_note":
     "Validation against real plug measurements belongs to the active version and is not changed by this proposal.",
   "prop.reversible":
-    'The previous version is kept. Restore it in the device options under "Restore an earlier parameter version".',
+    "The previous version is kept. Restore it with \u201cRoll back\u2026\u201d in the device's parameter versions.",
   "prop.discard_hint":
     "Discarding keeps the active version. A later learning run or capture can propose again.",
   "prop.accept": "Accept update",
@@ -731,6 +731,49 @@ export const en = {
     "This merge can no longer be undone because the device changed. Reload the device to see its current state.",
   "banner.mrg_undo_blocked":
     "Newer versions exist; roll back those first, then undo the merge.",
+
+  // --- Phase 22: device versions, roll back, rename (SET-08/09, S79/S80; D-17,
+  // D-18, D-22, D-27) ------------------------------------------------------
+
+  "dev.versions.heading": "Parameter versions",
+  "dev.versions.lead":
+    "Each accepted update or merge is stored as a version. Rolling back restores an earlier version; the device keeps its sensors, entity IDs and energy total.",
+  "dev.versions.col.version": "Version",
+  "dev.versions.col.source": "Source",
+  "dev.versions.col.accepted": "Accepted",
+  "dev.versions.col.state": "State",
+  "dev.versions.source.confirm": "Confirmed",
+  "dev.versions.source.proposal": "Update",
+  "dev.versions.source.capture": "Capture",
+  "dev.versions.source.merge": "Merge",
+  "dev.versions.source.learning": "Learning run",
+  "dev.versions.source.other": "Other",
+  "dev.versions.state.active": "Active",
+  "dev.versions.state.merge_undone": "Merge undone",
+  "dev.versions.row": "Version {v}",
+  "dev.versions.rollback": "Roll back\u2026",
+  "dev.versions.rollback_aria": "Roll back to version {v}",
+  "dev.versions.rollback_aria_active": "Version {v} is the active version",
+  "dev.versions.rollback_aria_merge_undone":
+    "Version {v} is an undone merge and cannot be restored",
+  "dev.versions.only_one":
+    "Only one version exists, so there is nothing to roll back to.",
+  "dev.versions.stale":
+    "The versions changed elsewhere, so nothing was rolled back. Reload the device, then try again.",
+  "dev.rollback.title": "Roll back to version {v}?",
+  "dev.rollback.body":
+    "The device keeps its sensors, entity IDs and energy total. Only the detection parameters change to those of version {v}.",
+  "dev.rollback.merge_note":
+    "This also undoes an accepted merge and returns its candidates to Review.",
+  "dev.rollback.keep": "Keep current version",
+  "dev.rollback.cta": "Roll back",
+  "dev.rollback.pending": "Rolling back\u2026",
+  "dev.toast.rolled_back": "Rolled back to version {v}.",
+  "dev.rename.open": "Rename\u2026",
+  "dev.rename.title": "Rename device",
+  "dev.rename.stale":
+    "This device changed elsewhere, so it was not renamed. Reload the device, then try again.",
+  "dev.toast.renamed": "Device renamed.",
 
   "mrg.out.title": "Merge into \u201C{device}\u201D not applied",
   "mrg.out.title_noname": "Merge not applied",
@@ -1188,9 +1231,9 @@ export const en = {
   "training.cancel.pending": "Cancelling…",
   "training.reason.busy": "Wait until the other job has finished.",
   "training.refused.no_endpoint":
-    "No LLM endpoint is set up, so nothing was started. Add an endpoint first.",
+    "No LLM endpoint is set up, so nothing was started. Set one up in the LLM endpoint card below.",
   "training.refused.no_consent":
-    "Sending data to the LLM endpoint has not been confirmed yet, so nothing was started. Confirm the data-sharing notice first.",
+    "Sending data to the LLM endpoint has not been confirmed yet, so nothing was started. Grant consent in the LLM endpoint card below.",
   "training.refused.insufficient_data.one":
     "There is not enough history yet. About {n} more day of data is needed.",
   "training.refused.insufficient_data.other":
@@ -1198,11 +1241,12 @@ export const en = {
   "training.refused.already_running":
     "Another job is running, so nothing was started. Try again when it has finished.",
   "training.refused.cap_reached":
-    "The monthly token or cost limit is already reached, so nothing was started. The limits reset at the start of next month, or you can raise them in Configure.",
+    "The monthly token or cost limit is already reached, so nothing was started. The limits reset at the start of next month, or you can raise them in the limits card below.",
   "training.refused.unknown":
     "The run could not be started ({code}). Nothing was changed.",
-  "training.action.configure": "Open Configure",
-  "training.action.repairs": "Open Repairs",
+  "training.action.llm": "Open LLM settings",
+  "training.action.consent": "Review and grant consent",
+  "training.action.budget": "Open limits",
   "training.busy.backfill":
     "Back-fill is running. Start is available when it has finished.",
   "training.busy.bundle":
@@ -1233,7 +1277,7 @@ export const en = {
   "training.last.candidates": "Candidates found",
   "training.last.note.failed": "The Home Assistant log has details.",
   "training.last.note.capped":
-    "A token or cost limit stopped this run. Limits can be raised in Configure.",
+    "A token or cost limit stopped this run. Limits can be raised in the limits card below.",
   "training.last.note.cancelled":
     "You cancelled this run. Requests already sent are counted as an estimate.",
   "training.last.note.interrupted":
@@ -1284,6 +1328,289 @@ export const en = {
   "training.error.heading": "Training could not be loaded",
   "training.forbidden.body":
     "Only administrators can start or follow training runs.",
+
+  // Phase 22 (Plan 22-04): the shared settings kit and the Learning options card
+  // (SET-03, SET-06; D-08, D-11..D-14, D-16; UI-SPEC S70, S71, S76).
+  "settings.heading": "Settings",
+  "settings.error.heading": "Settings could not be loaded",
+  "settings.discard": "Discard changes",
+  "settings.save.pending": "Saving\u2026",
+  "settings.stale":
+    "Another session changed these settings, so nothing was saved. Your entries stay on screen until you reload this section.",
+  "settings.stale.action": "Reload section",
+  "settings.stale_key":
+    "The API key field was cleared. Enter the key again after reloading.",
+  "settings.refused.invalid_request":
+    "These values could not be saved. Check the fields and try again.",
+  "settings.refused.unknown":
+    "Saving failed ({code}). Nothing was changed. Try again; if it keeps failing, check the Home Assistant log.",
+  "settings.toast.options_saved": "Options saved.",
+  "settings.options.heading": "Learning options",
+  "settings.options.names": "Include device names in the prompt",
+  "settings.options.names.desc":
+    "Names and areas of metered plugs and your capture labels are sent to the endpoint to improve candidate labels.",
+  "settings.options.guard": "Truncation guard",
+  "settings.options.guard.desc":
+    "Stops the run and notifies you if the endpoint reports implausibly few prompt tokens for the amount of data.",
+  "settings.options.validate": "Validate after each learning run",
+  "settings.options.validate.desc":
+    "Runs the local validation on held-out days after every successful run. It sends nothing to the endpoint.",
+  "settings.options.cta": "Save options",
+
+  // Phase 22 (Plan 22-05): the Token and cost limits card and the shared field
+  // rules (SET-03; D-10, D-13; UI-SPEC S71, S74).
+  "settings.err.number": "Enter a number.",
+  "settings.err.range": "Enter a value from {min} to {max}.",
+  "settings.err.time": "Enter a valid time.",
+  "settings.err.choice": "Choose one of the listed values.",
+  "settings.range": "Allowed: {min} to {max}",
+  "settings.refused.value_out_of_range": "Enter a value inside the allowed range.",
+  "settings.refused.cost_limit_needs_prices":
+    "A monthly cost limit needs both token prices. Set both prices or clear the limit.",
+  "settings.refused.max_tokens_above_run_cap":
+    "The per-call maximum cannot be higher than the output token cap per run. Lower the per-call maximum or raise the run cap.",
+  "settings.toast.budget_saved": "Limits saved.",
+  "settings.budget.heading": "Token and cost limits",
+  "settings.budget.lead":
+    "Limits apply to each learning run and to each calendar month. Reasoning models spend hidden tokens inside the per-call maximum; if a run fails with a cut-off answer, raise it.",
+  "settings.budget.group.run": "Per call and per run",
+  "settings.budget.group.month": "Per month",
+  "settings.budget.group.price": "Prices and cost limit (optional)",
+  "settings.budget.max_call": "Maximum completion tokens per call",
+  "settings.budget.run_in": "Input token cap per run",
+  "settings.budget.run_out": "Output token cap per run",
+  "settings.budget.month_in": "Input token cap per month",
+  "settings.budget.month_out": "Output token cap per month",
+  "settings.budget.price_in": "Input token price per 1 million",
+  "settings.budget.price_out": "Output token price per 1 million",
+  "settings.budget.limit": "Monthly cost limit",
+  "settings.budget.price.hint":
+    "In your own price unit. Leave empty to leave the price unset.",
+  "settings.budget.limit.hint":
+    "Needs both prices. Leave empty for no cost limit.",
+  "settings.budget.cta": "Save limits",
+
+  // Phase 22 (Plan 22-05): the Schedule card (SET-03; D-10; UI-SPEC S75).
+  "settings.schedule.heading": "Schedule",
+  "settings.schedule.lead":
+    "Starts a learning run by itself. The token and cost limits still apply.",
+  "settings.schedule.mode": "Automatic learning",
+  "settings.schedule.off": "Off",
+  "settings.schedule.weekly": "Weekly",
+  "settings.schedule.weekday": "Weekday",
+  "settings.schedule.time": "Time",
+  "settings.schedule.when_hint": "Used when the schedule is weekly.",
+  "settings.schedule.tz_hint":
+    "Used when the schedule is weekly, in the Home Assistant time zone ({tz}).",
+  "settings.schedule.cta": "Save schedule",
+  "settings.toast.schedule_saved": "Schedule saved.",
+
+  // Phase 22 (Plan 22-06): the LLM endpoint card and its probe job (SET-01,
+  // SET-02; D-09, D-10, D-15; UI-SPEC S72).
+  "settings.llm.heading": "LLM endpoint",
+  "settings.llm.lead":
+    "Learning asks an endpoint that speaks the OpenAI API to propose devices. Day-to-day detection stays local. Saving runs a short test with a fixed prompt and sends no household data.",
+  "settings.llm.row.endpoint": "Saved endpoint",
+  "settings.llm.row.tested": "Last successful test",
+  "settings.llm.none": "Not set up",
+  "settings.llm.untested": "Not tested yet",
+  "settings.llm.model_mismatch":
+    "The endpoint answered as {model}, not as the model you set.",
+  "settings.llm.base_url": "Base URL",
+  "settings.llm.base_url.hint":
+    "Ends in /v1, for example host:port/v1. Leave empty to turn learning off.",
+  "settings.llm.model": "Model",
+  "settings.llm.model.hint": "The model id the endpoint expects.",
+  "settings.llm.key": "API key",
+  "settings.llm.key.set": "Key set",
+  "settings.llm.key.not_set": "No key set",
+  "settings.llm.key.hint":
+    "Stored as a secret and never shown again. Leave the field empty to keep the stored key.",
+  "settings.llm.clear_key": "Remove the stored API key",
+  "settings.llm.clear_key.hint": "A key typed above is still used.",
+  "settings.llm.cta": "Save and test",
+  "settings.llm.pending": "Testing\u2026",
+  "settings.llm.testing":
+    "Testing the endpoint. This can take a few minutes.",
+  "settings.toast.llm_saved": "Endpoint saved and tested.",
+
+  // Phase 22 (Plan 22-06, Task 2): the remove-endpoint state and the typed
+  // failures (D-15, D-25; UI-SPEC S72).
+  "settings.llm.cta_remove": "Remove endpoint",
+  "settings.llm.pending_remove": "Removing\u2026",
+  "settings.llm.remove_notice":
+    "Saving with an empty address removes the endpoint, the model and the stored API key, and with them the consent given for this endpoint.",
+  "settings.llm.retype_key":
+    "The API key field was cleared for safety. Enter the key again before testing again.",
+  "settings.toast.llm_removed": "Endpoint removed.",
+  "settings.refused.invalid_url":
+    "Enter an http or https address without user name, password, query or fragment.",
+  "settings.refused.model_required": "Enter the model id.",
+  "settings.refused.invalid_auth":
+    "The endpoint rejected the API key. Nothing was saved. Enter a valid key and test again.",
+  "settings.refused.cannot_connect":
+    "The endpoint could not be reached. Nothing was saved. Check the address and that the endpoint is running, then try again.",
+  "settings.refused.model_unusable":
+    "The model did not return valid structured output with any supported method. Nothing was saved. Check the model id or choose a model that supports structured output, then test again.",
+  "settings.refused.already_running":
+    "A test of these endpoint settings is already running. Wait for it to finish, then try again.",
+  "settings.llm.job_conflict":
+    "The endpoint settings were changed elsewhere while the test ran, so nothing was saved. Your entries stay on screen until you reload this section.",
+  "settings.llm.consent_again_origin":
+    "A different scheme, host or port asks for your consent again before the next learning run.",
+
+  // Phase 22 (Plan 22-08): the consent block, the two consent-coupled notices
+  // and the retargeted no_consent action (SET-06; D-01, D-16; UI-SPEC S73, S81).
+  "settings.toast.consent_granted": "Consent granted.",
+  "settings.options.consent_again":
+    "Saving this asks for your consent again before the next learning run.",
+  "settings.consent.heading": "Consent to send data",
+  "settings.consent.none":
+    "Set up and test an endpoint first. Consent is asked for the endpoint you save.",
+  "settings.consent.chip.needed": "Not granted",
+  "settings.consent.chip.granted": "Granted",
+  "settings.consent.lead":
+    "Learning sends summaries of your household power data to this endpoint:",
+  "settings.consent.granted":
+    "Consent is granted for this endpoint and this device-names setting.",
+  "settings.consent.row.endpoint": "Endpoint",
+  "settings.consent.row.location": "Location",
+  "settings.consent.local": "Local network",
+  "settings.consent.remote": "Remote",
+  "settings.consent.row.transport": "Transport",
+  "settings.consent.https": "https",
+  "settings.consent.http": "http, unencrypted",
+  "settings.consent.row.model": "Model",
+  "settings.consent.row.names": "Device names",
+  "settings.consent.names_in": "Included",
+  "settings.consent.names_out": "Not included",
+  "settings.consent.row.size": "First request",
+  "settings.consent.size":
+    "About {bytes} bytes, up to about {tokens} tokens (estimate)",
+  "settings.consent.sent.1":
+    "Statistics per group of similar power steps: step size, duration, hour-of-day and weekday counts, energy share.",
+  "settings.consent.sent.2":
+    "Reference sessions of devices that already have their own power meter.",
+  "settings.consent.sent.3":
+    "For each capture you made: step size, duration, energy, hour of day and weekday. Your capture label only when device names are included.",
+  "settings.consent.sent.4":
+    "In refinement rounds: how well each proposed device explained the training period.",
+  "settings.consent.not_sent":
+    "No raw readings, no timestamps, no entity ids.",
+  "settings.consent.masked":
+    "A learning run may include a masked validation pass: the same kind of summaries, used only to measure accuracy on this installation.",
+  "settings.consent.provider":
+    "The provider may keep requests according to its own terms.",
+  "settings.consent.ask_again":
+    "Changing the endpoint scheme, host or port, or the device-names setting, asks again.",
+  "settings.consent.grant": "Grant consent",
+  "settings.consent.pending": "Granting\u2026",
+  "settings.consent.dirty_reason":
+    "Save or discard your changes to the endpoint first, so the consent matches the saved endpoint.",
+  "settings.consent.refused.endpoint_changed":
+    "The endpoint or the device-names setting changed. The details above are updated; check them and grant again.",
+  // `endpoint_changed` is a closed settings code (panel_api.SETTINGS_CODES and
+  // lib/api.ts KNOWN_SETTINGS_CODES), so `settingsRefusalView` maps it to
+  // `settings.refused.<code>`; the entry below closes that mapping (IN-01).
+  "settings.refused.endpoint_changed":
+    "The endpoint or the device-names setting changed. The details above are updated; check them and grant again.",
+
+  // Phase 22 (Plan 22-09): the Phase power card and the shared choice list
+  // (SET-04; D-10, D-24; UI-SPEC S77).
+  "settings.choices.truncated":
+    "The list is cut off; not every sensor is shown. To use another one, choose Other sensor and enter its entity ID.",
+  "settings.choices.other": "Other sensor (enter its entity ID)",
+  "settings.choices.entity_id": "Entity ID",
+  "settings.choices.entity_id.hint":
+    "The entity ID of a power sensor that is not in the list.",
+  "settings.err.entity_id": "Enter an entity ID.",
+  "settings.refused.not_power_sensor":
+    "This is not a power sensor. Enter the entity ID of a sensor with the device class power, or choose one from the list.",
+  "settings.refused.duplicate_phase":
+    "The same sensor is mapped to more than one phase. Choose a different sensor for each phase, or set the extra ones to Not mapped.",
+  "settings.refused.phase_self_reference":
+    "PowerGuesser's own sensors cannot be used as phase power. Choose a sensor that measures a grid phase instead.",
+  "settings.refused.phase_is_source":
+    "This sensor is already an Energy dashboard source or metered device. Choose a sensor that measures a single grid phase instead.",
+  "settings.phases.heading": "Phase power",
+  "settings.phases.lead":
+    "If your meter reports active power for single grid phases, map one to three of them to record per-phase data. Total power stays the basis for gross and remainder power either way.",
+  "settings.phases.l1": "Phase L1 power",
+  "settings.phases.l2": "Phase L2 power",
+  "settings.phases.l3": "Phase L3 power",
+  "settings.phases.none": "Not mapped",
+  "settings.phases.not_in_list": "{id} (not in the list)",
+  "settings.phases.list_hint": "Only power sensors are listed.",
+  "settings.phases.grid_sensors":
+    "Power sensors on your grid meter's device: {sensors}",
+  "settings.phases.grid_sensors_none":
+    "Power sensors on your grid meter's device: none found",
+  "settings.phases.invert": "Invert phase sign",
+  "settings.phases.invert.desc":
+    "Turn on when the phase sensors report the opposite sign of grid power.",
+  "settings.phases.check.title": "Phase check",
+  "settings.phases.check.ok":
+    "The mapped phases add up to {phase} W; grid power reads {grid} W.",
+  "settings.phases.check.inverted":
+    "The mapped phases add up to {phase} W while grid power reads {grid} W. This looks like the opposite sign; consider turning on Invert phase sign.",
+  "settings.phases.check.mismatch":
+    "The mapped phases add up to {phase} W while grid power reads {grid} W. A mismatch is expected right after a load change or when only some phases are mapped. You can save either way.",
+  "settings.phases.check.skipped":
+    "No comparison yet. It needs at least one mapped phase and a current grid reading.",
+  "settings.phases.check.checking": "Checking\u2026",
+  "settings.phases.check.error":
+    "The check could not be run ({code}). You can still save.",
+  "settings.phases.check.again": "Check again",
+  "settings.phases.clear_notice":
+    "Saving with no phase mapped removes the phase mapping and the invert setting.",
+  "settings.phases.cta": "Save phases",
+  "settings.toast.phases_saved": "Phase mapping saved.",
+
+  // Phase 22 (Plan 22-10): the Plug sessions card (SET-05; D-10, D-23, D-24; UI-SPEC S78).
+  "settings.sessions.heading": "Plug sessions",
+  "settings.sessions.lead":
+    "A plug session uses the power sensor of a smart plug as a reference measurement for one candidate or device.",
+  "settings.sessions.active.heading": "Running sessions",
+  "settings.sessions.active.empty": "No session is running.",
+  "settings.sessions.started": "Started {when}",
+  "settings.sessions.ends": "Planned end {when}",
+  "settings.sessions.target_gone": "A target that no longer exists",
+  "settings.sessions.start.heading": "Start a session",
+  "settings.sessions.plug": "Plug power sensor",
+  "settings.sessions.target": "Measured for",
+  "settings.sessions.group.candidates": "Candidates",
+  "settings.sessions.group.devices": "Confirmed devices",
+  "settings.sessions.pick": "Choose\u2026",
+  "settings.sessions.end_at": "Planned end (optional)",
+  "settings.sessions.end.hint":
+    "Date and time in the Home Assistant time zone ({tz}). Leave empty to end the session by hand.",
+  "settings.sessions.cta": "Start session",
+  "settings.sessions.cta.pending": "Starting\u2026",
+  "settings.sessions.reason_pick": "Choose a plug sensor and a target first.",
+  "settings.toast.session_started": "Session started.",
+  "settings.refused.plug_self_reference":
+    "PowerGuesser's own sensors cannot be used as a plug. Choose the power sensor of a smart plug instead.",
+  "settings.refused.plug_is_source":
+    "This sensor is already an Energy dashboard source or metered device, so it would be subtracted twice. Choose the power sensor of a different plug.",
+  "settings.refused.plug_in_session":
+    "This plug is already used by a running session. End that session first.",
+  "settings.refused.target_gone": "That no longer targets anything. Choose again.",
+  "settings.refused.end_date_past":
+    "The planned end must be in the future. Choose a later date and time, or leave it empty.",
+  "settings.sessions.end": "End session",
+  "settings.sessions.end.pending": "Ending\u2026",
+  "settings.sessions.end_aria": "End the session for {target}",
+  "settings.sessions.history.heading": "Earlier sessions",
+  "settings.sessions.history.empty": "No earlier sessions.",
+  "settings.sessions.range": "{start} to {end}",
+  "settings.sessions.truncated": "Only the most recent sessions are shown.",
+  "settings.sessions.reason.user": "Ended by you",
+  "settings.sessions.reason.end_date": "Planned end reached",
+  "settings.sessions.reason.plug_metered": "Plug became a power source",
+  "settings.sessions.reason.other": "Ended",
+  "settings.sessions.end_gone":
+    "This session had already ended, so the list was reloaded.",
+  "settings.toast.session_ended": "Session ended.",
 } as const;
 
 export type StringKey = keyof typeof en;

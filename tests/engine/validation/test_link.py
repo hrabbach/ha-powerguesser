@@ -101,11 +101,17 @@ def test_assign_links_unlinked_in_input_order() -> None:
     assert unlinked == ["sensor.plug_z", "sensor.plug_a"]
 
 
-def _extract_job(buf_path: Path, stage_dir: Path, day_bounds: list[int], days: int) -> dict:
+def _extract_job(
+    buf_path: Path,
+    stage_dir: Path,
+    day_bounds: list[int],
+    days: int,
+    grid_s: int = 30,
+) -> dict:
     return {
         "buffer_path": str(buf_path),
         "stage_dir": str(stage_dir),
-        "grid_s": 30,
+        "grid_s": grid_s,
         "day_bounds_ms": day_bounds,
         "first_weekday": datetime.fromtimestamp(day_bounds[0] / 1000.0, tz=timezone.utc).weekday(),
         "holdout_days": 0,
@@ -182,6 +188,89 @@ def test_shadow_extract_and_link_on_synth_buffer(tmp_path: Path) -> None:
     assert plugs[ENTITY_KETTLE]["train_mean_w"] > 0.0
     # train_cutoff_ms is the start of the first holdout day (D-11/D-18).
     assert link_dict["train_cutoff_ms"] == day_bounds[first_holdout]
+
+
+# The 11th bound of a 35-day window (0-based index 10) is the first one a DST
+# shift moves, so exactly one day of the window is longer than 24 h (D-21).
+_DAY_SHIFT_FROM = 10
+
+
+def _day_bounds_with_one_long_day(end_ms: int, days: int, shift_ms: int) -> list[int]:
+    """UTC-midnight bounds where one day is shift_ms longer than 24 h.
+
+    Shifting every bound from the 11th on leaves the first ten days 24 h long,
+    makes the next one longer by shift_ms and moves the window's end: the shape
+    a DST fall-back day gives a 35-day window on a fixed grid (D-21).
+    """
+    bounds = utc_day_bounds(end_ms, days)
+    if shift_ms:
+        for i in range(_DAY_SHIFT_FROM, len(bounds)):
+            bounds[i] += shift_ms
+    return bounds
+
+
+@pytest.mark.parametrize("grid_s", [30, 32])
+@pytest.mark.parametrize("day_shift_ms", [0, 3_600_000])
+def test_shadow_link_links_the_kettle_on_a_non_multiple_window(
+    tmp_path: Path, grid_s: int, day_shift_ms: int
+) -> None:
+    """A window that is no whole number of grid steps still links the plug (D-21).
+
+    shadow_link sized its train-day mask with a round-to-nearest expression while
+    the reader sizes every series with ``ceil``. One 25 h day in a 35-day window
+    at a 32 s grid is 94612.5 steps, so the plug array held 94613 samples while
+    the mask held 94612 and ``p[allowed]`` raised IndexError ("boolean index did
+    not match indexed array along axis 0"). Mask and arrays now share one ceil
+    rule, so every combination here links the kettle exactly as the whole-day,
+    30 s control does.
+    """
+    buf_path = tmp_path / "buf.sqlite"
+    stage_dir = tmp_path / "stage"
+    day_bounds = _day_bounds_with_one_long_day(_END_MS, 35, day_shift_ms)
+    data = build_buffer(buf_path, SynthSpec(days=35, kettle_plug=True), _END_MS)
+    kettle_channel = data.channel_ids[ENTITY_KETTLE]
+
+    res = run_stage(
+        "extract", _extract_job(buf_path, stage_dir, day_bounds, 35, grid_s)
+    )
+    assert stage_outputs("extract", res)["insufficient_data"] is False
+
+    digest = json.loads((stage_dir / "digest.json").read_text(encoding="utf-8"))
+    proposal = kettle_proposal(digest)
+    (stage_dir / "proposal_1.json").write_text(json.dumps(proposal), encoding="utf-8")
+    compile_job = {
+        "stage_dir": str(stage_dir),
+        "episodes_path": str(stage_dir / "episodes.npz"),
+        "proposal_path": str(stage_dir / "proposal_1.json"),
+        "run_id": f"r-shadow-{grid_s}-{day_shift_ms}",
+        "round": 1,
+        "model": "golden-model",
+        "incumbent": None,
+        "validated": True,
+        "prior": [],
+        "owned": [],
+        "decisions": {},
+    }
+    compile_res = run_stage("compile_score", compile_job)
+
+    link_job = {
+        "buffer_path": str(buf_path),
+        "stage_dir": str(stage_dir),
+        "library_path": compile_res["library"],
+        "masked_channels": [{"channel": kettle_channel, "entity_id": ENTITY_KETTLE}],
+        "grid_s": grid_s,
+        "day_bounds_ms": day_bounds,
+    }
+    link_res = run_stage("shadow_link", link_job)
+    assert link_res["n_links"] == 1
+    assert link_res["n_not_discovered"] == 0
+
+    link_dict = json.loads((stage_dir / "shadow_link.json").read_text(encoding="utf-8"))
+    (link,) = link_dict["links"]
+    assert link["entity_id"] == ENTITY_KETTLE
+    assert link["channel"] == kettle_channel
+    assert link["overlap"] >= LINK_MIN_OVERLAP
+    assert link_dict["not_discovered"] == []
 
 
 def test_shadow_extract_flags_insufficient_days(tmp_path: Path) -> None:

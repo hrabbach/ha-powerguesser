@@ -16,311 +16,13 @@
     }
   },
   "options": {
-    "step": {
-      "init": {
-        "title": "PowerGuesser options",
-        "menu_options": {
-          "phases": "Per-phase power (L1/L2/L3)",
-          "llm_endpoint": "LLM endpoint",
-          "learning": "Learning",
-          "review": "Review candidates",
-          "plug_sessions": "Plug sessions",
-          "capture": "Capture a device run",
-          "share": "Profile sharing"
-        }
-      },
-      "plug_sessions": {
-        "title": "Plug sessions",
-        "menu_options": {
-          "session_start": "Start a plug session",
-          "session_end": "End a plug session",
-          "session_list": "List plug sessions"
-        }
-      },
-      "session_start": {
-        "title": "Start a plug session",
-        "description": "Move a smart plug onto the device you want to teach. While the session is active, a candidate target's plug reading is subtracted from the remainder; a confirmed device's own sensors and validation keep running and the plug is recorded for the session window.\n\nThe session stays open until you end it, or automatically on the end date you set. Earlier sessions are never changed when the plug moves on.",
-        "data": {
-          "plug": "Smart plug power sensor",
-          "target": "Target",
-          "end_date": "End date (optional)"
-        },
-        "data_description": {
-          "plug": "Any power sensor that is not already an Energy dashboard source or metered device.",
-          "target": "A candidate from the last learning run, or a confirmed device.",
-          "end_date": "The session ends automatically at this date and time. Leave empty to end it by hand."
-        }
-      },
-      "session_list": {
-        "title": "Plug sessions",
-        "description": "{sessions}"
-      },
-      "session_end": {
-        "title": "End a plug session",
-        "description": "Ending the session stops subtracting its plug from the remainder and closes the recorded window. Its earlier data stays in the buffer.",
-        "data": {
-          "session": "Plug session"
-        }
-      },
-      "capture": {
-        "title": "Capture",
-        "description": "{status}",
-        "menu_options": {
-          "capture_start": "Start a live capture",
-          "capture_stop": "Stop the live capture",
-          "capture_retro": "Capture a past run",
-          "capture_recent": "Recent captures"
-        }
-      },
-      "capture_start": {
-        "title": "Start a live capture",
-        "description": "Start recording a run that is happening now: press Start, then let the device run. Stop the capture when the run has finished — the result appears in about 2-3 minutes and the menu never waits.\n\nA new device needs a name. A candidate or confirmed device is picked by its entry, so there is no name ambiguity.",
-        "data": {
-          "target": "What this capture teaches",
-          "name": "New device name"
-        },
-        "data_description": {
-          "target": "A new device (name it below) or an existing candidate or confirmed device.",
-          "name": "Required for a new device; leave empty when teaching an existing candidate or device."
-        }
-      },
-      "capture_recent": {
-        "title": "Recent captures",
-        "description": "{captures}"
-      },
-      "capture_retro": {
-        "title": "Capture a past run",
-        "description": "Capture a run that has already happened: give the local start and end of the window and the run is snapped to its real rise and fall edges. If the window is outside the buffered history, crosses a gap or is too short, the exact reason is shown and nothing is stored.\n\nTimes are read in the Home Assistant time zone.",
-        "data": {
-          "start": "Start",
-          "end": "End",
-          "target": "What this capture teaches",
-          "name": "New device name"
-        },
-        "data_description": {
-          "start": "The local time the run began.",
-          "end": "The local time the run ended.",
-          "target": "A new device (name it below) or an existing candidate or confirmed device.",
-          "name": "Required for a new device; leave empty when teaching an existing candidate or device."
-        }
-      },
-      "review": {
-        "title": "Review device candidates",
-        "description": "Candidates from the last learning run, ranked by the share of unexplained energy they explain. The figures are local consistency checks on training and validation days; measured accuracy against real plug readings comes in a later version. Pick a candidate, then close the dialog when you are done.{captures_notice}",
-        "data": {
-          "candidate": "Candidate"
-        }
-      },
-      "candidate": {
-        "title": "Candidate",
-        "description": "{candidate}\n\n{evidence}",
-        "menu_options": {
-          "confirm": "Confirm as device",
-          "rename": "Name it",
-          "merge": "Merge other candidates into it",
-          "dismiss": "Dismiss it",
-          "runs": "Dismiss or restore runs"
-        }
-      },
-      "device": {
-        "title": "Confirmed device",
-        "description": "{candidate}\n\n{evidence}{merge_pending}{proposal}",
-        "menu_options": {
-          "accept_update": "Accept the proposed update",
-          "discard_update": "Discard the proposed update",
-          "rollback": "Restore an earlier parameter version",
-          "merge": "Merge candidates or another device into it",
-          "undo_merge": "Undo the last merge",
-          "rename": "Rename it",
-          "runs": "Dismiss or restore runs"
-        }
-      },
-      "rollback": {
-        "title": "Restore parameter version",
-        "description": "{candidate}\n\nThe device keeps its sensors, entity IDs and energy total; only the detection parameters change.{merge_note}",
-        "data": {
-          "version": "Parameter version"
-        }
-      },
-      "confirm": {
-        "title": "Confirm device",
-        "description": "{candidate}{warning}\n\nConfirming creates a device with power and energy sensors that PowerGuesser estimates locally.",
-        "data": {
-          "name": "Device name",
-          "confirm_anyway": "Confirm anyway"
-        }
-      },
-      "rename": {
-        "title": "Name candidate",
-        "description": "{candidate}{first_seen}",
-        "data": {
-          "name": "Name"
-        }
-      },
-      "merge": {
-        "title": "Merge candidates",
-        "description": "The selected candidates are combined into {candidate}. They will no longer be listed, and later learning runs map them to this candidate. The shares and scores shown update at the next learning run.",
-        "data": {
-          "sources": "Candidates to merge into this one"
-        }
-      },
-      "device_merge": {
-        "title": "Merge candidates",
-        "description": "Pick candidates or other confirmed devices to merge into {candidate}.\n\nCandidates: PowerGuesser refits {candidate} with their runs in the background and checks the result on held-out days. Nothing changes now. If the refit passes, it appears as a proposed update you can accept or discard, and the candidates stay hidden from Review until then.\n\nA confirmed device is merged at once, without a proposal: it is retired, its energy sensor keeps its last value and its power sensor becomes unavailable. Delete it under Settings when you no longer need its history.",
-        "data": {
-          "sources": "Candidates or devices to merge into this one"
-        }
-      },
-      "undo_merge": {
-        "title": "Undo merge",
-        "description": "{candidate}\n\nThis restores the parameter version from before the merge, removes the merged names from this device and returns the candidates to Review: {merged}. The device keeps its sensors, entity IDs and energy total. A later merge needs a new proposal."
-      },
-      "runs": {
-        "title": "Runs",
-        "description": "{candidate}\n\nPick a run to dismiss or restore it. Dismissed runs are left out of evidence, refits and LLM examples for every candidate and device. They stay in the buffer, and validation figures do not change.{dismissed_note}",
-        "data": {
-          "run": "Run"
-        },
-        "data_description": {
-          "run": "Runs marked \"dismissed\" can be restored."
-        }
-      },
-      "run_action": {
-        "title": "Run",
-        "menu_options": {
-          "dismiss_run": "Dismiss this run",
-          "restore_run": "Restore this run"
-        }
-      },
-      "dismiss_run_confirm": {
-        "title": "Dismiss plug-labelled capture",
-        "description": "This run is a capture labelled by a smart plug, so it is measured ground truth. Dismissing it leaves it out of learning, refits and LLM examples. It stays in the buffer, and you can restore it.",
-        "data": {
-          "confirm_plug_run": "Dismiss this plug-labelled capture"
-        }
-      },
-      "learning": {
-        "title": "Learning options",
-        "description": "Configure token caps, cost limits, schedule, and data sharing for PowerGuesser device learning.",
-        "data": {
-          "share_entity_names": "Include device names in prompt",
-          "max_tokens_per_call": "Max completion tokens per call",
-          "run_input_tokens": "Per-run input token cap",
-          "run_output_tokens": "Per-run output token cap",
-          "month_input_tokens": "Monthly input token cap",
-          "month_output_tokens": "Monthly output token cap",
-          "price_input_per_1m": "Input token price per 1M (optional)",
-          "price_output_per_1m": "Output token price per 1M (optional)",
-          "month_cost_limit": "Monthly cost limit (optional)",
-          "schedule": "Learning schedule",
-          "schedule_weekday": "Weekday",
-          "schedule_time": "Time",
-          "truncation_guard": "Silent truncation guard",
-          "validate_after_learning": "Validate after each learning run"
-        },
-        "data_description": {
-          "share_entity_names": "When enabled, names and areas of metered plugs and your capture labels are sent to the LLM to improve candidate labels.",
-          "max_tokens_per_call": "Upper limit for one LLM reply. Reasoning models spend hidden reasoning tokens inside this limit; if learning fails with output_truncated, raise it (the default 32000 suits reasoning models).",
-          "schedule": "When to trigger learning automatically.",
-          "truncation_guard": "Abort and notify if the endpoint reports implausibly few prompt tokens for the payload size.",
-          "validate_after_learning": "Runs the local holdout validation after every successful learning run. It sends nothing to the LLM."
-        }
-      },
-      "phases": {
-        "title": "Per-phase power (optional)",
-        "description": "If your energy meter provides active power for individual grid phases (L1, L2, L3), you may map one to three phases here to record and profile per-phase data. Leave a field empty to clear that phase mapping. Gross and remainder power keep using total power either way.\n\nPower sensors on your grid meter's device: {grid_device_sensors}",
-        "data": {
-          "phase_l1": "Phase L1 power",
-          "phase_l2": "Phase L2 power",
-          "phase_l3": "Phase L3 power"
-        }
-      },
-      "llm_endpoint": {
-        "title": "LLM endpoint",
-        "description": "PowerGuesser uses an OpenAI-compatible endpoint only to learn device patterns; day-to-day detection stays local. Enter the base URL (ending in /v1), the API key if the endpoint needs one, and the model id.\n\nSaving runs a short capability test that sends only a fixed test prompt, no household data, and stores which structured-output method the endpoint supports. Leave the base URL empty to disable learning.",
-        "data": {
-          "llm_base_url": "Base URL",
-          "llm_api_key": "API key",
-          "llm_model": "Model",
-          "llm_clear_key": "Remove the stored API key"
-        },
-        "data_description": {
-          "llm_api_key": "Leave empty to keep the stored key. The stored key is kept only while the scheme, host and port stay the same; otherwise enter it again. Most local servers need no key.",
-          "llm_clear_key": "Turn on to save the endpoint without an API key. A key typed above is still used."
-        }
-      },
-      "phase_check": {
-        "title": "Check phase mapping",
-        "description": "The mapped phases add up to {phase_sum} W while grid power reads {grid} W (result: {result}).\n\nThe comparison uses each sensor's latest reading, which can be up to a minute old on slow meters, so a mismatch right after a load change is expected. Re-opening the dialog later gives a fresh comparison. A sum close to the negative of grid power means the phase sensors use the opposite sign and Invert phase sign should be on. Mapping only some phases of a three-phase supply makes a mismatch expected. The mapping can be saved either way.",
-        "data": {
-          "invert_phases": "Invert phase sign"
-        }
-      },
-      "share": {
-        "title": "Profile sharing",
-        "description": "Build, preview and download a shareable profile in the PowerGuesser panel, on the Share tab.",
-        "data": {
-          "share_power_window": "Include the power window in shareable profiles"
-        },
-        "data_description": {
-          "share_power_window": "Off by default. When on, a profile file also contains a window of whole-house and unexplained power as means of at least 5 minutes with relative times. This setting sends nothing. Build, preview and download the file in the PowerGuesser panel, on the Share tab."
-        }
-      }
-    },
-    "progress": {
-      "probe": "Testing the endpoint. Slow local models can take a minute or more."
-    },
-    "error": {
-      "duplicate_phase": "The same sensor is mapped to more than one phase.",
-      "phase_self_reference": "PowerGuesser's own sensors cannot be used as phase power.",
-      "phase_is_source": "This sensor is already an Energy dashboard source or metered device.",
-      "invalid_url": "Enter an http or https URL without user name, password, query or fragment.",
-      "model_required": "Enter the model id.",
-      "invalid_auth": "The endpoint rejected the API key.",
-      "cannot_connect": "The endpoint could not be reached.",
-      "model_unusable": "The model did not return valid structured output with any supported method.",
-      "cost_limit_needs_prices": "Monthly cost limit requires both input and output token prices to be set.",
-      "max_tokens_above_run_cap": "Per-call max tokens cannot exceed the per-run output token cap.",
-      "candidate_gone": "This candidate is no longer available because a learning run replaced it. Pick again.",
-      "target_gone": "That no longer targets anything. Pick again.",
-      "plug_self_reference": "PowerGuesser's own sensors cannot be used as a plug.",
-      "plug_is_source": "This sensor is already an Energy dashboard source or metered device, so it would be subtracted twice.",
-      "plug_in_session": "This plug is already used by an active plug session. End that session first.",
-      "end_date_past": "The end date must be in the future.",
-      "name_invalid": "Enter a name of 1 to 64 characters without control characters.",
-      "invalid_datetime": "Pick a valid start and end date and time.",
-      "preview_needs_runs": "This preview is based on too few captured runs. Tick Confirm anyway to confirm it regardless.",
-      "capture_refused": "Capture refused: {refusal}",
-      "run_gone": "That run is no longer listed because the evidence was recomputed. Pick again.",
-      "proposal_stale": "The proposed update changed or is gone. Open the device again to see the current proposal.",
-      "merge_undo_blocked": "Newer versions exist; roll back those first, then undo the merge.",
-      "merge_unsupported": "Program candidates and program devices cannot be merged.",
-      "merge_stale": "A candidate or this device changed. Open the device again, then try again."
-    },
+    "step": {},
     "abort": {
-      "not_loaded": "PowerGuesser is not running. Reload the integration, then try again.",
-      "no_candidates": "There are no candidates to review yet. Run learning first.",
-      "orphan_captures": "{count} captured run(s): target no longer exists: reassign or delete them with the PowerGuesser capture actions."
+      "panel_available": "PowerGuesser's settings are in its own panel: [open the PowerGuesser panel](/powerguesser), or open PowerGuesser in the sidebar.\n\nThis screen changes nothing.",
+      "panel_unavailable": "PowerGuesser's settings are in its own panel, but the panel is not available right now.\n\n- Check the Home Assistant log for PowerGuesser messages.\n- Reload the PowerGuesser integration or restart Home Assistant.\n- If the panel stays missing, reinstall PowerGuesser.\n\nWhile the integration is loaded, the actions powerguesser.learn and powerguesser.backfill_device work without the panel. This screen changes nothing."
     }
   },
   "selector": {
-    "schedule": {
-      "options": {
-        "off": "Disabled",
-        "weekly": "Weekly"
-      }
-    },
-    "weekday": {
-      "options": {
-        "mon": "Monday",
-        "tue": "Tuesday",
-        "wed": "Wednesday",
-        "thu": "Thursday",
-        "fri": "Friday",
-        "sat": "Saturday",
-        "sun": "Sunday"
-      }
-    },
     "capture_target_type": {
       "options": {
         "new_device": "A new device",
@@ -376,17 +78,7 @@
     },
     "llm_auth": {
       "title": "PowerGuesser cannot sign in to the LLM endpoint",
-      "fix_flow": {
-        "step": {
-          "confirm": {
-            "title": "Update the LLM API key",
-            "description": "The endpoint at {host} rejected the API key, so learning stopped. Gross power, remainder and the history buffer keep working.\n\nSubmit to open the PowerGuesser options, then choose LLM endpoint and enter a valid key."
-          }
-        },
-        "abort": {
-          "open_options": "Opening the PowerGuesser options."
-        }
-      }
+      "description": "The endpoint at {host} rejected the API key, so learning stopped. Gross power, remainder and the history buffer keep working.\n\nOpen the PowerGuesser panel, go to the Training tab and enter a valid key on the LLM endpoint card, then press Save and test. \"Learn more\" opens that card. This notice clears as soon as the test passes."
     },
     "learning_consent": {
       "title": "Allow PowerGuesser to send power summaries to {endpoint}?",
@@ -404,7 +96,7 @@
     },
     "learning_capped": {
       "title": "PowerGuesser learning stopped at a limit",
-      "description": "Learning stopped before sending another request because the {cap} limit ({limit}) would have been exceeded. Raise the limit under the PowerGuesser options, Learning, or wait for the monthly reset. This notice clears after the next completed run or when a new month starts."
+      "description": "Learning stopped before sending another request because the {cap} limit ({limit}) would have been exceeded. Raise the limit in the PowerGuesser panel, Training tab, Token and cost limits card (\"Learn more\" opens it), or wait for the monthly reset. This notice clears after the next completed run or when a new month starts."
     },
     "detection_interval_too_slow": {
       "title": "Sampling too slow for device detection",
@@ -664,7 +356,7 @@
         }
       },
       "abort": {
-        "use_review": "Devices are created by confirming a candidate under Configure, Review candidates.",
+        "use_review": "Devices are created by confirming a candidate in the PowerGuesser panel, on the Review tab.",
         "reconfigure_successful": "The device was renamed."
       },
       "error": {
@@ -836,7 +528,7 @@
       "message": "Another PowerGuesser job (learning, rescore, refit or validation) is already in progress."
     },
     "no_endpoint": {
-      "message": "Configure an LLM endpoint in the PowerGuesser options first."
+      "message": "Set up an LLM endpoint first: PowerGuesser panel, Training tab, LLM endpoint card."
     },
     "no_consent": {
       "message": "Confirm the PowerGuesser data-sharing notice under Settings > System > Repairs first."
@@ -845,7 +537,7 @@
       "message": "Learning needs at least 7 days of usable history; about {days_remaining} more days are needed."
     },
     "cap_reached": {
-      "message": "The monthly PowerGuesser token or cost limit is already reached; learning can start again next month or after the limit is raised in the options."
+      "message": "The monthly PowerGuesser token or cost limit is already reached; learning can start again next month or after the limit is raised in the PowerGuesser panel (Training tab, Token and cost limits card)."
     },
     "preview_unavailable": {
       "message": "The preview cannot be built yet: {reason}."

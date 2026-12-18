@@ -4,8 +4,14 @@
 // inputs (like `ui-state.ts` and `heatmap.ts`).
 import type { StringKey } from "../i18n/en.ts";
 import { t, type Lang } from "./i18n.ts";
-import { formatDay } from "./format.ts";
-import type { DeviceDrift, DeviceProposal, DeviceRow, ReportView } from "./api.ts";
+import { formatDay, formatWhen } from "./format.ts";
+import type {
+  DeviceDrift,
+  DeviceProposal,
+  DeviceRow,
+  DeviceVersion,
+  ReportView,
+} from "./api.ts";
 
 /** The one validation chip of a device row (UI-SPEC S12).
  *
@@ -236,4 +242,198 @@ export function outcomeReasonKey(reason: string | null): StringKey {
   return (KNOWN_OUTCOME_REASONS as readonly string[]).includes(reason ?? "")
     ? (`mrg.out.reason.${reason}` as StringKey)
     : "mrg.out.reason.unknown";
+}
+
+// --- Device versions, rollback and rename rules (S79/S80; SET-08/09, D-17, D-22, D-27) ---
+
+/** The closed set of version ``source`` words the card names (UI-SPEC S79). */
+const KNOWN_VERSION_SOURCES = [
+  "confirm",
+  "proposal",
+  "capture",
+  "merge",
+  "learning",
+] as const;
+
+/** One rendered version row of the Versions card (S79, D-17, D-22). */
+export interface VersionsRowView {
+  v: number;
+  sourceKey: StringKey;
+  acceptedText: string;
+  stateKey: StringKey | null;
+  enabled: boolean;
+  ariaKey: StringKey;
+  undoes_merge: boolean;
+}
+
+/** The whole Versions card as the pure view reads it (S79, D-17, D-22). */
+export interface VersionsView {
+  rows: VersionsRowView[];
+  onlyOne: boolean;
+}
+
+/** The Versions card's rows (UI-SPEC S79, D-17, D-22).
+ *
+ *  Every stored version, newest first, with no cap and no truncation flag (owner
+ *  decision D-22). ``sourceKey`` maps the closed set, anything else to
+ *  ``dev.versions.source.other``; ``acceptedText`` is ``formatWhen`` in the HA
+ *  zone, ``common.na`` when the timestamp is missing. The active row and a
+ *  rolled-back merge row are disabled with their state chip and their reason
+ *  ``ariaKey``; every other row is enabled with ``dev.versions.rollback_aria``
+ *  (``{v}``). ``onlyOne`` is true for a single-version device (``dev.versions.only_one``). */
+export function versionsView(
+  versions: readonly DeviceVersion[],
+  activeV: number | null,
+  lang: Lang,
+  tz: string,
+): VersionsView {
+  const rows = [...(versions ?? [])]
+    .sort((a, b) => b.v - a.v)
+    .map((version): VersionsRowView => {
+      const sourceKey = (
+        (KNOWN_VERSION_SOURCES as readonly string[]).includes(version.source)
+          ? `dev.versions.source.${version.source}`
+          : "dev.versions.source.other"
+      ) as StringKey;
+      const acceptedText =
+        formatWhen(version.accepted_at_ms, tz, lang) ?? t(lang, "common.na");
+      const active = activeV !== null && version.v === activeV;
+      const mergeUndone = version.merge !== null && version.merge.rolled_back;
+      const stateKey: StringKey | null = active
+        ? "dev.versions.state.active"
+        : mergeUndone
+          ? "dev.versions.state.merge_undone"
+          : null;
+      const ariaKey: StringKey = active
+        ? "dev.versions.rollback_aria_active"
+        : mergeUndone
+          ? "dev.versions.rollback_aria_merge_undone"
+          : "dev.versions.rollback_aria";
+      return {
+        v: version.v,
+        sourceKey,
+        acceptedText,
+        stateKey,
+        enabled: !active && !mergeUndone,
+        ariaKey,
+        undoes_merge: version.undoes_merge,
+      };
+    });
+  return { rows, onlyOne: rows.length === 1 };
+}
+
+/** The outcome of one device write, as the pure reducers read it (S79, S80). */
+export type SubmitResult = { ok: true } | { ok: false; code: string };
+
+/** Focus targets a device write may hand back to the panel (S79, S80). */
+export type SubmitFocus =
+  | "versions-heading"
+  | "versions-stale"
+  | "rename-open"
+  | "rename-stale"
+  | null;
+
+/** The pure transition of one rollback submit (UI-SPEC S79, D-17).
+ *
+ *  ``ok``: close the dialog, focus the Versions card heading and toast
+ *  ``dev.toast.rolled_back``. ``conflict``: close, focus the card's
+ *  ``dev.versions.stale`` Reload action and never overwrite. Any other code or a
+ *  network error (``unknown``): keep the dialog open, re-enable both buttons and
+ *  show ``error.generic`` with the code. */
+export interface RollbackOutcome {
+  closeDialog: boolean;
+  focus: SubmitFocus;
+  toastKey: StringKey | null;
+  alertKey: "error.generic" | null;
+  code: string | null;
+}
+
+export function rollbackSubmitOutcome(result: SubmitResult): RollbackOutcome {
+  if (result.ok) {
+    return {
+      closeDialog: true,
+      focus: "versions-heading",
+      toastKey: "dev.toast.rolled_back",
+      alertKey: null,
+      code: null,
+    };
+  }
+  if (result.code === "conflict") {
+    return {
+      closeDialog: true,
+      focus: "versions-stale",
+      toastKey: null,
+      alertKey: null,
+      code: "conflict",
+    };
+  }
+  return {
+    closeDialog: false,
+    focus: null,
+    toastKey: null,
+    alertKey: "error.generic",
+    code: result.code,
+  };
+}
+
+/** The pure transition of one device rename submit (UI-SPEC S80, D-27).
+ *
+ *  ``ok``: close, toast ``dev.toast.renamed`` and focus the ``Rename…`` button.
+ *  ``name_invalid``: keep the dialog open with the field error (``showNameInvalid``).
+ *  ``conflict``: close, show the ``dev.rename.stale`` banner with its Reload
+ *  action focused and no overwrite (D-14, D-27). Any other code or a network
+ *  error keeps the dialog open with the ``error.generic`` alert. */
+export interface RenameOutcome {
+  closeDialog: boolean;
+  fieldError: boolean;
+  focus: SubmitFocus;
+  toastKey: StringKey | null;
+  banner: boolean;
+  alertKey: "error.generic" | null;
+  code: string | null;
+}
+
+export function renameSubmitOutcome(result: SubmitResult): RenameOutcome {
+  if (result.ok) {
+    return {
+      closeDialog: true,
+      fieldError: false,
+      focus: "rename-open",
+      toastKey: "dev.toast.renamed",
+      banner: false,
+      alertKey: null,
+      code: null,
+    };
+  }
+  if (result.code === "name_invalid") {
+    return {
+      closeDialog: false,
+      fieldError: true,
+      focus: null,
+      toastKey: null,
+      banner: false,
+      alertKey: null,
+      code: "name_invalid",
+    };
+  }
+  if (result.code === "conflict") {
+    return {
+      closeDialog: true,
+      fieldError: false,
+      focus: "rename-stale",
+      toastKey: null,
+      banner: true,
+      alertKey: null,
+      code: "conflict",
+    };
+  }
+  return {
+    closeDialog: false,
+    fieldError: false,
+    focus: null,
+    toastKey: null,
+    banner: false,
+    alertKey: "error.generic",
+    code: result.code,
+  };
 }

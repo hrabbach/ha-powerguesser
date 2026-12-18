@@ -1828,57 +1828,6 @@ class DeviceRuntime:
         await self._async_save_cold()
         self._republish()
 
-    async def async_retire(self, source_uuid: str, *, into: str) -> None:
-        """Retire a confirmed device into another confirmed device (D-12, D-23).
-
-        The target keeps everything: name, uuid, parameter versions and both
-        energy totals are untouched — the absorbed total is NEVER added into
-        the survivor's counter (no counter jumps ever, OUT-02). The source is
-        retired in place: status "retired", ``retired_into`` the target uuid,
-        any pending proposal cleared; its subentry and entities persist so
-        the user's history and Energy-dashboard entries stay intact until the
-        user deletes it under Settings. Its signature id and aliases become
-        aliases of the target (deduplicated, order kept): aliases route
-        identity only, never detection (Pitfall 9) — the detector rebuild
-        below drops the retired device's model. Raises ValueError unless both
-        records exist, are distinct and confirmed (T-04-22).
-        """
-        source = self._devices.get(source_uuid)
-        if source is None or source.get("status") != "confirmed":
-            raise ValueError(f"Cannot retire unknown device {source_uuid}")
-        target = self._devices.get(into)
-        if (
-            into == source_uuid
-            or target is None
-            or target.get("status") != "confirmed"
-        ):
-            raise ValueError(f"Cannot retire {source_uuid} into {into}")
-        target_aliases = target.setdefault("aliases", [])
-        absorbed = [source.get("signature_id"), *(source.get("aliases") or [])]
-        for alias in absorbed:
-            if alias and alias not in target_aliases:
-                target_aliases.append(str(alias))
-        source["status"] = "retired"
-        source["retired_into"] = into
-        source["pending_proposal"] = None
-        await self._async_save_cold()
-        # The confirmed-set fingerprint changed: the detector rebuild drops
-        # the retired device's model (it is no longer modelled, Pitfall 9)
-        # and refreshes the D-34 interval issue, which never counts retired
-        # devices ("retired" precedes "disabled_interval" in the reason order).
-        self._maybe_rebuild_detector()
-        self._republish()
-        # The merge may have created a retired-device-in-Energy condition.
-        await self.async_check_retired_issues()
-        # Plan 14-03 (D-02 target_gone): a source retired while it holds a
-        # pending-merge marker returns its candidates now. Its only caller
-        # already holds the review lock, so the return is inline (T-14-32).
-        marker = source.get("pending_merge")
-        if isinstance(marker, Mapping) and marker:
-            await self.hub.learning.async_return_merge_candidates(
-                source_uuid, "target_gone"
-            )
-
     # -- union retrain aliases and versions (D-13) ---------------------------
 
     def refit_pending_uuids(self) -> list[str]:
@@ -1910,7 +1859,7 @@ class DeviceRuntime:
         in this one cold save: the device's versions, active version, aliases,
         alias artefacts and energy totals are untouched. This is the marker
         lifecycle's first-start method (the sole caller is
-        ``_async_merge_confirmed_devices``); an interim second start also reads
+        ``_async_merge_candidates_into_device``); an interim second start also reads
         through here and replaces the marker until Plan 14-03's D-05 append
         (``async_restart_merge``) lands.
         """

@@ -19,14 +19,12 @@ import pytest
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_capture_events, async_fire_time_changed
 
 import custom_components.powerguesser.capture as capture_mod
 from custom_components.powerguesser.const import (
     CAPTURES_STORE_KEY,
-    CAPTURES_STORE_VERSION,
     DOMAIN,
 )
 from custom_components.powerguesser.engine.capture.config import CaptureConfig
@@ -34,7 +32,6 @@ from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gat
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -518,112 +515,8 @@ def test_build_context_job_only_in_executor_closures() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Plan 09-07 Task 3: the Review insight before Confirm, advisory only
+# Plan 09-07 Task 3: the near-twin insight is advisory only
 # ---------------------------------------------------------------------------
-
-
-def _insight_record(
-    capture_id: str,
-    target_kind: str,
-    target_id: str,
-    *,
-    verdict: str = "clean",
-    top: list[dict[str, Any]] | None = None,
-    near_twin: bool = False,
-    twin: dict[str, Any] | None = None,
-    earlier_runs: dict[str, Any] | None = None,
-    created_at: str = "2026-11-20T00:00:00+00:00",
-) -> dict[str, Any]:
-    """A stored done capture that carries the D-11 insight (23 keys)."""
-    return {
-        "capture_id": capture_id,
-        "mode": "window",
-        "state": "done",
-        "target_kind": target_kind,
-        "target_id": target_id,
-        "new_device_name": "Kettle",
-        "label": "kettle",
-        "press_start_ts": None,
-        "press_stop_ts": None,
-        "window_start_ms": 10**12,
-        "window_end_ms": 10**12 + 180_000,
-        "created_at": created_at,
-        "resolved_at": created_at,
-        "reassigned_at": None,
-        "reason_code": None,
-        "gap_flagged": False,
-        "result": {
-            "verdict": verdict,
-            "rise_ms": 10**12,
-            "fall_ms": 10**12 + 180_000,
-            "step_w": 2000.0,
-            "fall_w": -2000.0,
-            "plateau_w": 2000.0,
-            "dur_s": 180.0,
-            "energy_wh": 100.0,
-            "grid_s": GRID_S,
-            "similar": {"top": top or [], "near_twin": near_twin, "twin": twin},
-        },
-        "features": None,
-        "trace": None,
-        "holdout_excluded": True,
-        "holdout_window_ms": [10**12, 10**12 + 180_000],
-        "replay": None,
-        "earlier_runs": earlier_runs,
-    }
-
-
-async def _seed_insight_records(
-    hass: HomeAssistant, entry: Any, hass_storage: dict[str, Any], records: list[dict]
-) -> None:
-    """Write the given capture records into the captures Store and reload."""
-    hass_storage[CAPTURES_STORE_KEY] = {
-        "version": CAPTURES_STORE_VERSION,
-        "minor_version": 1,
-        "key": CAPTURES_STORE_KEY,
-        "data": {"captures": list(records)},
-    }
-    await entry.runtime_data.captures.async_load()
-    await hass.async_block_till_done()
-
-
-def _plain(text: str) -> str:
-    """Undo the insight's markdown escaping so assertions read the plain sentence."""
-    return text.replace("\\", "")
-
-
-def _entry(kind: Any, ident: str, name: str, *, score: float = 0.9) -> dict[str, Any]:
-    return {
-        "id": ident,
-        "kind": kind,
-        "name": name,
-        "score": score,
-        "step_w": 2000.0,
-        "dur_s": 180.0,
-        "claims": True,
-    }
-
-
-async def _candidate_menu(hass: HomeAssistant, entry: Any, sig: str) -> dict[str, Any]:
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    menu = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig}
-    )
-    assert menu["type"] is FlowResultType.MENU
-    assert menu["step_id"] == "candidate"
-    return menu
-
-
-async def _device_menu(hass: HomeAssistant, entry: Any, dev_uuid: str) -> dict[str, Any]:
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    menu = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
-    )
-    assert menu["type"] is FlowResultType.MENU
-    assert menu["step_id"] == "device"
-    return menu
 
 
 async def test_review_shows_similar_and_confirm_is_not_blocked(
@@ -632,7 +525,12 @@ async def test_review_shows_similar_and_confirm_is_not_blocked(
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """The candidate menu and the Confirm form show the insight; Confirm still works."""
+    """A capture with a near twin is stored with the flag; confirming it is not refused (D-17).
+
+    The note that showed the insight on the candidate page went with the options
+    flow; ``capture_list`` carries the same fields (CAP-11) and Confirm never
+    depended on them.
+    """
     kettle = make_switched_candidate("sig-kettle", "Kettle")
     entry, data = await _setup(
         hass, energy_manager, std_prefs, hass_storage, candidates=[kettle]
@@ -643,168 +541,11 @@ async def test_review_shows_similar_and_confirm_is_not_blocked(
     assert sig.startswith("cap_")
     assert res["result"]["similar"]["near_twin"] is True
 
-    menu = await _candidate_menu(hass, entry, sig)
-    evidence = _plain(menu["description_placeholders"]["evidence"])
-    assert "Most similar" in evidence
-    assert "near twin" in evidence
-    assert "Advisory only; it never blocks Confirm" in evidence
-
-    form = await hass.config_entries.options.async_configure(
-        menu["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert form["type"] is FlowResultType.FORM
-    warning = _plain(form["description_placeholders"]["warning"])
-    assert "Most similar" in warning
-    assert "near twin" in warning
-
-    confirmed = await hass.config_entries.options.async_configure(
-        form["flow_id"], {"name": "Kettle", "confirm_anyway": True}
-    )
-    assert confirmed["type"] is FlowResultType.FORM  # back at the review list
+    await async_confirm_candidate(hass, entry, sig, "Kettle", override=True)
     subs = entry.get_subentries_of_type("device")
     assert len(subs) == 1
     uuid = subs[0].data["device_uuid"]
     assert entry.runtime_data.devices.record(uuid)["status"] == "confirmed"
-
-
-async def test_review_names_twin_outside_top_list(
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-) -> None:
-    """A twin outside the top list gets its own line and no entry note."""
-    kettle = make_switched_candidate("sig-kettle", "Kettle")
-    entry, _data = await _setup(
-        hass, energy_manager, std_prefs, hass_storage, candidates=[kettle]
-    )
-    record = _insight_record(
-        "cap-twin",
-        "candidate",
-        "sig-kettle",
-        top=[_entry("candidate", "sig-kettle", "Kettle")],
-        near_twin=True,
-        twin={"id": "sig-ghost", "kind": "candidate", "name": "Toaster"},
-        earlier_runs={"n": 4, "basis": "this capture's tolerance box on the last 3 days"},
-    )
-    await _seed_insight_records(hass, entry, hass_storage, [record])
-
-    evidence = _plain(
-        (await _candidate_menu(hass, entry, "sig-kettle"))[
-            "description_placeholders"
-        ]["evidence"]
-    )
-    assert "Near twin: Toaster" in evidence
-    assert "— near twin" not in evidence
-    assert "Earlier runs matched: 4 (this capture's tolerance box on the last 3 days)" in evidence
-
-
-async def test_device_menu_shows_insight_before_proposal_text(
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-) -> None:
-    """A device capture's insight joins the evidence; the {proposal} text still follows."""
-    kettle = make_switched_candidate("sig01", "Kettle")
-    entry, _data = await _setup(
-        hass, energy_manager, std_prefs, hass_storage, candidates=[kettle]
-    )
-    hub = entry.runtime_data
-    await async_confirm_candidate(hass, entry, "sig01", "Kettle")
-    dev_uuid = hub.devices.device_for_signature("sig01")
-    assert dev_uuid is not None
-
-    record = _insight_record(
-        "cap-dev",
-        "device",
-        dev_uuid,
-        top=[_entry("device", dev_uuid, "Kettle", score=0.88)],
-        near_twin=False,
-        twin=None,
-        earlier_runs={"n": 2, "basis": "this capture's tolerance box on the last 3 days"},
-    )
-    await _seed_insight_records(hass, entry, hass_storage, [record])
-
-    menu = await _device_menu(hass, entry, dev_uuid)
-    evidence = _plain(menu["description_placeholders"]["evidence"])
-    assert "Most similar: Kettle (0.88, 2000 W, 3 min)" in evidence
-    assert "Earlier runs matched: 2" in evidence
-    assert "Advisory only; it never blocks Confirm" in evidence
-
-    # 09-06's {proposal} text still follows the evidence, unchanged.
-    devices = hub.devices
-    base = copy.deepcopy(devices.record(dev_uuid)["versions"][0]["artefact"])
-    base["proposal_gate"] = {
-        "passed": True,
-        "proposed_S": 0.0601,
-        "active_S": 0.055,
-        "basis": "learning_split_val",
-    }
-    await devices.async_set_proposal(
-        dev_uuid,
-        base,
-        run_id="run-capture",
-        proposed_at="2026-11-20T00:00:00Z",
-        trained_at="2026-11-20T00:00:00Z",
-        source="capture",
-        capture_ids=["cap-dev"],
-        captures_snapshot_at="2026-11-20T00:00:00Z",
-    )
-    await hass.async_block_till_done()
-    menu = await _device_menu(hass, entry, dev_uuid)
-    proposal = menu["description_placeholders"]["proposal"].replace("\\", "")
-    assert "Update available from your captures (1 captured run)" in proposal
-    assert "Most similar: Kettle (0.88, 2000 W, 3 min)" in _plain(
-        menu["description_placeholders"]["evidence"]
-    )
-
-
-async def test_review_insight_reresolves_and_escapes_names(
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-) -> None:
-    """Names are read from the current candidate and markdown-escaped; a target without captures shows nothing."""
-    kettle = make_switched_candidate("sig-kettle", "Kettle")
-    other = make_switched_candidate("sig-other", "Toaster", rise_w=800.0)
-    entry, _data = await _setup(
-        hass, energy_manager, std_prefs, hass_storage, candidates=[kettle, other]
-    )
-    hub = entry.runtime_data
-    record = _insight_record(
-        "cap-old",
-        "candidate",
-        "sig-kettle",
-        top=[_entry("candidate", "sig-kettle", "Old stored name")],
-        earlier_runs={"n": 3, "basis": "this capture's tolerance box on the last 2 days"},
-    )
-    await _seed_insight_records(hass, entry, hass_storage, [record])
-
-    # The stored name is re-resolved to the current candidate name.
-    evidence = _plain(
-        (await _candidate_menu(hass, entry, "sig-kettle"))[
-            "description_placeholders"
-        ]["evidence"]
-    )
-    assert "Most similar: Kettle (0.9, 2000 W, 3 min)" in evidence
-    assert "Old stored name" not in evidence
-
-    # A rename is shown under its new name, markdown-escaped.
-    await hub.learning.async_record_decision("rename", "sig-kettle", name="Ket_tle*")
-    raw = (await _candidate_menu(hass, entry, "sig-kettle"))[
-        "description_placeholders"
-    ]["evidence"]
-    assert "Ket\\_tle\\*" in raw
-    assert "Ket_tle*" not in raw
-
-    # A candidate with no captures carries no insight text.
-    empty = (await _candidate_menu(hass, entry, "sig-other"))[
-        "description_placeholders"
-    ]["evidence"]
-    assert "Advisory only" not in empty
-    assert "Most similar" not in empty
 
 
 # ---------------------------------------------------------------------------

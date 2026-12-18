@@ -45,8 +45,6 @@ CONF_LLM_BASE_URL = "llm_base_url"
 CONF_LLM_API_KEY = "llm_api_key"
 CONF_LLM_MODEL = "llm_model"
 CONF_LLM_PROBE = "llm_probe"
-# Options-flow form field only (never stored): drop the stored API key
-CONF_LLM_CLEAR_KEY = "llm_clear_key"
 
 LLM_TIMEOUT_S = 600
 LLM_CONNECT_TIMEOUT_S = 15
@@ -214,6 +212,26 @@ DEFAULT_SCHEDULE_TIME = "03:00:00"
 DEFAULT_VALIDATE_AFTER_LEARNING = False
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
+# Phase 22 (Plan 22-05; SET-03, D-10): the single source of the eight numeric
+# learning ranges. The panel's read model sends them as ``limits``, so the card
+# hints show the server's own ranges and no range is written down twice (RESEARCH
+# LEARNING_LIMITS). "min"/"max"/"step" are the card's own values; the panel's
+# range guard (``settings_actions.learning_range_error``) is the authority on the
+# server side, because a raw websocket client need not use the card at all.
+LEARNING_LIMITS: dict[str, dict[str, int | float]] = {
+    CONF_MAX_TOKENS: {"min": 256, "max": 1_000_000, "step": 1},
+    CONF_RUN_INPUT_TOKENS: {"min": 1000, "max": 1_000_000_000, "step": 1},
+    CONF_RUN_OUTPUT_TOKENS: {"min": 1000, "max": 1_000_000_000, "step": 1},
+    CONF_MONTH_INPUT_TOKENS: {"min": 1000, "max": 1_000_000_000, "step": 1},
+    CONF_MONTH_OUTPUT_TOKENS: {"min": 1000, "max": 1_000_000_000, "step": 1},
+    CONF_PRICE_INPUT: {"min": 0, "max": 1000, "step": 0.001},
+    CONF_PRICE_OUTPUT: {"min": 0, "max": 1000, "step": 0.001},
+    CONF_MONTH_COST_LIMIT: {"min": 0.01, "max": 100_000, "step": 0.01},
+}
+# The schedule section's closed mode set (S75, D-10): the panel's mode select and
+# the lifted schedule save share it, so an unknown word is refused, never stored.
+SCHEDULE_MODES = ("off", "weekly")
+
 STAGE_TIMEOUT_S = 3600
 MIN_LEARNING_DAYS = 7.0
 VALIDATED_DAYS = 21.0
@@ -254,6 +272,14 @@ PREPARE_DEBOUNCE_S = 30
 ISSUE_LLM_AUTH = "llm_auth"
 ISSUE_LEARNING_CONSENT = "learning_consent"
 ISSUE_LEARNING_CAPPED = "learning_capped"
+
+# The panel's URL path and the two deep links Repairs notices carry. The two
+# sub-paths ("/training/llm", "/training/budget") are a published contract: they
+# are known to frontend/src/lib/panel-route.ts and documented in docs/PANEL.md,
+# and users keep links to them, so renaming one breaks those links (D-09).
+PANEL_URL_PATH = "powerguesser"
+PANEL_LINK_LLM = f"homeassistant://{PANEL_URL_PATH}/training/llm"
+PANEL_LINK_BUDGET = f"homeassistant://{PANEL_URL_PATH}/training/budget"
 MAX_REPAIR_TURNS = 2
 MAX_REFINE_ROUNDS = 2
 REPAIR_OUTPUT_MAX_CHARS = 16_384

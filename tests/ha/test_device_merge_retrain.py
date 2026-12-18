@@ -1,21 +1,26 @@
-"""Tests for merging confirmed devices: retire-in-place merge (D-12, D-23, OUT-02, OUT-05).
+"""Tests for retired devices and for merging candidates into a confirmed device (D-12, D-23, OUT-02, OUT-05).
 
-Plan 04-11 Task 1: merging one confirmed device into another retires the
-absorbed device in place — its record becomes status ``retired`` with
-``retired_into`` the survivor, its signature and aliases become aliases of the
-survivor (identity routing only, never detection), its power sensor becomes
-unavailable (reason "retired"), its energy sensor keeps its last value with
-the ``retired`` attribute, and neither energy counter ever moves (no summing,
-no decreases, no jumps). The device menu offers Merge while another confirmed
-device exists as a source; retired devices are never listed in Review.
+Release 0.7.0 could merge one confirmed device into another and retire the
+absorbed one in place; 0.8.0 has no writer for that state (D-07), but a record
+that 0.7.0 retired is still read. These tests build such a record with
+``async_mark_retired`` (conftest): its status is ``retired`` with
+``retired_into`` the survivor, its signature and aliases are aliases of the
+survivor (identity routing only, never detection), its power sensor is
+unavailable (reason "retired"), its energy sensor keeps its last value with the
+``retired`` attribute and neither energy counter moves. A retired device is
+never listed in the panel; Plan 04-11 Task 2 adds the retired lifecycle tests
+(Energy-dashboard Repairs hint, reload, deletion, later learning runs).
 
-Plan 04-11 Task 2 adds the retired lifecycle tests (Energy-dashboard Repairs
-hint, reload, deletion, later learning runs).
+Merging a candidate into a confirmed device (Plan 04-12 and later) runs on
+``review_actions.async_merge_device``, the code the panel's merge command calls,
+and the merge, undo and rollback read models come from the devices commands.
 """
 
 import copy
+import itertools
 import json
 import math
+from pathlib import Path
 from datetime import timedelta
 from typing import Any
 
@@ -24,7 +29,6 @@ import pytest
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -37,7 +41,7 @@ from custom_components.powerguesser.const import (
 )
 from tests.conftest import (
     async_confirm_candidate,
-    async_open_options_step,
+    async_mark_retired,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -45,6 +49,13 @@ from tests.conftest import (
     seed_candidates,
 )
 from tests.fixtures.learning.fake_llm import chat_completion
+from tests.ha.test_merge_outcomes import _install_refit
+from tests.ha.test_merge_undo import (
+    _accept_a_merge,
+    _gated_verdict,
+    _setup_confirmed_kettle,
+    _start_marker_merge,
+)
 
 GRID_S = 30
 
@@ -155,35 +166,33 @@ async def _setup_two_devices(
     return entry, entities
 
 
-async def _open_device_menu(
-    hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str
-) -> dict[str, Any]:
-    """Open Review and pick the device entry; returns the device menu result."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    return await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
-    )
+_IDS = itertools.count(1)
 
 
-async def _merge_devices(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    target_uuid: str,
-    source_uuid: str,
-) -> dict[str, Any]:
-    """Open the target's device menu, pick Merge and submit the source device."""
-    res_dev = await _open_device_menu(hass, entry, target_uuid)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "merge" in res_dev["menu_options"]
-    res_merge = await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "merge"}
-    )
-    assert res_merge["type"] is FlowResultType.FORM
-    assert res_merge["step_id"] == "device_merge"
-    return await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": [f"device_{source_uuid}"]}
-    )
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    """One admin websocket command; its result."""
+    await ws.send_json({"id": next(_IDS), **message})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]
+
+
+async def _device_rows(ws: Any) -> list[dict[str, Any]]:
+    """The panel's devices list: one row per confirmed device."""
+    return (await _send(ws, {"type": "powerguesser/devices/list"}))["devices"]
+
+
+async def _detail(ws: Any, dev_uuid: str) -> dict[str, Any]:
+    """The panel's device detail: merge candidates, pending merge, undo and versions."""
+    return await _send(ws, {"type": "powerguesser/devices/detail", "uuid": dev_uuid})
+
+
+async def _retire(
+    hass: HomeAssistant, entry: ConfigEntry, target_uuid: str, source_uuid: str
+) -> None:
+    """Leave the source retired into the target, as a 0.7.0 merge did (D-07)."""
+    await async_mark_retired(entry.runtime_data, source_uuid, target_uuid)
+    await hass.async_block_till_done()
 
 
 def _state(hass: HomeAssistant, entity_id: str) -> Any:
@@ -192,95 +201,6 @@ def _state(hass: HomeAssistant, entity_id: str) -> Any:
 
 def _energy_kwh(hass: HomeAssistant, entity_id: str) -> float:
     return float(_state(hass, entity_id).state)
-
-
-async def test_merge_confirmed_devices_retires_source(
-    recorder_mock: Any,
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-    freezer: Any,
-) -> None:
-    """Merging the water heater into the kettle retires it in place: the target
-    keeps versions, name, energy total and unique ids; the source record reads
-    retired with retired_into; aliases and review decisions absorb the source."""
-    entry, entities = await _setup_two_devices(
-        hass, energy_manager, std_prefs, hass_storage, freezer
-    )
-    devices = entry.runtime_data.devices
-    power_a, energy_a, uuid_a = entities["Kettle"]
-    power_b, energy_b, uuid_b = entities["Water heater"]
-
-    # The absorbed device carries a pre-existing alias (a previous candidate
-    # merge): the survivor must absorb that alias too.
-    devices.record(uuid_b)["aliases"].append("sig-heater-old")
-
-    # Both devices accumulate energy before the merge.
-    await _load_on(hass, freezer, 2500)
-    await _load_off(hass, freezer)
-    await _load_on(hass, freezer, 3500)
-    await _load_off(hass, freezer)
-    energy_a_before = _energy_kwh(hass, energy_a)
-    energy_b_before = _energy_kwh(hass, energy_b)
-    assert energy_a_before > 0.0 and energy_b_before > 0.0
-    rec_a_before = {
-        k: v for k, v in devices.record(uuid_a).items() if k != "aliases"
-    }
-
-    # The merge source selector lists the other confirmed device only.
-    res_dev = await _open_device_menu(hass, entry, uuid_a)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "merge" in res_dev["menu_options"]
-    res_merge = await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "merge"}
-    )
-    src_opts = res_merge["data_schema"].schema["sources"].config["options"]
-    assert [o["value"] for o in src_opts] == [f"device_{uuid_b}"]
-    assert src_opts[0]["label"] == "Water heater — confirmed device"
-
-    res_after = await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": [f"device_{uuid_b}"]}
-    )
-    assert res_after["type"] is FlowResultType.FORM
-    assert res_after["step_id"] == "review"
-
-    # The target is unchanged except for the absorbed aliases.
-    rec_a = devices.record(uuid_a)
-    assert {k: v for k, v in rec_a.items() if k != "aliases"} == rec_a_before
-    assert rec_a["aliases"] == ["sig-heater", "sig-heater-old"]
-    assert devices.energy_wh(uuid_a) == pytest.approx(energy_a_before * 1000.0, abs=1.0)
-    assert _device_ids(hass, entry, uuid_a) == {
-        "power": power_a,
-        "energy": energy_a,
-    }
-
-    # The source is retired in place.
-    rec_b = devices.record(uuid_b)
-    assert rec_b["status"] == "retired"
-    assert rec_b["retired_into"] == uuid_a
-    assert rec_b["pending_proposal"] is None
-
-    # Review: the source decision is merged into the target signature; the
-    # target decision carries the absorbed signature as an alias.
-    decisions = entry.runtime_data.learning.review.decisions
-    assert decisions["sig-heater"]["status"] == "merged"
-    assert decisions["sig-heater"]["merged_into"] == "sig-kettle"
-    assert "sig-heater" in decisions["sig-kettle"]["aliases"]
-
-
-def _device_ids(
-    hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str
-) -> dict[str, str]:
-    ent_reg = er.async_get(hass)
-    return {
-        "power": ent_reg.async_get_entity_id(
-            "sensor", DOMAIN, f"{entry.entry_id}_{dev_uuid}_power"
-        ),
-        "energy": ent_reg.async_get_entity_id(
-            "sensor", DOMAIN, f"{entry.entry_id}_{dev_uuid}_energy"
-        ),
-    }
 
 
 async def test_retired_power_unavailable_energy_frozen(
@@ -307,7 +227,7 @@ async def test_retired_power_unavailable_energy_frozen(
     energy_a_before = _energy_kwh(hass, energy_a)
     assert energy_b_before > 0.0
 
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    await _retire(hass, entry, uuid_a, uuid_b)
     devices = entry.runtime_data.devices
 
     # Power unavailable, energy frozen at the pre-merge value. (HA does not
@@ -339,61 +259,18 @@ async def test_retired_power_unavailable_energy_frozen(
     await _load_off(hass, freezer)
 
 
-async def test_merge_counters_never_summed_or_decreased(
-    recorder_mock: Any,
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-    freezer: Any,
-) -> None:
-    """Over the merge both counters stay flat; afterwards they only ever grow:
-    the survivor's total never jumps by the absorbed device's total (OUT-02)."""
-    entry, entities = await _setup_two_devices(
-        hass, energy_manager, std_prefs, hass_storage, freezer
-    )
-    power_a, energy_a_eid, uuid_a = entities["Kettle"]
-    _power_b, energy_b_eid, uuid_b = entities["Water heater"]
-    del power_a
-
-    await _load_on(hass, freezer, 2500)
-    await _load_off(hass, freezer)
-    await _load_on(hass, freezer, 3500)
-    await _load_off(hass, freezer)
-    a0 = _energy_kwh(hass, energy_a_eid)
-    b0 = _energy_kwh(hass, energy_b_eid)
-
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
-
-    # The merge itself never touches either counter.
-    assert _energy_kwh(hass, energy_a_eid) == pytest.approx(a0, abs=1e-6)
-    assert _energy_kwh(hass, energy_b_eid) == pytest.approx(b0, abs=1e-6)
-
-    # Later runs only add the survivor's own contribution: both counters
-    # never decrease, the absorbed counter stays frozen and the survivor's
-    # total never jumps by the absorbed total (one kettle run accrues at most
-    # ~2000 W x 180 s including back-dating, so 0.125 kWh is a safe bound).
-    a_prev = a0
-    for i in range(2):
-        await _load_on(hass, freezer, 2500)
-        await _load_off(hass, freezer)
-        a_now = _energy_kwh(hass, energy_a_eid)
-        b_now = _energy_kwh(hass, energy_b_eid)
-        assert a_prev <= a_now <= a0 + 0.125 * (i + 1)
-        assert b_now == pytest.approx(b0, abs=1e-6)
-        a_prev = a_now
-
-
 async def test_device_menu_merge_needs_a_source(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """With one confirmed device and no visible candidate the device menu has
-    no Merge; with a second confirmed device it offers Merge."""
+    """With one confirmed device and no visible candidate the device detail has
+    no merge candidate to add; another confirmed device is no source (D-07);
+    a visible switched candidate is one."""
     seed_candidates(
         hass_storage,
         [make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0)],
@@ -412,11 +289,11 @@ async def test_device_menu_merge_needs_a_source(
     sub = next(s for s in entry.get_subentries_of_type("device") if s.title == "Kettle")
     uuid_kettle = sub.data["device_uuid"]
 
-    res_dev = await _open_device_menu(hass, entry, uuid_kettle)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "merge" not in res_dev["menu_options"]
+    ws = await hass_ws_client(hass)
+    detail = await _detail(ws, uuid_kettle)
+    assert detail["merge_candidates"] == []
 
-    # Confirm a second device: Merge appears on the first device's menu.
+    # Confirm a second device: another confirmed device is not a merge source.
     devices = entry.runtime_data.devices
     await devices.async_confirm(
         make_switched_candidate("sig-heater", "Water heater", rise_w=3000.0),
@@ -424,23 +301,38 @@ async def test_device_menu_merge_needs_a_source(
         preview=False,
         trained_at=None,
     )
-    res_dev = await _open_device_menu(hass, entry, uuid_kettle)
-    assert "merge" in res_dev["menu_options"]
-    res_dev2 = await _open_device_menu(
-        hass, entry, entry.runtime_data.devices.device_for_signature("sig-heater")
-    )
-    assert "merge" in res_dev2["menu_options"]
+    detail = await _detail(ws, uuid_kettle)
+    assert detail["merge_candidates"] == []
+    uuid_heater = entry.runtime_data.devices.device_for_signature("sig-heater")
+    detail_heater = await _detail(ws, uuid_heater)
+    assert detail_heater["merge_candidates"] == []
+
+    # A visible switched candidate is a source for either device.
+    sup = entry.runtime_data.learning
+    record = sup._candidates_record
+    record["candidates"] = [
+        *record["candidates"],
+        make_switched_candidate("sig-kettle-2", "Kettle 2nd", rise_w=2150.0),
+    ]
+    sup.candidates = record["candidates"]
+    detail = await _detail(ws, uuid_kettle)
+    assert [row["signature_id"] for row in detail["merge_candidates"]] == ["sig-kettle-2"]
+    detail_heater = await _detail(ws, uuid_heater)
+    assert [row["signature_id"] for row in detail_heater["merge_candidates"]] == [
+        "sig-kettle-2"
+    ]
 
 
 async def test_retired_not_listed(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """A retired device is not listed in Review: neither as a device entry nor
+    """A retired device is not listed in the panel: neither as a device row nor
     through its signature id."""
     entry, entities = await _setup_two_devices(
         hass, energy_manager, std_prefs, hass_storage, freezer
@@ -448,15 +340,17 @@ async def test_retired_not_listed(
     uuid_a = entities["Kettle"][2]
     uuid_b = entities["Water heater"][2]
 
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    await _retire(hass, entry, uuid_a, uuid_b)
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    values = [o["value"] for o in opts]
-    assert values == [f"device_{uuid_a}"]
-    assert "sig-heater" not in values
-    assert f"device_{uuid_b}" not in values
+    ws = await hass_ws_client(hass)
+    values = [row["uuid"] for row in await _device_rows(ws)]
+    assert values == [uuid_a]
+    candidate_ids = [
+        row["signature_id"]
+        for row in (await _send(ws, {"type": "powerguesser/review/list"}))["candidates"]
+    ]
+    assert "sig-heater" not in candidate_ids
+    assert uuid_b not in values
 
 
 async def test_retired_availability_polarity(
@@ -488,7 +382,7 @@ async def test_retired_availability_polarity(
     devices = entry.runtime_data.devices
     assert devices.unavailable_reason(uuid_b) is None
 
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    await _retire(hass, entry, uuid_a, uuid_b)
     assert devices.unavailable_reason(uuid_b) == "retired"
     assert devices.power_available(uuid_b) is False
     assert devices.energy_available(uuid_b) is True
@@ -662,7 +556,7 @@ async def test_retired_energy_in_prefs_raises_and_clears_issue(
         is None
     )
 
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    await _retire(hass, entry, uuid_a, uuid_b)
 
     # Retired and still listed: WARNING issue naming both devices.
     issue = issue_reg.async_get_issue(
@@ -721,7 +615,7 @@ async def test_retired_device_survives_reload(
     await energy_manager.async_update(prefs)
     await hass.async_block_till_done()
 
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    await _retire(hass, entry, uuid_a, uuid_b)
     issue_reg = ir.async_get(hass)
     assert (
         issue_reg.async_get_issue(DOMAIN, f"retired_device_in_energy_{uuid_b}")
@@ -744,13 +638,14 @@ async def test_retired_device_survives_reload(
 async def test_delete_retired_device_removes_record_no_candidate(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
     """Deleting the retired device's subentry removes its record entirely (no
-    candidate returns to Review), the survivor keeps the alias and the
+    candidate returns to the review list), the survivor keeps the alias and the
     retired-device Repairs issue is deleted."""
     entry, entities = await _setup_two_devices(
         hass, energy_manager, std_prefs, hass_storage, freezer
@@ -766,7 +661,7 @@ async def test_delete_retired_device_removes_record_no_candidate(
     await energy_manager.async_update(prefs)
     await hass.async_block_till_done()
 
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    await _retire(hass, entry, uuid_a, uuid_b)
     issue_reg = ir.async_get(hass)
     assert (
         issue_reg.async_get_issue(DOMAIN, f"retired_device_in_energy_{uuid_b}")
@@ -784,12 +679,13 @@ async def test_delete_retired_device_removes_record_no_candidate(
 
     # The record is removed entirely; nothing returns to Review.
     assert devices.record(uuid_b) is None
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    values = [
-        o["value"] for o in res_review["data_schema"].schema["candidate"].config["options"]
+    ws = await hass_ws_client(hass)
+    values = [row["uuid"] for row in await _device_rows(ws)]
+    values += [
+        row["signature_id"]
+        for row in (await _send(ws, {"type": "powerguesser/review/list"}))["candidates"]
     ]
-    assert f"device_{uuid_b}" not in values
+    assert uuid_b not in values
     assert "sig-heater" not in values
 
     # The survivor keeps the absorbed alias; the issue for B is deleted.
@@ -866,9 +762,7 @@ async def test_merge_candidate_into_device_holds_a_marker_not_a_version(
     rec_before = copy.deepcopy(devices.record(dev_uuid))
 
     # Merge the unconfirmed candidate into the device through the Review flow.
-    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
-    assert res_after["type"] is FlowResultType.FORM
-    assert res_after["step_id"] == "review"
+    await _merge_candidate(hass, entry, dev_uuid)
 
     # D-01: nothing but the marker moved.
     rec = devices.record(dev_uuid)
@@ -914,14 +808,15 @@ async def test_merge_candidate_into_device_holds_a_marker_not_a_version(
 async def test_confirmed_target_merge_sources_include_unconfirmed_switched(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """A confirmed device's merge sources are the other confirmed devices plus
-    the visible unconfirmed switched candidates: never a program candidate,
-    never a retired device, never the device itself (D-13, C3)."""
+    """A confirmed device's merge sources are the visible unconfirmed switched
+    candidates: never a program candidate, never another device, never a retired
+    device, never the device itself (D-13, C3, D-07)."""
     entry, entities = await _setup_two_devices(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
@@ -939,34 +834,23 @@ async def test_confirmed_target_merge_sources_include_unconfirmed_switched(
     sup.candidates = record["candidates"]
     await sup._candidates_store.async_save(record)
 
-    # The device menu offers Merge while either kind of source exists.
-    res_dev = await _open_device_menu(hass, entry, uuid_a)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "merge" in res_dev["menu_options"]
+    # The device detail offers Add a candidate while a switched candidate exists.
+    ws = await hass_ws_client(hass)
+    detail = await _detail(ws, uuid_a)
+    assert len(detail["merge_candidates"]) > 0
 
-    # The selector lists the other confirmed device and the switched
-    # candidate, never the program candidate or the device itself.
-    res_merge = await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "merge"}
-    )
-    assert res_merge["type"] is FlowResultType.FORM
-    src_opts = res_merge["data_schema"].schema["sources"].config["options"]
-    values = [o["value"] for o in src_opts]
-    assert values == [f"device_{uuid_b}", "sig-kettle-2"]
+    # The list holds the switched candidate, never the program candidate, the
+    # other device or the device itself.
+    values = [row["signature_id"] for row in detail["merge_candidates"]]
+    assert values == ["sig-kettle-2"]
+    assert uuid_b not in values
 
-    # Retire the water heater into the kettle (D-12): the retired device is
-    # no longer a source; the switched candidate still is.
-    res_after = await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": [f"device_{uuid_b}"]}
-    )
-    assert res_after["type"] is FlowResultType.FORM
-    res_dev2 = await _open_device_menu(hass, entry, uuid_a)
-    assert "merge" in res_dev2["menu_options"]
-    res_merge2 = await hass.config_entries.options.async_configure(
-        res_dev2["flow_id"], {"next_step_id": "merge"}
-    )
-    src_opts2 = res_merge2["data_schema"].schema["sources"].config["options"]
-    assert [o["value"] for o in src_opts2] == ["sig-kettle-2"]
+    # Retire the water heater into the kettle as 0.7.0 did: the retired device
+    # is no source; the switched candidate still is.
+    await _retire(hass, entry, uuid_a, uuid_b)
+    detail2 = await _detail(ws, uuid_a)
+    assert len(detail2["merge_candidates"]) > 0
+    assert [row["signature_id"] for row in detail2["merge_candidates"]] == ["sig-kettle-2"]
 
 
 # --- Plan 04-12 Task 3: retrains never collide with learning runs, survive
@@ -1058,23 +942,23 @@ async def _setup_device_with_candidate(
     return entry, sub.data["device_uuid"]
 
 
-async def _merge_candidate_via_flow(
+async def _merge_candidate(
     hass: HomeAssistant,
     entry: ConfigEntry,
     dev_uuid: str,
     source_sig: str = "sig-kettle-2150",
-) -> dict[str, Any]:
-    """Open the device menu, pick Merge and submit the candidate source."""
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "merge" in res_dev["menu_options"]
-    res_merge = await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "merge"}
+) -> None:
+    """Merge the visible candidate into the device with the tokens the panel read."""
+    hub = entry.runtime_data
+    cand = next(
+        c for c in hub.learning.visible_candidates() if c["signature_id"] == source_sig
     )
-    assert res_merge["type"] is FlowResultType.FORM
-    assert res_merge["step_id"] == "device_merge"
-    return await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": [source_sig]}
+    await review_actions.async_merge_device(
+        hub,
+        dev_uuid,
+        [source_sig],
+        expect_v=int(hub.devices.record(dev_uuid)["active_v"]),
+        source_expects={source_sig: review_actions.candidate_token(hub, cand)},
     )
 
 
@@ -1116,8 +1000,7 @@ async def test_refit_waits_for_running_learning(
     await started.wait()
 
     # Merge while the run is held: queued as pending, the marker written, no refit.
-    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
-    assert res_after["type"] is FlowResultType.FORM
+    await _merge_candidate(hass, entry, dev_uuid)
     rec = devices.record(dev_uuid)
     assert rec["pending_refit"] is True
     assert rec["last_refit"] is None
@@ -1168,8 +1051,7 @@ async def test_learn_refused_during_refit(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _held)
 
-    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
-    assert res_after["type"] is FlowResultType.FORM
+    await _merge_candidate(hass, entry, dev_uuid)
     await started.wait()
     assert sup.coordinator.data["running_job"] == "refit"
 
@@ -1301,8 +1183,7 @@ async def test_refit_failure_keeps_version(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _fail)
 
-    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
-    assert res_after["type"] is FlowResultType.FORM
+    await _merge_candidate(hass, entry, dev_uuid)
     assert sup.run_task is not None
     await sup.run_task
 
@@ -1399,8 +1280,7 @@ async def test_gate_failed_refit_proposes_nothing(
     devices = entry.runtime_data.devices
     versions_before = copy.deepcopy(devices.record(dev_uuid)["versions"])
 
-    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
-    assert res_after["type"] is FlowResultType.FORM
+    await _merge_candidate(hass, entry, dev_uuid)
     assert sup.run_task is not None
     await sup.run_task
 
@@ -1455,8 +1335,7 @@ async def test_refit_running_job_reported(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _held)
 
-    res_after = await _merge_candidate_via_flow(hass, entry, dev_uuid)
-    assert res_after["type"] is FlowResultType.FORM
+    await _merge_candidate(hass, entry, dev_uuid)
     await started.wait()
 
     state = hass.states.get("sensor.powerguesser_learning_status")
@@ -1524,9 +1403,19 @@ async def test_later_run_maps_absorbed_signature_to_merged(
     uuid_a = sub_a.data["device_uuid"]
     uuid_b = sub_b.data["device_uuid"]
 
-    # Merge the water heater into the kettle.
-    await _merge_devices(hass, entry, uuid_a, uuid_b)
+    # The water heater is retired into the kettle as 0.7.0 left it: the record
+    # is retired and its signature a kettle alias, and the Review store holds
+    # the merged decision the old merge wrote for the absorbed signature.
+    await _retire(hass, entry, uuid_a, uuid_b)
     assert devices.record(uuid_b)["status"] == "retired"
+    target_rec = devices.record(uuid_a)
+    source_rec = devices.record(uuid_b)
+    await sup.review.async_merge(
+        sig_a,
+        sup._device_fingerprint(target_rec),
+        [(sig_b, sup._device_fingerprint(source_rec))],
+        label=str(target_rec.get("name") or sig_a),
+    )
 
     # --- Run 2: the kettle load changed (renamed state -> proposal for A);
     # the water-heater load is proposed again (matches the absorbed signature) ---
@@ -1547,3 +1436,233 @@ async def test_later_run_maps_absorbed_signature_to_merged(
     assert rec_a["status"] == "confirmed"
     assert rec_a["pending_proposal"] is not None
     assert devices.update_available(uuid_a) is True
+
+
+# --- Merge undo, rollback and merge read models (the former options-flow steps) -----
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def _selectable_versions(detail: dict[str, Any]) -> list[int]:
+    """The versions the panel offers to restore: not active, not a rolled-back merge."""
+    return [
+        row["v"]
+        for row in detail["versions"]
+        if not row["active"] and not (row["merge"] or {}).get("rolled_back")
+    ]
+
+
+async def _propose_a_merge(
+    hass: HomeAssistant,
+    entry: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    source_sigs: list[str],
+    *,
+    target_sig: str = "sig-kettle-2k",
+) -> str:
+    """Start a marker merge and run the gated refit so a merge PROPOSAL is pending."""
+    devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    uuid = devices.device_for_signature(target_sig)
+    assert uuid is not None
+    await _start_marker_merge(sup, uuid, target_sig, source_sigs, monkeypatch)
+    _install_refit(monkeypatch, _gated_verdict())
+    await sup._async_run_refit(uuid)
+    await hass.async_block_till_done()
+    assert devices.record(uuid)["pending_proposal"] is not None
+    return uuid
+
+
+async def test_detail_offers_undo_merge_only_when_available(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The device detail carries merge_undo only while the merge is undoable."""
+    entry = await _setup_confirmed_kettle(
+        hass, energy_manager, std_prefs, hass_storage,
+        [make_switched_candidate("sig-cand-a", "Cand A", rise_w=2150.0)],
+    )
+    devices = entry.runtime_data.devices
+    uuid = devices.device_for_signature("sig-kettle-2k")
+    ws = await hass_ws_client(hass)
+
+    detail = await _detail(ws, uuid)
+    assert detail["merge_undo"] is None
+    assert [row["v"] for row in detail["versions"] if not row["active"]] == []  # one version only
+
+    await _accept_a_merge(hass, entry, monkeypatch, ["sig-cand-a"])
+
+    detail = await _detail(ws, uuid)
+    assert detail["merge_undo"]["state"] == "available"
+    assert [row["v"] for row in detail["versions"] if not row["active"]] != []
+
+
+async def test_rollback_not_offered_after_an_undo_leaves_no_selectable_version(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review L423@3fab1ca: no version to restore once the only other version is a rolled-back merge."""
+    entry = await _setup_confirmed_kettle(
+        hass, energy_manager, std_prefs, hass_storage,
+        [make_switched_candidate("sig-cand-a", "Cand A", rise_w=2150.0)],
+    )
+    devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    uuid, merge_v = await _accept_a_merge(hass, entry, monkeypatch, ["sig-cand-a"])
+    assert len(devices.record(uuid)["versions"]) == merge_v  # two versions
+
+    await sup.async_undo_merge(uuid)
+    await hass.async_block_till_done()
+
+    detail = await _detail(await hass_ws_client(hass), uuid)
+    # Two stored versions, but the only non-active one is the rolled-back merge.
+    assert len(devices.record(uuid)["versions"]) == 2
+    assert _selectable_versions(detail) == []
+    assert detail["merge_undo"] is None
+
+
+async def test_undo_merge_names_the_merged_candidates_and_undoes(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The undo view names the merged candidates; undoing returns the device to the version before."""
+    entry = await _setup_confirmed_kettle(
+        hass, energy_manager, std_prefs, hass_storage,
+        [make_switched_candidate("sig-cand-a", "Cand A", rise_w=2150.0)],
+    )
+    devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    uuid, merge_v = await _accept_a_merge(hass, entry, monkeypatch, ["sig-cand-a"])
+
+    detail = await _detail(await hass_ws_client(hass), uuid)
+    assert detail["merge_undo"]["merged_names"] == ["Cand A"]
+
+    await review_actions.async_undo_merge(entry.runtime_data, uuid, expect_v=merge_v)
+    await hass.async_block_till_done()
+    assert devices.record(uuid)["active_v"] == merge_v - 1
+    assert sup.review.decisions["sig-cand-a"]["merge_outcome"]["reason"] == "undone"
+
+
+async def test_rollback_excludes_rolled_back_merge_version_and_undoes_implicitly(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rollback past an un-rolled merge undoes it; a rolled-back merge is not selectable."""
+    entry = await _setup_confirmed_kettle(
+        hass, energy_manager, std_prefs, hass_storage,
+        [make_switched_candidate("sig-cand-a", "Cand A", rise_w=2150.0)],
+    )
+    devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    uuid, merge_v = await _accept_a_merge(hass, entry, monkeypatch, ["sig-cand-a"])
+    # A newer, non-merge version on top of the merge.
+    devices.record(uuid)["pending_proposal"] = {
+        "artefact": make_switched_candidate("sig-kettle-2k", "Kettle"),
+        "run_id": "run-2",
+        "proposed_at": "2026-12-02T00:00:00+00:00",
+        "trained_at": "2026-12-02T00:00:00+00:00",
+        "scores": {},
+    }
+    top_v = await devices.async_accept_proposal(uuid)
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+
+    detail = await _detail(ws, uuid)
+    values = [str(v) for v in _selectable_versions(detail)]
+    assert str(merge_v) in values  # the un-rolled merge version is selectable
+    below = next(row for row in detail["versions"] if row["v"] == 1)
+    assert below["undoes_merge"] is True  # restoring it also undoes the merge
+
+    await review_actions.async_rollback_version(
+        entry.runtime_data, uuid, 1, expect_v=top_v
+    )
+    await hass.async_block_till_done()
+    rec = devices.record(uuid)
+    assert rec["active_v"] == 1
+    assert sup.review.decisions["sig-cand-a"]["merge_outcome"]["reason"] == "undone"
+    version = next(v for v in rec["versions"] if v["v"] == merge_v)
+    assert version["merge"]["rolled_back_at"] is not None
+
+    # The rolled-back merge version is excluded from a later restore.
+    detail2 = await _detail(ws, uuid)
+    values2 = [str(v) for v in _selectable_versions(detail2)]
+    assert str(merge_v) not in values2
+    assert str(top_v) in values2
+    assert not any(row["undoes_merge"] for row in detail2["versions"])
+
+
+async def test_pending_merge_shows_and_disappears_with_a_proposal(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S31 pending merge: shown by name while a marker exists and no proposal, gone with the proposal."""
+    entry = await _setup_confirmed_kettle(
+        hass, energy_manager, std_prefs, hass_storage,
+        [make_switched_candidate("sig-cand-a", "Cand A", rise_w=2150.0)],
+    )
+    devices = entry.runtime_data.devices
+    sup = entry.runtime_data.learning
+    uuid = devices.device_for_signature("sig-kettle-2k")
+    ws = await hass_ws_client(hass)
+
+    # A marker with no proposal pending: the block names the merged candidates.
+    await _start_marker_merge(sup, uuid, "sig-kettle-2k", ["sig-cand-a"], monkeypatch)
+    detail = await _detail(ws, uuid)
+    assert detail["pending_merge"]["names"] == ["Cand A"]
+
+    # Once the refit produces a merge proposal, the block disappears.
+    _install_refit(monkeypatch, _gated_verdict())
+    await sup._async_run_refit(uuid)
+    await hass.async_block_till_done()
+    detail = await _detail(ws, uuid)
+    assert detail["pending_merge"] is None
+
+
+async def test_merge_proposal_carries_the_merge_preview(
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S31 proposal: a merge proposal carries the merge-preview figures and never reads as a learning run."""
+    entry = await _setup_confirmed_kettle(
+        hass, energy_manager, std_prefs, hass_storage,
+        [make_switched_candidate("sig-cand-a", "Cand A", rise_w=2150.0)],
+    )
+    uuid = await _propose_a_merge(hass, entry, monkeypatch, ["sig-cand-a"])
+
+    proposal = (await _detail(await hass_ws_client(hass), uuid))["proposal"]
+    assert proposal["n_added_runs"] == 1
+    assert proposal["n_already_counted"] is not None
+    assert proposal["kept_x"] is not None and proposal["kept_y"] is not None
+    assert proposal["source"] == "merge"
+    assert (proposal["active_S"], proposal["proposed_S"]) == (0.6, 0.61)
+
+
+def test_strings_json_equals_en_translations() -> None:
+    """strings.json and translations/en.json stay byte-identical (S31 contract)."""
+    strings = (_REPO / "custom_components/powerguesser/strings.json").read_bytes()
+    en = (_REPO / "custom_components/powerguesser/translations/en.json").read_bytes()
+    assert strings == en

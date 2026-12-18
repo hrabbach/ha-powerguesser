@@ -29,6 +29,9 @@ const OUT_DIR = resolve(here, "../node_modules/.cache/audit");
  *  session would otherwise reuse a daemon bound to the default browser and
  *  ignore `--cdp-url`. */
 const FORCED = process.argv.includes("--forced-colors");
+/** An optional `--only=<scenario>`: run just that scenario of the surface (a
+ *  developer's one-state look, the page's own `only` parameter). */
+const ONLY = (process.argv.find((arg) => arg.startsWith("--only=")) ?? "").slice(7);
 const SESSION = FORCED ? "pg11forced" : "pg11";
 const THEMES = ["light", "dark", "orange", "purple"];
 const LANGS = ["en", "de"];
@@ -259,6 +262,42 @@ let lines = 0;
 let combinations = 0;
 const cells = new Set();
 
+/** One extra forced-colours page load ending in the named scenario, with a
+ *  screenshot (matrix 130's by-eye review). */
+async function forcedShot(surfaceName, name, width, height, only) {
+  const cfg = [
+    "light",
+    "en",
+    String(width),
+    String(height),
+    width < 840 ? "1" : "0",
+    "0",
+    surfaceName,
+    only,
+  ].join(",");
+  const index = server.reports.length;
+  await runBrowser(["set-viewport", "--width", String(width), "--height", String(height)]);
+  await runBrowser(["navigate", `${server.url}/?cfg=${cfg}`]);
+  const report = await server.nextReport(index);
+  for (const line of report.lines ?? []) {
+    // A FAIL in a by-eye state is a real defect: count it.
+    if (!String(line).startsWith("PASS")) {
+      failures += 1;
+      // eslint-disable-next-line no-console
+      console.log(`forced/${surfaceName}/${name} ${line}`);
+    }
+  }
+  await runBrowser([
+    "screenshot",
+    "--json",
+    "--output",
+    resolve(OUT_DIR, `forced-${surfaceName}-${name}.jpeg`),
+    "--full-page",
+  ]);
+  // eslint-disable-next-line no-console
+  console.log(`forced-colors screenshot: forced-${surfaceName}-${name}.jpeg`);
+}
+
 try {
   if (FORCED) {
     await startForcedBrowser();
@@ -272,6 +311,15 @@ try {
         `forced-colors: the emulation is not active (matchMedia = ${JSON.stringify(probe)})`,
       );
     }
+  }
+  if (FORCED) {
+    // A just-launched Chrome gives its first document no focus (`document.hasFocus()`
+    // is false), and an unfocused document draws no focus ring, so a surface that
+    // checks the ring (deep-link, V4) failed on its first page load only. One
+    // throwaway screenshot of a blank page focuses the window before the first
+    // real page load; nothing is measured on it.
+    await runBrowser(["navigate", "about:blank"]);
+    await runBrowser(["screenshot", "--json", "--output", resolve(OUT_DIR, "forced-warmup.jpeg")]);
   }
   for (const theme of themes) {
     for (const lang of LANGS) {
@@ -290,7 +338,7 @@ try {
           "0",
           surface,
         ].join(",");
-        const url = `${server.url}/?cfg=${cfg}`;
+        const url = `${server.url}/?cfg=${cfg}${ONLY === "" ? "" : `&only=${ONLY}`}`;
         const index = server.reports.length;
         await runBrowser(["set-viewport", "--width", String(width), "--height", String(height)]);
         await runBrowser(["navigate", url]);
@@ -332,6 +380,41 @@ try {
           "--full-page",
         ]);
       }
+    }
+  }
+  if (FORCED && surface === "settings") {
+    // Matrix 130: the owner reviews the LLM card, the consent block, the phases
+    // card, the sessions card, the Versions card and both dialogs by eye, each as
+    // its own page load ending in `only` (the audit never sets `only`).
+    const shots = [
+      ["llm-card", 1280, 900, "llm-key-set"],
+      ["llm-populated", 360, 740, "populated"],
+      ["consent-block", 360, 740, "consent-needed-with-estimate"],
+      ["phases-card", 360, 740, "phases-truncated-300"],
+      ["options-card", 360, 740, "options-names-desc"],
+      ["sessions-card", 360, 740, "sessions-ten-running"],
+    ];
+    for (const [name, width, height, only] of shots) {
+      await forcedShot(surface, name, width, height, only);
+    }
+  }
+  if (FORCED && surface === "settings-devices") {
+    for (const [name, width, height, only] of [
+      ["phases-card", 1280, 900, "phases-truncated-300"],
+      ["sessions-card", 1280, 900, "sessions-ten-running"],
+      ["phases-other", 360, 740, "phases-other-sensor"],
+    ]) {
+      await forcedShot(surface, name, width, height, only);
+    }
+  }
+  if (FORCED && surface === "versions") {
+    for (const [name, width, height, only] of [
+      ["versions-card", 1280, 900, "twenty-versions"],
+      ["versions-narrow", 360, 740, "twenty-versions"],
+      ["rollback-dialog", 1280, 900, "rollback-merge-note"],
+      ["rename-dialog", 1280, 900, "rename-open"],
+    ]) {
+      await forcedShot(surface, name, width, height, only);
     }
   }
   if (FORCED && surface === "resembles") {

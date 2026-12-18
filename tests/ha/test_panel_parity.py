@@ -1,11 +1,11 @@
-"""Panel vs options-flow parity for the review mutations (SC2, D-14).
+"""What the panel's review and proposal commands write (SC2, D-14).
 
-Plan 10-07 Task 1: the panel's ``review/confirm`` and ``review/rename`` call the
-same ``review_actions`` functions the options flow calls, so the visible list,
-the decision records and the device records after an action equal those of the
-options-flow path on the same seeded store. Parametrized over surface in
-(``panel``, ``options_flow``) and action in (``confirm``, ``rename``); plan 10-08
-adds ``dismiss`` and ``merge`` to the same parametrization.
+The EXPECTED snapshots pin what the panel writes: after the panel's
+``review/confirm``, ``review/rename``, ``review/dismiss`` and ``review/merge`` on
+the seeded store, the visible list, the decision records and the device records
+equal the normalised snapshot of that action. The same holds for
+``devices/proposal/accept`` on the device record. The snapshots were first
+proved equal to what the options flow wrote, before that flow was retired.
 """
 
 import copy
@@ -19,7 +19,6 @@ from homeassistant.core import HomeAssistant
 from custom_components.powerguesser.const import REVIEW_STORE_KEY
 from tests.conftest import (
     async_confirm_candidate,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -29,11 +28,10 @@ from tests.conftest import (
 # One name for both actions: both surfaces normalise it to this value.
 MUTATION_NAME = "Wasserkocher"
 
-SURFACES = ("panel", "options_flow")
 ACTIONS = ("confirm", "rename", "dismiss", "merge")
 
-# The normalised snapshot each action must produce on the seeded store, whatever
-# the surface. Timestamps, fingerprints and uuids are normalised away.
+# The normalised snapshot each action must produce on the seeded store.
+# Timestamps, fingerprints and uuids are normalised away.
 EXPECTED: dict[str, dict[str, Any]] = {
     "rename": {
         "visible": ["sig-oven", "sig-kettle", "sig-toaster"],
@@ -111,7 +109,7 @@ async def _setup_store(
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
 ) -> Any:
-    """Seed the kettle/oven/toaster store and set up the entry via the flow."""
+    """Seed the kettle/oven/toaster store and set up the entry via the config flow."""
     energy_manager.data = copy.deepcopy(std_prefs)
     _set_std_powers(hass)
     seed_candidates(
@@ -169,44 +167,6 @@ async def _run_panel(hass: HomeAssistant, ws: Any, action: str) -> None:
     assert answer["success"], answer
 
 
-async def _run_options(hass: HomeAssistant, entry: Any, action: str) -> None:
-    """Run one action through the options flow steps."""
-    if action == "confirm":
-        await async_confirm_candidate(hass, entry, "sig-kettle", MUTATION_NAME)
-        return
-    if action == "merge":
-        res_review = await async_open_options_step(hass, entry, "review")
-        res_cand = await hass.config_entries.options.async_configure(
-            res_review["flow_id"], {"candidate": "sig-oven"}
-        )
-        res_merge = await hass.config_entries.options.async_configure(
-            res_cand["flow_id"], {"next_step_id": "merge"}
-        )
-        await hass.config_entries.options.async_configure(
-            res_merge["flow_id"], {"sources": ["sig-kettle", "sig-toaster"]}
-        )
-        return
-    if action == "dismiss":
-        res_review = await async_open_options_step(hass, entry, "review")
-        res_cand = await hass.config_entries.options.async_configure(
-            res_review["flow_id"], {"candidate": "sig-kettle"}
-        )
-        await hass.config_entries.options.async_configure(
-            res_cand["flow_id"], {"next_step_id": "dismiss"}
-        )
-        return
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-kettle"}
-    )
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": MUTATION_NAME}
-    )
-
-
 def _snapshot(entry: Any, hass_storage: dict[str, Any]) -> dict[str, Any]:
     """The surface-independent result snapshot: visible ids, decisions, device names."""
     hub = entry.runtime_data
@@ -235,30 +195,25 @@ def _snapshot(entry: Any, hass_storage: dict[str, Any]) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("action", ACTIONS)
-@pytest.mark.parametrize("surface", SURFACES)
-async def test_panel_and_options_flow_parity(
+async def test_panel_action_store_result(
     recorder_mock: Any,
     hass: HomeAssistant,
     hass_ws_client: Any,
     hass_storage: dict[str, Any],
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
-    surface: str,
     action: str,
 ) -> None:
-    """Panel and options flow produce the same store result for confirm and rename (SC2)."""
+    """Each panel review command leaves the store in the snapshot EXPECTED for it (SC2)."""
     entry = await _setup_store(hass, hass_storage, energy_manager, std_prefs)
 
-    if surface == "panel":
-        await _run_panel(hass, await hass_ws_client(hass), action)
-    else:
-        await _run_options(hass, entry, action)
+    await _run_panel(hass, await hass_ws_client(hass), action)
     await hass.async_block_till_done()
 
     assert _snapshot(entry, hass_storage) == EXPECTED[action]
 
 
-# --- Plan 13-06: proposal accept parity through the shared review_actions backend ---
+# --- Plan 13-06: proposal accept through the shared review_actions backend ---
 
 PROPOSAL_AT = "2026-11-19T00:00:00Z"
 
@@ -297,16 +252,6 @@ async def _run_proposal_accept_panel(hass: HomeAssistant, ws: Any, uuid: str) ->
     assert answer["success"], answer
 
 
-async def _run_proposal_accept_options(hass: HomeAssistant, entry: Any, uuid: str) -> None:
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_dev = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{uuid}"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "accept_update"}
-    )
-
-
 def _device_record_snapshot(entry: Any, uuid: str) -> dict[str, Any]:
     rec = entry.runtime_data.devices.record(uuid)
     return {
@@ -316,25 +261,20 @@ def _device_record_snapshot(entry: Any, uuid: str) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("surface", SURFACES)
-async def test_panel_and_options_flow_proposal_accept_parity(
+async def test_panel_proposal_accept_store_result(
     recorder_mock: Any,
     hass: HomeAssistant,
     hass_ws_client: Any,
     hass_storage: dict[str, Any],
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
-    surface: str,
 ) -> None:
-    """Accepting the same proposal through either surface leaves an identical device record (D-03)."""
+    """The panel's accept leaves the device record with version 2 active and no pending proposal (D-03)."""
     entry, uuid = await _setup_device_with_proposal(
         hass, hass_storage, energy_manager, std_prefs
     )
 
-    if surface == "panel":
-        await _run_proposal_accept_panel(hass, await hass_ws_client(hass), uuid)
-    else:
-        await _run_proposal_accept_options(hass, entry, uuid)
+    await _run_proposal_accept_panel(hass, await hass_ws_client(hass), uuid)
     await hass.async_block_till_done()
 
     assert _device_record_snapshot(entry, uuid) == {

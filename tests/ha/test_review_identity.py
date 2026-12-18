@@ -8,6 +8,7 @@ import pytest
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
 
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.const import REVIEW_STORE_KEY
 from custom_components.powerguesser.engine.learning.artefact import (
     Box,
@@ -18,7 +19,6 @@ from custom_components.powerguesser.engine.learning.identity import match_identi
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -123,13 +123,7 @@ async def test_dismissed_candidate_stays_dismissed_in_next_run(
     sig_keep = cands_run1[1]["signature_id"]
 
     # User dismisses first candidate
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_dismiss}
-    )
-    await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "dismiss"}
-    )
+    await review_actions.async_dismiss_candidate(entry.runtime_data, sig_dismiss)
 
     # After dismissal, 1 candidate remains visible
     assert len(sup.visible_candidates()) == 1
@@ -242,16 +236,7 @@ async def test_named_candidate_label_survives_label_change(
     sig_id = cand["signature_id"]
 
     # User names it "Wasserkocher"
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_id}
-    )
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": "Wasserkocher"}
-    )
+    await review_actions.async_rename_candidate(entry.runtime_data, sig_id, "Wasserkocher")
 
     # --- Run 2: the LLM changes the label again ---
     await sup.async_request_run("service")
@@ -348,13 +333,7 @@ async def test_near_twin_of_dismissed_stays_hidden(
     sig_x = cand_x["signature_id"]
 
     # User dismisses X
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_x}
-    )
-    await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "dismiss"}
-    )
+    await review_actions.async_dismiss_candidate(entry.runtime_data, sig_x)
 
     # --- Run 2: the same load re-proposed under a larger cluster set ---
     await sup.async_request_run("service")
@@ -402,16 +381,7 @@ async def test_named_candidate_carries_over_in_next_run(
     sig_id = cand["signature_id"]
 
     # User names it "Wasserkocher"
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_id}
-    )
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": "Wasserkocher"}
-    )
+    await review_actions.async_rename_candidate(entry.runtime_data, sig_id, "Wasserkocher")
 
     # --- Run 2 ---
     await sup.async_request_run("service")
@@ -459,16 +429,7 @@ async def test_merged_candidates_carry_over_in_next_run(
     sig_b = cand_b["signature_id"]
 
     # Merge B into A
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_a}
-    )
-    res_merge = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "merge"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": [sig_b]}
-    )
+    await review_actions.async_merge_candidate(entry.runtime_data, sig_a, [sig_b])
 
     # --- Run 2 ---
     await sup.async_request_run("service")
@@ -591,20 +552,9 @@ def _pre_upgrade(candidate: dict[str, Any]) -> dict[str, Any]:
     return pre
 
 
-async def _open_candidate(hass: HomeAssistant, entry: Any, sig_id: str) -> dict[str, Any]:
-    """Open the Review options flow and pick the given candidate."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    return await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_id}
-    )
-
-
-async def _dismiss(hass: HomeAssistant, entry: Any, sig_id: str) -> None:
-    """Dismiss a candidate through the Review options flow."""
-    res_cand = await _open_candidate(hass, entry, sig_id)
-    await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "dismiss"}
-    )
+async def _dismiss(entry: Any, sig_id: str) -> None:
+    """Dismiss a candidate through the shared review backend."""
+    await review_actions.async_dismiss_candidate(entry.runtime_data, sig_id)
 
 
 async def test_dismiss_pre_upgrade_candidate_records_computed_fingerprint(
@@ -619,7 +569,7 @@ async def test_dismiss_pre_upgrade_candidate_records_computed_fingerprint(
     entry = await _setup_seeded(hass, energy_manager, std_prefs, hass_storage, [candidate])
     sup = entry.runtime_data.learning
 
-    await _dismiss(hass, entry, "sig-kettle")
+    await _dismiss(entry, "sig-kettle")
 
     decision = sup.review.decisions["sig-kettle"]
     assert decision["status"] == "dismissed"
@@ -643,22 +593,10 @@ async def test_rename_and_merge_pre_upgrade_candidates_record_fingerprints(
     sup = entry.runtime_data.learning
 
     # Rename the target.
-    res_cand = await _open_candidate(hass, entry, "sig-a")
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": "Kettle A"}
-    )
+    await review_actions.async_rename_candidate(entry.runtime_data, "sig-a", "Kettle A")
 
     # Merge the source into the target.
-    res_cand = await _open_candidate(hass, entry, "sig-a")
-    res_merge = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "merge"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": ["sig-b"]}
-    )
+    await review_actions.async_merge_candidate(entry.runtime_data, "sig-a", ["sig-b"])
 
     decisions = sup.review.decisions
     assert decisions["sig-a"]["fingerprint"] == SignatureArtefact.from_dict(target).fingerprint()
@@ -769,7 +707,7 @@ async def test_dismissed_shape_suppresses_twin_after_leaving_candidates(
     entry = await _setup_seeded(hass, energy_manager, std_prefs, hass_storage, [prior])
     sup = entry.runtime_data.learning
 
-    await _dismiss(hass, entry, "sig-prior")
+    await _dismiss(entry, "sig-prior")
     decisions = sup.review.decisions
     assert decisions["sig-prior"]["status"] == "dismissed"
 

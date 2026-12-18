@@ -21,7 +21,6 @@ import pytest
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
@@ -29,8 +28,8 @@ from pytest_homeassistant.common import async_fire_time_changed
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 
 from tests.conftest import (
+    async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -165,25 +164,8 @@ async def _confirm_and_entities(
     sig_id: str,
     name: str,
 ) -> tuple[str, str, str]:
-    """Review -> candidate menu offers confirm -> confirm; return (uuid, power, energy)."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_id}
-    )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert res_cand["step_id"] == "candidate"
-    menu_options = list(res_cand.get("menu_options") or [])
-    assert "confirm" in menu_options, (
-        f"Confirm not offered for the switched candidate (D-22): {menu_options}"
-    )
-    res_form = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert res_form["type"] is FlowResultType.FORM
-    assert res_form["step_id"] == "confirm"
-    await hass.config_entries.options.async_configure(
-        res_form["flow_id"], {"name": name}
-    )
+    """Confirm the candidate through the shared backend; return (uuid, power, energy)."""
+    await async_confirm_candidate(hass, entry, sig_id, name)
 
     sub = next(s for s in entry.get_subentries_of_type("device") if s.title == name)
     dev_uuid = sub.data["device_uuid"]

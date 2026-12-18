@@ -190,20 +190,6 @@ async def async_read_buffer(
     return await hass.async_add_executor_job(_read)
 
 
-async def async_open_options_step(
-    hass: HomeAssistant, entry: ConfigEntry, step_id: str
-) -> dict[str, Any]:
-    """Open options flow and advance from the menu to step_id."""
-    from homeassistant.data_entry_flow import FlowResultType
-
-    result = await hass.config_entries.options.async_init(entry.entry_id)
-    assert result["type"] is FlowResultType.MENU
-    result2 = await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": step_id}
-    )
-    return result2
-
-
 def load_llm_cassette(file: str, name: str) -> dict[str, Any]:
     """Read named fixture from tests/fixtures/llm/<file>.json."""
     import json
@@ -654,25 +640,58 @@ async def async_confirm_candidate(
     entry: ConfigEntry,
     sig_id: str,
     name: str,
-) -> dict[str, Any]:
-    """Open Review, pick the candidate, choose Confirm and submit the name."""
-    from homeassistant.data_entry_flow import FlowResultType
+    *,
+    override: bool = False,
+) -> str | None:
+    """Confirm a candidate through the shared backend and return the device's uuid.
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_id}
+    Calls ``review_actions.async_confirm_candidate`` with the entry's hub, the
+    same function the panel and the options flow use, waits for the loop to
+    settle and returns the uuid of the confirmed device owning ``sig_id``.
+    """
+    from custom_components.powerguesser import review_actions
+
+    await review_actions.async_confirm_candidate(
+        entry.runtime_data, sig_id, name, override=override
     )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert res_cand["step_id"] == "candidate"
-    res_form = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "confirm"}
+    await hass.async_block_till_done()
+    return entry.runtime_data.devices.device_for_signature(sig_id)
+
+
+async def async_mark_retired(hub: Any, source_uuid: str, into_uuid: str) -> None:
+    """Bring a confirmed record into the state a 0.7.0 device-to-device merge left behind.
+
+    Release 0.8.0 has no writer for this state (D-07): the merge of one confirmed
+    device into another is gone. A device that 0.7.0 retired is still read, listed
+    nowhere, kept unavailable and reported, so those tests need such a record
+    without calling production merge code. The helper sets status ``retired``,
+    ``retired_into`` and no pending proposal on the source, appends the source's
+    signature and its aliases to the target's aliases, then runs the save,
+    detector rebuild, republish and retired-issue check that 0.7.0's merge ran.
+    0.7.0's merge also returned the candidates of a pending-merge marker; the
+    helper leaves that out, so it refuses a source that holds one.
+    """
+    devices = hub.devices
+    source = devices.record(source_uuid)
+    target = devices.record(into_uuid)
+    assert source is not None and source.get("status") == "confirmed", source_uuid
+    assert target is not None and target.get("status") == "confirmed", into_uuid
+    assert source_uuid != into_uuid
+    assert not source.get("pending_merge"), (
+        "async_mark_retired leaves out the return of a pending merge's candidates;"
+        " add that step to the helper before using it on such a record"
     )
-    assert res_form["type"] is FlowResultType.FORM
-    assert res_form["step_id"] == "confirm"
-    return await hass.config_entries.options.async_configure(
-        res_form["flow_id"], {"name": name}
-    )
+    target_aliases = target.setdefault("aliases", [])
+    for alias in (source.get("signature_id"), *(source.get("aliases") or [])):
+        if alias and alias not in target_aliases:
+            target_aliases.append(str(alias))
+    source["status"] = "retired"
+    source["retired_into"] = into_uuid
+    source["pending_proposal"] = None
+    await devices._async_save_cold()
+    devices._maybe_rebuild_detector()
+    devices._republish()
+    await devices.async_check_retired_issues()
 
 
 def switched_cluster_ids(request_data: Any) -> list[str]:

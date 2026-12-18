@@ -2,11 +2,11 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-import math
 
 import numpy as np
 
 from ..reader import (
+    grid_len,
     gross_on_read,
     load_gross_layout,
     load_phase_sign,
@@ -54,7 +54,7 @@ def resample_hold(
     """
     if end_ms <= start_ms:
         return np.empty(0, dtype=np.float64)
-    num_points = math.ceil((end_ms - start_ms) / step_ms)
+    num_points = grid_len(start_ms, end_ms, step_ms)
     out = np.full(num_points, np.nan, dtype=np.float64)
     if not rows:
         return out

@@ -33,6 +33,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 import homeassistant.util.dt as dt_util
 
+from . import settings
 from .consent import ConsentStore, consent_valid, format_origin
 from .review_store import ReviewStore, normalise_name, resolve_session_target
 from .const import (
@@ -84,6 +85,8 @@ from .const import (
     MAX_REPAIR_TURNS,
     MERGE_MARKER_STALE_HOURS,
     MIN_LEARNING_DAYS,
+    PANEL_LINK_BUDGET,
+    PANEL_LINK_LLM,
     PREPARE_DEBOUNCE_S,
     PREPARE_DIR,
     PREPARE_STARTUP_DELAY_S,
@@ -562,8 +565,8 @@ class LearningSupervisor:
             if isinstance(stored_error, str):
                 secrets = secret_text_forms(
                     endpoint_secrets(
-                        str(self.entry.data.get(CONF_LLM_API_KEY) or ""),
-                        str(self.entry.data.get(CONF_LLM_BASE_URL) or ""),
+                        str(settings.data_value(self.entry, CONF_LLM_API_KEY) or ""),
+                        str(settings.data_value(self.entry, CONF_LLM_BASE_URL) or ""),
                     )
                 )
                 scrubbed = redact_secrets(stored_error, secrets)
@@ -832,11 +835,11 @@ class LearningSupervisor:
             self._unsub_schedule()
             self._unsub_schedule = None
 
-        if self.entry.options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE) != "weekly":
+        if settings.option(self.entry, CONF_SCHEDULE, DEFAULT_SCHEDULE) != "weekly":
             return
 
         hour, minute, second = _schedule_time_parts(
-            self.entry.options.get(CONF_SCHEDULE_TIME, DEFAULT_SCHEDULE_TIME)
+            settings.option(self.entry, CONF_SCHEDULE_TIME, DEFAULT_SCHEDULE_TIME)
         )
 
         self._unsub_schedule = async_track_time_change(
@@ -856,7 +859,7 @@ class LearningSupervisor:
         recompute it. A key change (an options or a time-zone change) or a passed
         instant recomputes. Memory only (review OpenCode LOW L202@45c1e89).
         """
-        options = self.entry.options
+        options = settings.options_view(self.entry)
         key = (
             options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE),
             options.get(CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY),
@@ -877,11 +880,11 @@ class LearningSupervisor:
 
     async def _async_on_schedule(self, now: datetime) -> None:
         """Handle weekly scheduled time event."""
-        if self.entry.options.get(CONF_SCHEDULE, DEFAULT_SCHEDULE) != "weekly":
+        if settings.option(self.entry, CONF_SCHEDULE, DEFAULT_SCHEDULE) != "weekly":
             return
 
-        wday_opt = self.entry.options.get(
-            CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY
+        wday_opt = settings.option(
+            self.entry, CONF_SCHEDULE_WEEKDAY, DEFAULT_SCHEDULE_WEEKDAY
         )
         target_weekday = WEEKDAYS.index(wday_opt) if wday_opt in WEEKDAYS else 0
         if now.weekday() != target_weekday:
@@ -963,12 +966,12 @@ class LearningSupervisor:
 
     def _evaluate_endpoint_and_consent(self) -> str | None:
         """Evaluate endpoint and consent gates. Return reason or None."""
-        base_url = self.entry.data.get(CONF_LLM_BASE_URL)
-        probe = self.entry.data.get(CONF_LLM_PROBE)
+        base_url = settings.data_value(self.entry, CONF_LLM_BASE_URL)
+        probe = settings.data_value(self.entry, CONF_LLM_PROBE)
         if not base_url or not probe:
             return "no_endpoint"
 
-        names_flag = bool(self.entry.options.get(CONF_SHARE_NAMES, False))
+        names_flag = bool(settings.option(self.entry, CONF_SHARE_NAMES, False))
         if not consent_valid(self.consent_store.record, str(base_url), names_flag):
             return "no_consent"
 
@@ -1286,14 +1289,15 @@ class LearningSupervisor:
         here and never builds a :class:`RunSnapshot`, which would carry the API key
         (T-20-03).
         """
+        options = settings.options_view(self.entry)
         return Caps(
-            run_input=int(self.entry.options.get(CONF_RUN_INPUT_TOKENS, DEFAULT_RUN_INPUT_TOKENS)),
-            run_output=int(self.entry.options.get(CONF_RUN_OUTPUT_TOKENS, DEFAULT_RUN_OUTPUT_TOKENS)),
-            month_input=int(self.entry.options.get(CONF_MONTH_INPUT_TOKENS, DEFAULT_MONTH_INPUT_TOKENS)),
-            month_output=int(self.entry.options.get(CONF_MONTH_OUTPUT_TOKENS, DEFAULT_MONTH_OUTPUT_TOKENS)),
-            month_cost=float(self.entry.options[CONF_MONTH_COST_LIMIT]) if self.entry.options.get(CONF_MONTH_COST_LIMIT) is not None else None,
-            price_input_per_1m=float(self.entry.options[CONF_PRICE_INPUT]) if self.entry.options.get(CONF_PRICE_INPUT) is not None else None,
-            price_output_per_1m=float(self.entry.options[CONF_PRICE_OUTPUT]) if self.entry.options.get(CONF_PRICE_OUTPUT) is not None else None,
+            run_input=int(options.get(CONF_RUN_INPUT_TOKENS, DEFAULT_RUN_INPUT_TOKENS)),
+            run_output=int(options.get(CONF_RUN_OUTPUT_TOKENS, DEFAULT_RUN_OUTPUT_TOKENS)),
+            month_input=int(options.get(CONF_MONTH_INPUT_TOKENS, DEFAULT_MONTH_INPUT_TOKENS)),
+            month_output=int(options.get(CONF_MONTH_OUTPUT_TOKENS, DEFAULT_MONTH_OUTPUT_TOKENS)),
+            month_cost=float(options[CONF_MONTH_COST_LIMIT]) if options.get(CONF_MONTH_COST_LIMIT) is not None else None,
+            price_input_per_1m=float(options[CONF_PRICE_INPUT]) if options.get(CONF_PRICE_INPUT) is not None else None,
+            price_output_per_1m=float(options[CONF_PRICE_OUTPUT]) if options.get(CONF_PRICE_OUTPUT) is not None else None,
         )
 
     def _set_progress(self, stage: str, round_no: int | None = None) -> None:
@@ -1347,15 +1351,19 @@ class LearningSupervisor:
         caps = self._build_caps()
 
         return RunSnapshot(
-            base_url=str(self.entry.data.get(CONF_LLM_BASE_URL, "")),
-            api_key=str(self.entry.data.get(CONF_LLM_API_KEY, "")),
-            model=str(self.entry.data.get(CONF_LLM_MODEL, "")),
-            profile=self.entry.data.get(CONF_LLM_PROBE) or {},
-            names_flag=bool(self.entry.options.get(CONF_SHARE_NAMES, False)),
-            max_tokens=int(self.entry.options.get(CONF_MAX_TOKENS, DEFAULT_MAX_TOKENS)),
+            base_url=str(settings.data_value(self.entry, CONF_LLM_BASE_URL, "")),
+            api_key=str(settings.data_value(self.entry, CONF_LLM_API_KEY, "")),
+            model=str(settings.data_value(self.entry, CONF_LLM_MODEL, "")),
+            profile=settings.data_value(self.entry, CONF_LLM_PROBE) or {},
+            names_flag=bool(settings.option(self.entry, CONF_SHARE_NAMES, False)),
+            max_tokens=int(
+                settings.option(self.entry, CONF_MAX_TOKENS, DEFAULT_MAX_TOKENS)
+            ),
             validated=False,
             caps=caps,
-            truncation_guard=bool(self.entry.options.get(CONF_TRUNCATION_GUARD, True)),
+            truncation_guard=bool(
+                settings.option(self.entry, CONF_TRUNCATION_GUARD, True)
+            ),
         )
 
     def _metered_channel_rows(
@@ -1414,7 +1422,7 @@ class LearningSupervisor:
             CONF_PHASE_L3: "l3",
         }
         phase_opts = {
-            role: self.entry.options.get(conf)
+            role: settings.option(self.entry, conf)
             for conf, role in phase_map.items()
         }
         phase_channels: dict[str, int] = {}
@@ -2015,8 +2023,8 @@ class LearningSupervisor:
 
     async def async_preview_payload(self) -> dict[str, Any]:
         """Return the exact request body the next learning run will send."""
-        base_url = self.entry.data.get(CONF_LLM_BASE_URL)
-        probe = self.entry.data.get(CONF_LLM_PROBE)
+        base_url = settings.data_value(self.entry, CONF_LLM_BASE_URL)
+        probe = settings.data_value(self.entry, CONF_LLM_PROBE)
         if not base_url or not probe:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
@@ -2117,19 +2125,6 @@ class LearningSupervisor:
 
         visible.sort(key=_sort_key)
         return visible
-
-    def review_entries(self) -> list[dict[str, Any]]:
-        """Review list: visible candidates followed by confirmed device entries (C2).
-
-        Candidates keep their signature id as option value; device entries
-        carry option_value ``device_<uuid>`` (Review contract C2). Devices are
-        listed after the candidates, sorted by name then signature_id.
-        """
-        entries = self.visible_candidates()
-        devices = getattr(self.hub, "devices", None)
-        if devices is not None:
-            entries = entries + devices.confirmed_entries()
-        return entries
 
     @property
     def candidates_created_at(self) -> str | None:
@@ -2425,7 +2420,7 @@ class LearningSupervisor:
                 ):
                     # T-09-16: the artefact crosses the process boundary back only
                     # through SignatureArtefact.from_dict; the gate verdict is
-                    # re-attached so the device menu reads one key for both origins.
+                    # re-attached so the device detail reads one key for both origins.
                     art = SignatureArtefact.from_dict(entry["artefact"]).to_dict()
                     gate = entry["artefact"].get("proposal_gate")
                     if isinstance(gate, Mapping):
@@ -2468,12 +2463,10 @@ class LearningSupervisor:
 
         D-27: a candidate whose identity carries "overlaps" (a confirmed or
         retired device's signature it overlaps without being its near twin)
-        shows " — overlaps <device name>" at the end of the label, so the
-        review option, the candidate menu description and the confirm dialog's
-        {candidate} placeholder explain the overlap before the user decides.
-        The note rides inside the whole label, so it reaches every description
-        placeholder only through the existing _escape_markdown calls in
-        config_flow.py. Review-record labels pass include_overlaps=False: the
+        shows " — overlaps <device name>" at the end of the label, so every
+        place that shows the label explains the overlap before the user decides.
+        The note rides inside the whole label, so a caller that renders it as
+        markdown escapes the whole label. Review-record labels pass include_overlaps=False: the
         stored label stays the plain recognition label.
         """
         sig_id = candidate.get("signature_id", "")
@@ -2589,7 +2582,7 @@ class LearningSupervisor:
 
         Plan 14-01 deleted the device branch: a confirmed-device merge is started
         through ``review_actions.async_merge_device`` →
-        ``_async_merge_confirmed_devices`` (guarded and under the review lock), so
+        ``_async_merge_candidates_into_device`` (guarded and under the review lock), so
         a merge decision here only ever joins visible candidates. A
         candidate-to-candidate merge whose target was confirmed in the meantime
         now answers CandidateGone instead of starting an unguarded device merge
@@ -2647,21 +2640,17 @@ class LearningSupervisor:
                 return None
         return None
 
-    async def _async_merge_confirmed_devices(
+    async def _async_merge_candidates_into_device(
         self,
         target_uuid: str,
         target_sig: str,
-        device_sources: list[str] | None,
         candidate_sources: list[str] | None,
     ) -> None:
-        """Merge confirmed devices and/or unconfirmed candidates into a device (D-01, D-04).
+        """Merge unconfirmed candidates into a confirmed device (D-01, MRG-02).
 
-        DEVICE sources (D-04, options flow only) are unchanged: each is retired in
-        place through DeviceRuntime.async_retire and recorded through
-        ReviewStore.async_merge immediately, with no proposal.
-
-        CANDIDATE sources (D-01, MRG-02) write ONE pending-merge marker through
-        devices.async_set_pending_merge — a fresh merge_id, the target's active
+        A confirmed device is never a source (Phase 23 D-07); the caller passes
+        visible switched candidates only. The merge writes ONE pending-merge
+        marker through devices.async_set_pending_merge — a fresh merge_id, the target's active
         version as base_v, and, in request order, each candidate's signature id,
         display name, artefact (decorations stripped) and a copy of its current
         Review decision (pre_merge) — followed by ONE async_request_refit. The
@@ -2673,42 +2662,9 @@ class LearningSupervisor:
         target = devices.record(target_uuid)
         if target is None or target.get("status") != "confirmed":
             raise ValueError(f"Unknown merge target device {target_uuid}")
-        if not device_sources and not candidate_sources:
-            raise ValueError("Sources required for merge")
-        target_fp = self._device_fingerprint(target)
-        target_name = str(target.get("name") or target_sig)
-
-        for source_sig in device_sources or []:
-            source_sig = str(source_sig)
-            source_uuid = devices.device_for_signature(source_sig)
-            # A confirmed device source retires in place (D-12, D-23).
-            source = devices.record(source_uuid) if source_uuid else None
-            if (
-                source is None
-                or source_uuid == target_uuid
-                or source.get("status") != "confirmed"
-            ):
-                raise ValueError(f"Invalid merge source {source_sig!r}")
-            source_fp = self._device_fingerprint(source)
-            await devices.async_retire(str(source_uuid), into=target_uuid)
-            await self.review.async_merge(
-                target_sig,
-                target_fp,
-                [(source_sig, source_fp)],
-                label=target_name,
-            )
-
         candidates = [str(s) for s in candidate_sources or []]
         if not candidates:
-            # WR-02: a device-only merge retires the source(s) and writes the
-            # target's alias, which can change visible_candidates(); push the
-            # count as the candidate path below does (the removed device branch
-            # of async_record_decision always pushed it).
-            new_visible = self.visible_candidates()
-            c_data = dict(self.coordinator.data or {})
-            c_data["pending_candidates"] = len(new_visible)
-            self.coordinator.async_set_updated_data(c_data)
-            return
+            raise ValueError("Sources required for merge")
 
         visible = self.visible_candidates()
         now = dt_util.utcnow().isoformat()
@@ -2887,8 +2843,9 @@ class LearningSupervisor:
         the returned candidate shows without waiting for a publish.
 
         It never takes the review lock: its callers either already hold it or take
-        it (``_async_run_refit``, ``devices.async_retire`` under the caller's
-        review lock, the deferred reconcile task, the startup step).
+        it (``_async_run_refit``, the reconcile that removes a deleted target
+        under the caller's review lock, the deferred reconcile task, the startup
+        step).
         """
         devices = self.hub.devices
         rec = devices.record(uuid)
@@ -3069,14 +3026,14 @@ class LearningSupervisor:
         self, *, immediate: bool = False, is_startup: bool = False
     ) -> None:
         """Check consent and schedule or run prepare to create/update consent issue."""
-        base_url = self.entry.data.get(CONF_LLM_BASE_URL)
-        probe = self.entry.data.get(CONF_LLM_PROBE)
+        base_url = settings.data_value(self.entry, CONF_LLM_BASE_URL)
+        probe = settings.data_value(self.entry, CONF_LLM_PROBE)
         if not base_url or not probe:
             self._cancel_prepare_timers()
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CONSENT)
             return
 
-        names_flag = bool(self.entry.options.get(CONF_SHARE_NAMES, False))
+        names_flag = bool(settings.option(self.entry, CONF_SHARE_NAMES, False))
         if consent_valid(self.consent.record, str(base_url), names_flag):
             self._cancel_prepare_timers()
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CONSENT)
@@ -3108,13 +3065,13 @@ class LearningSupervisor:
 
     async def _async_run_prepare_job(self) -> None:
         """Execute prepare stage and create or remove consent issue."""
-        base_url = self.entry.data.get(CONF_LLM_BASE_URL)
-        probe = self.entry.data.get(CONF_LLM_PROBE)
+        base_url = settings.data_value(self.entry, CONF_LLM_BASE_URL)
+        probe = settings.data_value(self.entry, CONF_LLM_PROBE)
         if not base_url or not probe:
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CONSENT)
             return
 
-        names_flag = bool(self.entry.options.get(CONF_SHARE_NAMES, False))
+        names_flag = bool(settings.option(self.entry, CONF_SHARE_NAMES, False))
         if consent_valid(self.consent.record, str(base_url), names_flag):
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CONSENT)
             return
@@ -3143,20 +3100,20 @@ class LearningSupervisor:
             bytes_str = "unknown"
 
         # Re-check consent before creating issue (user may have consented meanwhile)
-        base_url = self.entry.data.get(CONF_LLM_BASE_URL)
+        base_url = settings.data_value(self.entry, CONF_LLM_BASE_URL)
         if not base_url:
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CONSENT)
             return
 
         loc = endpoint_location(base_url)
-        names_flag = bool(self.entry.options.get(CONF_SHARE_NAMES, False))
+        names_flag = bool(settings.option(self.entry, CONF_SHARE_NAMES, False))
         if consent_valid(self.consent.record, str(base_url), names_flag):
             ir.async_delete_issue(self.hass, DOMAIN, ISSUE_LEARNING_CONSENT)
             return
 
         location_str = "local network" if loc.local else "remote"
         transport_str = "https" if loc.transport == "https" else "http, unencrypted"
-        model_str = str(self.entry.data.get(CONF_LLM_MODEL, ""))
+        model_str = str(settings.data_value(self.entry, CONF_LLM_MODEL, ""))
         names_str = "included" if names_flag else "not included"
 
         issue_data = {
@@ -3571,6 +3528,7 @@ class LearningSupervisor:
                 is_persistent=False,
                 config_entry_id=self.entry.entry_id,
                 severity=ir.IssueSeverity.WARNING,
+                learn_more_url=PANEL_LINK_BUDGET,
                 translation_key=ISSUE_LEARNING_CAPPED,
                 translation_placeholders={"cap": cap, "limit": str(limit)},
             )
@@ -3588,11 +3546,11 @@ class LearningSupervisor:
                 self.hass,
                 DOMAIN,
                 ISSUE_LLM_AUTH,
-                is_fixable=True,
+                is_fixable=False,
                 is_persistent=False,
                 config_entry_id=self.entry.entry_id,
-                data={"entry_id": self.entry.entry_id},
                 severity=ir.IssueSeverity.ERROR,
+                learn_more_url=PANEL_LINK_LLM,
                 translation_key=ISSUE_LLM_AUTH,
                 translation_placeholders={"host": endpoint_location(snapshot.base_url).host},
             )
@@ -3732,7 +3690,8 @@ class LearningSupervisor:
                 and not self._stopped
                 and not user_cancelled
                 and bool(
-                    self.entry.options.get(
+                    settings.option(
+                        self.entry,
                         CONF_VALIDATE_AFTER_LEARNING,
                         DEFAULT_VALIDATE_AFTER_LEARNING,
                     )
@@ -4202,11 +4161,11 @@ class LearningSupervisor:
                     self.hass,
                     DOMAIN,
                     ISSUE_LLM_AUTH,
-                    is_fixable=True,
+                    is_fixable=False,
                     is_persistent=False,
                     config_entry_id=self.entry.entry_id,
-                    data={"entry_id": self.entry.entry_id},
                     severity=ir.IssueSeverity.ERROR,
+                    learn_more_url=PANEL_LINK_LLM,
                     translation_key=ISSUE_LLM_AUTH,
                     translation_placeholders={"host": endpoint_location(snapshot.base_url).host},
                 )
@@ -4625,7 +4584,7 @@ class LearningSupervisor:
                     CONF_PHASE_L3: "l3",
                 }
                 phase_opts = {
-                    role: self.entry.options.get(conf)
+                    role: settings.option(self.entry, conf)
                     for conf, role in phase_map.items()
                 }
                 phase_channels: dict[str, int] = {}
@@ -5260,7 +5219,7 @@ class LearningSupervisor:
             self.hass,
             self._async_run_evidence(
                 [str(t.get("signature_id")) for t in cand_targets],
-                device_sources=device_targets,
+                evidence_devices=device_targets,
             ),
             "powerguesser_evidence",
         )
@@ -5344,7 +5303,7 @@ class LearningSupervisor:
         return None
 
     async def _merge_evidence(
-        self, evidence_map: Mapping[str, Any], device_sources: Sequence[Any]
+        self, evidence_map: Mapping[str, Any], evidence_devices: Sequence[Any]
     ) -> None:
         """Merge a stage result into candidates and device evidence (D-07a, T-07-11).
 
@@ -5361,7 +5320,7 @@ class LearningSupervisor:
                 str(source["uuid"]),
                 int(source.get("active_v") or 0),
             )
-            for source in device_sources
+            for source in evidence_devices
         }
         for key, entry in evidence_map.items():
             if not isinstance(entry, dict):
@@ -5412,7 +5371,7 @@ class LearningSupervisor:
             await self._candidates_store.async_save(self._candidates_record)
 
     async def _async_run_evidence(
-        self, sig_ids: Sequence[str], *, device_sources: Sequence[Any] = ()
+        self, sig_ids: Sequence[str], *, evidence_devices: Sequence[Any] = ()
     ) -> None:
         """Run the worker evidence stage for the given candidate signatures.
 
@@ -5441,7 +5400,7 @@ class LearningSupervisor:
                     copy.deepcopy(source["artefact"]),
                     signature_id=f"device:{source['uuid']}",
                 )
-                for source in device_sources
+                for source in evidence_devices
             ]
             now_iso = dt_util.utcnow().isoformat()
             # Plan 11-02 (D-10): the HA time zone reaches the evidence stage so
@@ -5487,7 +5446,7 @@ class LearningSupervisor:
                 _read_evidence, str(res["result"])
             )
 
-            await self._merge_evidence(evidence_map, device_sources)
+            await self._merge_evidence(evidence_map, evidence_devices)
             evidence_succeeded = True
             self._reset_evidence_failures()
         except Exception as err:  # noqa: BLE001 - a stage failure is counted, never raised
@@ -5952,7 +5911,7 @@ class LearningSupervisor:
                     prompt_t, n_bytes, digest_bytes
                 ):
                     raise LearningRunError(
-                        f"prompt_truncated: endpoint reported {prompt_t} prompt tokens for {n_bytes} bytes; if your provider counts tokens differently, turn off the truncation check in the PowerGuesser options, Learning"
+                        f"prompt_truncated: endpoint reported {prompt_t} prompt tokens for {n_bytes} bytes; if your provider counts tokens differently, turn off the truncation check on the Learning options card of the PowerGuesser panel's Training tab"
                     )
                 new_ratio, new_n = update_ratio(calib_ratio, calib_n, prompt_t, n_bytes)
                 calib_ratio = new_ratio
@@ -5964,9 +5923,9 @@ class LearningSupervisor:
             if resp.finish_reason == "length":
                 _LOGGER.warning(
                     "Learning reply hit the per-call completion limit of %d tokens "
-                    "(output_truncated). Raise 'Max completion tokens per call' in the "
-                    "PowerGuesser options, Learning; reasoning models spend hidden "
-                    "reasoning tokens inside this limit.",
+                    "(output_truncated). Raise 'Maximum completion tokens per call' on the "
+                    "Token and cost limits card of the PowerGuesser panel's Training tab; "
+                    "reasoning models spend hidden reasoning tokens inside this limit.",
                     snapshot.max_tokens,
                 )
                 raise LearningRunError("output_truncated")

@@ -147,14 +147,14 @@ async def test_device_set_category_override_refuses_a_foreign_category(
     assert hub.devices.record(uuid)["category_override"] == {}
 
 
-async def test_device_override_survives_version_rollback_and_merge(
+async def test_device_override_survives_version_and_rollback(
     recorder_mock: Any,
     hass: HomeAssistant,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A device's override is outside its versions: a new version, a rollback and a merge keep it."""
+    """A device's override is outside its versions: a new version and a rollback keep it."""
     entry = await _setup(hass, energy_manager, std_prefs, hass_storage)
     hub = entry.runtime_data
     kettle = await _confirm(hass, hub, "sig-kettle", "Kettle")
@@ -180,10 +180,6 @@ async def test_device_override_survives_version_rollback_and_merge(
     assert hub.devices.record(kettle)["active_v"] == 1
     assert hub.devices.record(kettle)["category_override"] == expected
 
-    await hub.learning._async_merge_confirmed_devices(kettle, "sig-kettle", ["sig-oven"], None)
-    await hass.async_block_till_done()
-    assert hub.devices.record(kettle)["category_override"] == expected
-    assert hub.devices.record(kettle)["status"] == "confirmed"
 
 
 # --- the review decision writer ----------------------------------------------

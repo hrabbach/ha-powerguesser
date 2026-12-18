@@ -1,8 +1,8 @@
 """Tests for temporary plug sessions (REV-04, Plan 06-06).
 
 A plug session assigns a spare smart plug to a review candidate or a confirmed
-device for a period. These tests drive the real options flow and the real hub so
-the session record, the live remainder subtraction, the session buffer channel
+device for a period. These tests drive the panel's shared backend (``settings_actions.async_start_session``
+and ``async_end_session``) and the real hub so the session record, the live remainder subtraction, the session buffer channel
 and the Review marker are asserted end to end.
 """
 
@@ -15,13 +15,13 @@ from typing import Any
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.powerguesser import panel_views, settings_actions
 from custom_components.powerguesser.const import (
     BUFFER_DIR,
     BUFFER_FILE,
@@ -32,9 +32,9 @@ from custom_components.powerguesser.const import (
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from custom_components.powerguesser.review_store import resolve_session_target
 from tests.conftest import (
+    async_mark_retired,
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_read_buffer,
     async_set_power,
     async_setup_via_flow,
@@ -93,16 +93,6 @@ def _stored_sessions(hass_storage: dict[str, Any]) -> list[dict[str, Any]]:
     return hass_storage.get(SESSIONS_STORE_KEY, {}).get("data", {}).get("sessions", [])
 
 
-async def _open_step(hass: HomeAssistant, entry: Any, step_id: str) -> dict[str, Any]:
-    """Open the options flow and land on a plug-sessions menu."""
-    result = await async_open_options_step(hass, entry, "plug_sessions")
-    assert result["type"] is FlowResultType.MENU
-    assert result["step_id"] == "plug_sessions"
-    return await hass.config_entries.options.async_configure(
-        result["flow_id"], {"next_step_id": step_id}
-    )
-
-
 async def test_candidate_session_subtracts_plug_live(
     recorder_mock: Any,
     hass: HomeAssistant,
@@ -128,13 +118,7 @@ async def test_candidate_session_subtracts_plug_live(
 
     assert float(hass.states.get("sensor.powerguesser_remainder_power").state) == 1500.0
 
-    form = await _open_step(hass, entry, "session_start")
-    assert form["type"] is FlowResultType.FORM
-    assert form["step_id"] == "session_start"
-    await hass.config_entries.options.async_configure(
-        form["flow_id"], {"plug": PLUG, "target": "candidate_sig01"}
-    )
-    await hass.async_block_till_done()
+    await _submit_start(hass, entry, PLUG, "candidate_sig01")
 
     sessions = _stored_sessions(hass_storage)
     assert len(sessions) == 1
@@ -167,7 +151,7 @@ async def test_candidate_session_subtracts_plug_live(
 
     hub = entry.runtime_data
     kettle = next(
-        e for e in hub.learning.review_entries() if e.get("signature_id") == "sig01"
+        e for e in hub.learning.visible_candidates() if e.get("signature_id") == "sig01"
     )
     assert hub.learning.candidate_label(kettle).endswith(" — plug session active")
 
@@ -213,14 +197,6 @@ async def _setup_session_home(
     return entry
 
 
-async def _open_start(hass: HomeAssistant, entry: Any) -> dict[str, Any]:
-    """Open the Start step and return its form (options rendered now)."""
-    form = await _open_step(hass, entry, "session_start")
-    assert form["type"] is FlowResultType.FORM
-    assert form["step_id"] == "session_start"
-    return form
-
-
 async def _submit_start(
     hass: HomeAssistant,
     entry: Any,
@@ -228,62 +204,49 @@ async def _submit_start(
     target: str,
     end_date: str | None = None,
 ) -> dict[str, Any]:
-    """Open the Start step and submit one plug/target(/end date) triple."""
-    form = await _open_start(hass, entry)
-    user_input: dict[str, Any] = {"plug": plug, "target": target}
-    if end_date is not None:
-        user_input["end_date"] = end_date
-    result = await hass.config_entries.options.async_configure(
-        form["flow_id"], user_input
-    )
-    # The step only schedules the hub rebuild (config_flow.async_step_session_start
-    # calls hub.async_request_rebuild); drain it so callers observe the applied
-    # session and the tracker count is settled before they assert.
-    await hass.async_block_till_done()
-    return result
+    """Start one session through the panel's shared backend.
 
-
-async def _end_session(
-    hass: HomeAssistant, entry: Any, session_id: str
-) -> dict[str, Any]:
-    """Open the End step and end one active session."""
-    form = await _open_step(hass, entry, "session_end")
-    assert form["type"] is FlowResultType.FORM
-    assert form["step_id"] == "session_end"
-    result = await hass.config_entries.options.async_configure(
-        form["flow_id"], {"session": session_id}
-    )
-    # Same as _submit_start: the step schedules the hub rebuild; drain it so the
-    # session is really gone when the caller asserts.
-    await hass.async_block_till_done()
-    return result
-
-
-async def _list_text(hass: HomeAssistant, entry: Any) -> str:
-    """Run the List step and return its {sessions} placeholder, unescaped.
-
-    config_flow markdown-escapes the placeholder (the same _escape_markdown the
-    Review labels use), so the raw text carries backslashes before '.'/'_'/'-';
-    this undoes that so the assertions can name the plug and the target.
+    A refusal comes back as ``{"errors": {<card field>: <code>}}``, the field being
+    the one the Plug sessions card names (plug / target / end); a started session
+    answers an empty ``errors``. The backend only requests the hub rebuild, so it is
+    drained here and the applied session is what the caller asserts on.
     """
-    result = await _open_step(hass, entry, "session_list")
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "session_list"
-    return _unescape(str(result["description_placeholders"]["sessions"]))
+    errors: dict[str, str] = {}
+    try:
+        await settings_actions.async_start_session(
+            entry.runtime_data, plug, target, end_date
+        )
+    except settings_actions.SettingsRefusal as refusal:
+        errors[refusal.field or "base"] = refusal.code
+    await hass.async_block_till_done()
+    return {"errors": errors}
 
 
-def _unescape(text: str) -> str:
-    """Undo backslash markdown escaping."""
-    out: list[str] = []
-    i = 0
-    while i < len(text):
-        if text[i] == "\\" and i + 1 < len(text):
-            out.append(text[i + 1])
-            i += 2
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
+async def _end_session(hass: HomeAssistant, entry: Any, session_id: str) -> None:
+    """End one active session by hand through the panel's shared backend."""
+    await settings_actions.async_end_session(entry.runtime_data, session_id)
+    # The backend only requests the hub rebuild; drain it so the session is really
+    # gone when the caller asserts.
+    await hass.async_block_till_done()
+
+
+def _session_rows(entry: Any) -> list[dict[str, Any]]:
+    """Every session of the Plug sessions card's read model, in the order they were started.
+
+    Running rows and earlier rows are merged and put in the review store's own order
+    (oldest first, also when two sessions share a start time); each row carries the
+    target label the card prints (None when the target is gone) and, for an earlier
+    row, the end reason.
+    """
+    hub = entry.runtime_data
+    view = panel_views.sessions_view(hub)
+    by_id = {row["id"]: {**row, "end_reason": None} for row in view["active"]}
+    by_id.update({row["id"]: row for row in view["history"]})
+    return [
+        by_id[session["session_id"]]
+        for session in hub.learning.review.sessions
+        if session["session_id"] in by_id
+    ]
 
 
 async def test_start_rejects_powerguesser_entity(
@@ -301,8 +264,8 @@ async def test_start_rejects_powerguesser_entity(
     result = await _submit_start(
         hass, entry, "sensor.powerguesser_remainder_power", "candidate_sig01"
     )
-    assert result["type"] is FlowResultType.FORM
     assert "plug_self_reference" in result["errors"].values()
+    assert result["errors"] == {"plug": "plug_self_reference"}
     assert _stored_sessions(hass_storage) == []
 
 
@@ -320,8 +283,8 @@ async def test_start_rejects_source_and_metered_plug(
     )
     for plug in ("sensor.grid_power", "sensor.solar_power", "sensor.washer_power"):
         result = await _submit_start(hass, entry, plug, "candidate_sig01")
-        assert result["type"] is FlowResultType.FORM
         assert "plug_is_source" in result["errors"].values(), plug
+        assert result["errors"] == {"plug": "plug_is_source"}, plug
     assert _stored_sessions(hass_storage) == []
 
 
@@ -377,8 +340,8 @@ async def test_start_rejects_sibling_power_sensor_of_metered_device(
         hass, energy_manager, std_prefs, hass_storage, freezer, prefs=prefs
     )
     result = await _submit_start(hass, entry, "sensor.ambig_power1", "candidate_sig01")
-    assert result["type"] is FlowResultType.FORM
     assert "plug_is_source" in result["errors"].values()
+    assert result["errors"] == {"plug": "plug_is_source"}
     assert _stored_sessions(hass_storage) == []
 
 
@@ -395,12 +358,12 @@ async def test_start_rejects_plug_of_active_session(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
     first = await _submit_start(hass, entry, PLUG, "candidate_sig01")
-    assert first["type"] is FlowResultType.MENU
+    assert first["errors"] == {}
     assert len(_stored_sessions(hass_storage)) == 1
 
     second = await _submit_start(hass, entry, PLUG, "candidate_sig02")
-    assert second["type"] is FlowResultType.FORM
     assert "plug_in_session" in second["errors"].values()
+    assert second["errors"] == {"plug": "plug_in_session"}
     assert len(_stored_sessions(hass_storage)) == 1
 
 
@@ -418,13 +381,13 @@ async def test_start_rejects_past_end_date(
     )
     past = (dt_util.utcnow() - timedelta(days=1)).isoformat()
     result = await _submit_start(hass, entry, PLUG, "candidate_sig01", end_date=past)
-    assert result["type"] is FlowResultType.FORM
     assert "end_date_past" in result["errors"].values()
+    assert result["errors"] == {"end": "end_date_past"}
     assert _stored_sessions(hass_storage) == []
 
     future = (dt_util.utcnow() + timedelta(days=1)).isoformat()
     ok = await _submit_start(hass, entry, PLUG, "candidate_sig01", end_date=future)
-    assert ok["type"] is FlowResultType.MENU
+    assert ok["errors"] == {}
     assert len(_stored_sessions(hass_storage)) == 1
     assert _stored_sessions(hass_storage)[0]["planned_end_ts"] is not None
 
@@ -442,16 +405,13 @@ async def test_start_rejects_gone_target(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
     hub = entry.runtime_data
-    # The form's target list was rendered while the candidate was still there;
-    # dismissing it before submitting is the race target_gone covers (D-10).
-    form = await _open_start(hass, entry)
+    # The card's target list was read while the candidate was still there;
+    # dismissing it before the start is the race target_gone covers (D-10).
     await hub.learning.async_record_decision("dismiss", "sig01")
     await hass.async_block_till_done()
-    result = await hass.config_entries.options.async_configure(
-        form["flow_id"], {"plug": PLUG, "target": "candidate_sig01"}
-    )
-    assert result["type"] is FlowResultType.FORM
+    result = await _submit_start(hass, entry, PLUG, "candidate_sig01")
     assert "target_gone" in result["errors"].values()
+    assert result["errors"] == {"target": "target_gone"}
     assert _stored_sessions(hass_storage) == []
 
     # The resolver also refuses the stored record shape directly.
@@ -472,7 +432,7 @@ async def test_end_step_stops_the_subtraction(
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """The End step closes the session with reason user and stops subtracting."""
+    """Ending a session closes it with reason user and stops subtracting."""
     entry = await _setup_session_home(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
@@ -484,8 +444,7 @@ async def test_end_step_stops_the_subtraction(
     ) == 1100.0
 
     session_id = _stored_sessions(hass_storage)[0]["session_id"]
-    result = await _end_session(hass, entry, session_id)
-    assert result["type"] is FlowResultType.MENU
+    await _end_session(hass, entry, session_id)
     record = _stored_sessions(hass_storage)[0]
     assert record["end_ts"] is not None
     assert record["end_reason"] == "user"
@@ -533,7 +492,7 @@ async def test_planned_end_date_ends_the_session_on_a_tick(
     ) == 1500.0
 
 
-async def test_list_step_empty_state_and_sessions(
+async def test_the_sessions_read_model_shows_the_empty_state_and_the_sessions(
     recorder_mock: Any,
     hass: HomeAssistant,
     energy_manager: EnergyManager,
@@ -541,17 +500,19 @@ async def test_list_step_empty_state_and_sessions(
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """The List step shows an empty state, then one line per session (D-15)."""
+    """The card's read model is empty, then holds one running row naming plug and target (D-15)."""
     entry = await _setup_session_home(
         hass, energy_manager, std_prefs, hass_storage, freezer
     )
-    assert "no plug sessions yet" in await _list_text(hass, entry)
+    view = panel_views.sessions_view(entry.runtime_data)
+    assert (view["active"], view["history"]) == ([], [])
 
     await _submit_start(hass, entry, PLUG, "candidate_sig01")
-    text = await _list_text(hass, entry)
-    assert PLUG in text
-    assert "Kettle" in text
-    assert "active" in text
+    view = panel_views.sessions_view(entry.runtime_data)
+    assert view["history"] == []
+    assert [row["plug"] for row in view["active"]] == [PLUG]
+    assert view["active"][0]["target_label"].startswith("Kettle")
+    assert view["active"][0]["target_label"].endswith(" — plug session active")
 
 
 async def test_second_session_leaves_the_first_byte_identical(
@@ -579,9 +540,9 @@ async def test_second_session_leaves_the_first_byte_identical(
     assert sessions[0]["target_id"] == "sig01"
     assert sessions[1]["target_id"] == "sig02"
 
-    first_line = (await _list_text(hass, entry)).split("\n")[0]
-    assert "Kettle" in first_line
-    assert "user" in first_line
+    first = _session_rows(entry)[0]
+    assert first["target_label"].startswith("Kettle")
+    assert first["end_reason"] == "user"
 
 
 async def test_session_target_label_follows_rename_merge_confirm_and_retire(
@@ -600,27 +561,27 @@ async def test_session_target_label_follows_rename_merge_confirm_and_retire(
     await _submit_start(hass, entry, PLUG, "candidate_sig01")
     record_before = copy.deepcopy(_stored_sessions(hass_storage)[0])
 
-    assert "Kettle" in (await _list_text(hass, entry)).split("\n")[0]
+    assert _session_rows(entry)[0]["target_label"].startswith("Kettle")
 
     await hub.learning.async_record_decision("rename", "sig01", name="Renamed load")
-    assert "Renamed load" in (await _list_text(hass, entry)).split("\n")[0]
+    assert _session_rows(entry)[0]["target_label"].startswith("Renamed load")
     assert _stored_sessions(hass_storage)[0] == record_before
 
     await hub.learning.async_record_decision("merge", "sig02", sources=["sig01"])
-    assert "Mixer" in (await _list_text(hass, entry)).split("\n")[0]
+    assert _session_rows(entry)[0]["target_label"].startswith("Mixer")
     assert _stored_sessions(hass_storage)[0] == record_before
 
     await async_confirm_candidate(hass, entry, "sig02", "Mixer device")
-    assert "Mixer device" in (await _list_text(hass, entry)).split("\n")[0]
+    assert _session_rows(entry)[0]["target_label"].startswith("Mixer device")
     assert _stored_sessions(hass_storage)[0] == record_before
 
     await async_confirm_candidate(hass, entry, "sig03", "Survivor")
     uuid_sig02 = hub.devices.device_for_signature("sig02")
     uuid_sig03 = hub.devices.device_for_signature("sig03")
-    await hub.devices.async_retire(uuid_sig02, into=uuid_sig03)
+    await async_mark_retired(hub, uuid_sig02, uuid_sig03)
     await hass.async_block_till_done()
 
-    assert "Survivor" in (await _list_text(hass, entry)).split("\n")[0]
+    assert _session_rows(entry)[0]["target_label"].startswith("Survivor")
     assert _stored_sessions(hass_storage)[0] == record_before
 
 
@@ -727,11 +688,7 @@ async def test_device_target_session_is_recorded_but_not_subtracted_live(
     await _drive_grid(hass, freezer, 4)
     before = float(hass.states.get("sensor.powerguesser_remainder_power").state)
 
-    form = await _open_start(hass, entry)
-    await hass.config_entries.options.async_configure(
-        form["flow_id"], {"plug": PLUG, "target": f"device_{device_uuid}"}
-    )
-    await hass.async_block_till_done()
+    await _submit_start(hass, entry, PLUG, f"device_{device_uuid}")
 
     record = _stored_sessions(hass_storage)[0]
     assert record["target_kind"] == "device"

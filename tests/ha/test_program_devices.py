@@ -11,6 +11,7 @@ hub reads disabled_interval.
 """
 
 from datetime import timedelta
+import itertools
 import math
 from typing import Any, Sequence
 
@@ -19,20 +20,19 @@ import pytest
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.const import DOMAIN
 from custom_components.powerguesser.engine.intervals import EVENT_TYPE_MIN_S, EventType
 from custom_components.powerguesser.engine.learning.artefact import SignatureArtefact
 
 from tests.conftest import (
     async_confirm_candidate,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -54,6 +54,16 @@ from tests.ha.test_device_detection import (
 
 GRID_S = 30
 BASE_W = 500.0
+_IDS = itertools.count(1)
+
+
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    """One admin websocket command; its result."""
+    await ws.send_json({"id": next(_IDS), **message})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]
+
 ISSUE_ID = "detection_interval_too_slow"
 
 # The twelve-key DeviceRuntime.attributes() contract (P4 D-17 + P5 D-14/D-16).
@@ -300,11 +310,12 @@ async def test_confirm_program_candidate_creates_device_sensors(
 async def test_program_candidate_menu_lists_confirm(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """The Review candidate menu of a program candidate lists Confirm (D-05)."""
+    """The review row of a program candidate offers Confirm (D-05)."""
     cand = _program_candidate("sig-dish", "Dishwasher", dishwasher_stages())
     seed_candidates(hass_storage, [cand])
     energy_manager.data = std_prefs
@@ -314,14 +325,11 @@ async def test_program_candidate_menu_lists_confirm(
     async_set_power(hass, "sensor.washer_power", 200)
     entry = await async_setup_via_flow(hass)
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-dish"}
+    answer = await _send(
+        await hass_ws_client(hass),
+        {"type": "powerguesser/review/candidate", "signature_id": "sig-dish"},
     )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert res_cand["step_id"] == "candidate"
-    assert "confirm" in res_cand["menu_options"]
+    assert answer["candidate"]["confirmable"] is True
 
 
 @pytest.mark.parametrize(
@@ -523,52 +531,69 @@ def test_artefact_states_differ_counts_program_stages() -> None:
     assert _artefact_states_differ(None, active) is True
 
 
-async def _open_device_menu(
-    hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str
-) -> dict[str, Any]:
-    """Open Review and pick a confirmed device entry; returns the device menu."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    return await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
-    )
-
-
 async def test_program_device_cannot_be_merged(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """D-40: a program device is never a merge target or a merge source (Pitfall 9)."""
+    """D-40: a program device is never a merge target and a program candidate never a merge source (Pitfall 9)."""
     c_prog = _program_candidate("sig-dish", "Dishwasher", dishwasher_stages())
     c_kettle = make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0)
     c_oven = make_switched_candidate("sig-oven", "Oven", rise_w=1800.0)
+    c_wash = _program_candidate("sig-wash", "Washer", washer_stages())
+    c_toaster = make_switched_candidate("sig-toaster", "Toaster", rise_w=800.0)
     entry, _entities = await _setup(
-        hass, energy_manager, std_prefs, hass_storage, freezer, [c_prog, c_kettle, c_oven]
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        [c_prog, c_kettle, c_oven, c_wash, c_toaster],
+        confirm=False,
     )
+    for sig, label in (
+        ("sig-dish", "Dishwasher"),
+        ("sig-kettle", "Kettle"),
+        ("sig-oven", "Oven"),
+    ):
+        await async_confirm_candidate(hass, entry, sig, label)
+    hub = entry.runtime_data
     prog_uuid = _device_uuid(entry, "Dishwasher")
     kettle_uuid = _device_uuid(entry, "Kettle")
-    oven_uuid = _device_uuid(entry, "Oven")
+    ws = await hass_ws_client(hass)
 
-    # A program target offers no Merge at all, even with two switched devices
-    # that could otherwise be sources.
-    res_prog = await _open_device_menu(hass, entry, prog_uuid)
-    assert res_prog["type"] is FlowResultType.MENU
-    assert res_prog["step_id"] == "device"
-    assert "merge" not in res_prog["menu_options"]
+    # A program target offers no merge candidates at all, and the backend refuses it.
+    prog_detail = await _send(ws, {"type": "powerguesser/devices/detail", "uuid": prog_uuid})
+    assert prog_detail["merge_candidates"] == []
+    with pytest.raises(review_actions.MergeUnsupported):
+        await review_actions.async_merge_device(
+            hub,
+            prog_uuid,
+            ["sig-toaster"],
+            expect_v=int(hub.devices.record(prog_uuid)["active_v"]),
+            source_expects={},
+        )
 
-    # A switched target lists the other switched device, never the program one.
-    res_kettle = await _open_device_menu(hass, entry, kettle_uuid)
-    assert "merge" in res_kettle["menu_options"]
-    res_merge = await hass.config_entries.options.async_configure(
-        res_kettle["flow_id"], {"next_step_id": "merge"}
+    # A switched target lists the visible switched candidate, never the program one,
+    # and the backend refuses the program candidate as a source.
+    kettle_detail = await _send(
+        ws, {"type": "powerguesser/devices/detail", "uuid": kettle_uuid}
     )
-    assert res_merge["type"] is FlowResultType.FORM
-    source_opts = res_merge["data_schema"].schema["sources"].config["options"]
-    assert [opt["value"] for opt in source_opts] == [f"device_{oven_uuid}"]
+    assert len(kettle_detail["merge_candidates"]) > 0
+    assert [row["signature_id"] for row in kettle_detail["merge_candidates"]] == ["sig-toaster"]
+    with pytest.raises(review_actions.MergeUnsupported):
+        await review_actions.async_merge_device(
+            hub,
+            kettle_uuid,
+            ["sig-wash"],
+            expect_v=int(hub.devices.record(kettle_uuid)["active_v"]),
+            source_expects={},
+        )
+    assert hub.devices.pending_merge(kettle_uuid) is None
 
 
 # -- Task 3: the D-26 drift window, the stage class and holdout backing ------

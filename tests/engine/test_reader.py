@@ -6,10 +6,43 @@ import pytest
 
 from custom_components.powerguesser.engine.buffer import BufferDB, ChannelSpec, GrossLayoutEntry
 from custom_components.powerguesser.engine.reader import (
+    grid_len,
     gross_on_read,
     load_phase_sign,
     resample_zoh,
 )
+
+
+def test_grid_len_is_the_one_ceil_sample_count() -> None:
+    """grid_len is the one sample-count rule every grid over a window uses (D-21).
+
+    The reference install's shadow pass sized its train-day mask with a
+    round-to-nearest expression while the reader sized the series with ``ceil``:
+    35 days plus one 25 h DST day at a 32 s grid is 94612.5 steps, so the grid
+    holds 94613 samples while banker's rounding gives 94612 — one boolean index
+    too short ("boolean index did not match indexed array"). ``ceil`` is the
+    rule: never round-half-to-even.
+    """
+    step_ms = 32_000
+    # 35 x 86400 s + 3600 s = 3,027,600 s = 94612.5 steps at a 32 s grid.
+    window_ms = 3_027_600_000
+    assert grid_len(0, window_ms, step_ms) == 94_613
+    assert len(resample_zoh([], 0, window_ms, step_ms)) == 94_613
+
+    # An exact multiple of the step is that many samples ...
+    n = 7
+    assert grid_len(0, n * step_ms, step_ms) == n
+    assert len(resample_zoh([], 0, n * step_ms, step_ms)) == n
+    # ... n + 0.1 steps rounds up to n + 1 ...
+    assert grid_len(0, int((n + 0.1) * step_ms), step_ms) == n + 1
+    # ... and n + 0.5 steps also rounds up (ceil, never round-half-to-even).
+    assert grid_len(0, int((n + 0.5) * step_ms), step_ms) == n + 1
+    assert grid_len(0, int((n + 0.5) * 10_000), 10_000) == n + 1
+
+    # An empty or inverted window holds no sample, matching resample's early return.
+    assert grid_len(10, 10, 30) == 0
+    assert grid_len(20, 10, 30) == 0
+    assert len(resample_zoh([], 10, 10, 30)) == 0
 
 
 def test_resample_zoh_basic_and_null_semantics() -> None:

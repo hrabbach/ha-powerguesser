@@ -619,7 +619,7 @@ export const de: Record<StringKey, string> = {
   "prop.validation_note":
     "Die Validierung gegen echte Steckdosenmessungen gehört zur aktiven Version und wird durch diesen Vorschlag nicht verändert.",
   "prop.reversible":
-    "Die bisherige Version bleibt erhalten. Wiederherstellen über die Geräteoptionen (Eintrag „Restore an earlier parameter version“).",
+    "Die bisherige Version bleibt erhalten. Wiederherstellen mit „Zurückrollen…“ bei den Parameterversionen des Geräts.",
   "prop.discard_hint":
     "Beim Verwerfen bleibt die aktive Version bestehen. Ein späterer Lernlauf oder eine Erfassung kann erneut etwas vorschlagen.",
   "prop.accept": "Aktualisierung annehmen",
@@ -742,6 +742,49 @@ export const de: Record<StringKey, string> = {
     "Diese Zusammenführung lässt sich nicht mehr rückgängig machen, weil sich das Gerät geändert hat. Gerät neu laden, um den aktuellen Stand zu sehen.",
   "banner.mrg_undo_blocked":
     "Es gibt neuere Versionen; diese zuerst zurücksetzen, dann die Zusammenführung rückgängig machen.",
+
+  // --- Phase 22: Parameterversionen, Zurückrollen, Umbenennen (SET-08/09,
+  // S79/S80; D-17, D-18, D-22, D-27) ---------------------------------------
+
+  "dev.versions.heading": "Parameterversionen",
+  "dev.versions.lead":
+    "Jede übernommene Aktualisierung und jede Zusammenführung wird als Version gespeichert. Beim Zurückrollen wird eine frühere Version wiederhergestellt; das Gerät behält Sensoren, Entitäts-IDs und Energiesumme.",
+  "dev.versions.col.version": "Version",
+  "dev.versions.col.source": "Quelle",
+  "dev.versions.col.accepted": "Übernommen",
+  "dev.versions.col.state": "Status",
+  "dev.versions.source.confirm": "Bestätigt",
+  "dev.versions.source.proposal": "Aktualisierung",
+  "dev.versions.source.capture": "Aufnahme",
+  "dev.versions.source.merge": "Zusammenführung",
+  "dev.versions.source.learning": "Lernlauf",
+  "dev.versions.source.other": "Sonstige",
+  "dev.versions.state.active": "Aktiv",
+  "dev.versions.state.merge_undone": "Zusammenführung rückgängig",
+  "dev.versions.row": "Version {v}",
+  "dev.versions.rollback": "Zurückrollen\u2026",
+  "dev.versions.rollback_aria": "Auf Version {v} zurückrollen",
+  "dev.versions.rollback_aria_active": "Version {v} ist die aktive Version",
+  "dev.versions.rollback_aria_merge_undone":
+    "Version {v} ist eine rückgängig gemachte Zusammenführung und kann nicht wiederhergestellt werden",
+  "dev.versions.only_one":
+    "Es gibt nur eine Version, daher gibt es nichts zum Zurückrollen.",
+  "dev.versions.stale":
+    "Die Versionen wurden anderswo geändert, daher wurde nichts zurückgerollt. Das Gerät neu laden, dann erneut versuchen.",
+  "dev.rollback.title": "Auf Version {v} zurückrollen?",
+  "dev.rollback.body":
+    "Das Gerät behält Sensoren, Entitäts-IDs und Energiesumme. Nur die Erkennungsparameter wechseln auf die von Version {v}.",
+  "dev.rollback.merge_note":
+    "Dabei wird auch eine übernommene Zusammenführung rückgängig gemacht, und ihre Kandidaten kehren zur Prüfung zurück.",
+  "dev.rollback.keep": "Aktuelle Version behalten",
+  "dev.rollback.cta": "Zurückrollen",
+  "dev.rollback.pending": "Wird zurückgerollt\u2026",
+  "dev.toast.rolled_back": "Auf Version {v} zurückgerollt.",
+  "dev.rename.open": "Umbenennen\u2026",
+  "dev.rename.title": "Gerät umbenennen",
+  "dev.rename.stale":
+    "Dieses Gerät wurde anderswo geändert, daher wurde es nicht umbenannt. Das Gerät neu laden, dann erneut versuchen.",
+  "dev.toast.renamed": "Gerät umbenannt.",
 
   "mrg.out.title": "Zusammenführung in „{device}“ nicht übernommen",
   "mrg.out.title_noname": "Zusammenführung nicht übernommen",
@@ -1206,9 +1249,9 @@ export const de: Record<StringKey, string> = {
   "training.cancel.pending": "Wird abgebrochen…",
   "training.reason.busy": "Warten, bis der andere Auftrag beendet ist.",
   "training.refused.no_endpoint":
-    "Es ist kein LLM-Endpunkt eingerichtet, daher wurde nichts gestartet. Zuerst einen Endpunkt einrichten.",
+    "Es ist kein LLM-Endpunkt eingerichtet, daher wurde nichts gestartet. Einen in der Karte „LLM-Endpunkt“ weiter unten einrichten.",
   "training.refused.no_consent":
-    "Die Weitergabe von Daten an den LLM-Endpunkt wurde noch nicht bestätigt, daher wurde nichts gestartet. Zuerst den Hinweis zur Datenweitergabe bestätigen.",
+    "Die Weitergabe von Daten an den LLM-Endpunkt wurde noch nicht bestätigt, daher wurde nichts gestartet. Die Zustimmung in der Karte „LLM-Endpunkt“ weiter unten erteilen.",
   "training.refused.insufficient_data.one":
     "Es liegt noch nicht genug Verlauf vor. Etwa {n} weiterer Tag an Daten wird benötigt.",
   "training.refused.insufficient_data.other":
@@ -1216,11 +1259,12 @@ export const de: Record<StringKey, string> = {
   "training.refused.already_running":
     "Ein anderer Auftrag läuft, daher wurde nichts gestartet. Erneut versuchen, wenn er beendet ist.",
   "training.refused.cap_reached":
-    "Das monatliche Token- oder Kostenlimit ist bereits erreicht, daher wurde nichts gestartet. Die Limits werden zum Monatsbeginn zurückgesetzt oder lassen sich in der Konfiguration erhöhen.",
+    "Das monatliche Token- oder Kostenlimit ist bereits erreicht, daher wurde nichts gestartet. Die Limits werden zum Monatsbeginn zurückgesetzt oder lassen sich in der Karte „Token- und Kostenlimits“ weiter unten erhöhen.",
   "training.refused.unknown":
     "Der Lauf konnte nicht gestartet werden ({code}). Es wurde nichts geändert.",
-  "training.action.configure": "Konfiguration öffnen",
-  "training.action.repairs": "Reparaturen öffnen",
+  "training.action.llm": "LLM-Einstellungen öffnen",
+  "training.action.consent": "Zustimmung prüfen und erteilen",
+  "training.action.budget": "Limits öffnen",
   "training.busy.backfill":
     "Das Nachtragen des Verlaufs läuft. Der Start ist möglich, sobald es beendet ist.",
   "training.busy.bundle":
@@ -1252,7 +1296,7 @@ export const de: Record<StringKey, string> = {
   "training.last.candidates": "Gefundene Kandidaten",
   "training.last.note.failed": "Details stehen im Home-Assistant-Protokoll.",
   "training.last.note.capped":
-    "Ein Token- oder Kostenlimit hat diesen Lauf gestoppt. Die Limits lassen sich in der Konfiguration erhöhen.",
+    "Ein Token- oder Kostenlimit hat diesen Lauf gestoppt. Die Limits lassen sich in der Karte „Token- und Kostenlimits“ weiter unten erhöhen.",
   "training.last.note.cancelled":
     "Dieser Lauf wurde abgebrochen. Bereits gesendete Anfragen sind als Schätzung eingerechnet.",
   "training.last.note.interrupted":
@@ -1304,4 +1348,287 @@ export const de: Record<StringKey, string> = {
   "training.error.heading": "Training konnte nicht geladen werden",
   "training.forbidden.body":
     "Nur Administratoren können Trainingsläufe starten oder verfolgen.",
+
+  // Phase 22 (Plan 22-04): the shared settings kit and the Learning options card
+  // (SET-03, SET-06; D-08, D-11..D-14, D-16; UI-SPEC S70, S71, S76).
+  "settings.heading": "Einstellungen",
+  "settings.error.heading": "Einstellungen konnten nicht geladen werden",
+  "settings.discard": "Änderungen verwerfen",
+  "settings.save.pending": "Wird gespeichert\u2026",
+  "settings.stale":
+    "Eine andere Sitzung hat diese Einstellungen geändert, daher wurde nichts gespeichert. Die Eingaben bleiben stehen, bis dieser Bereich neu geladen wird.",
+  "settings.stale.action": "Bereich neu laden",
+  "settings.stale_key":
+    "Das Feld für den API-Schlüssel wurde geleert. Den Schlüssel nach dem Neuladen erneut eingeben.",
+  "settings.refused.invalid_request":
+    "Diese Werte konnten nicht gespeichert werden. Die Felder prüfen und erneut versuchen.",
+  "settings.refused.unknown":
+    "Speichern fehlgeschlagen ({code}). Es wurde nichts geändert. Erneut versuchen; schlägt es weiter fehl, das Protokoll von Home Assistant prüfen.",
+  "settings.toast.options_saved": "Optionen gespeichert.",
+  "settings.options.heading": "Lernoptionen",
+  "settings.options.names": "Gerätenamen im Prompt mitsenden",
+  "settings.options.names.desc":
+    "Namen und Bereiche gemessener Steckdosen sowie die Bezeichnungen der Aufnahmen werden an den Endpunkt gesendet, um Kandidatenbezeichnungen zu verbessern.",
+  "settings.options.guard": "Schutz vor stillem Abschneiden",
+  "settings.options.guard.desc":
+    "Bricht den Lauf ab und benachrichtigt, wenn der Endpunkt unplausibel wenige Prompt-Tokens für die Datenmenge meldet.",
+  "settings.options.validate": "Nach jedem Lernlauf validieren",
+  "settings.options.validate.desc":
+    "Führt nach jedem erfolgreichen Lauf die lokale Validierung mit zurückgehaltenen Tagen aus. Es wird nichts an den Endpunkt gesendet.",
+  "settings.options.cta": "Optionen speichern",
+
+  // Phase 22 (Plan 22-05): the Token and cost limits card and the shared field
+  // rules (SET-03; D-10, D-13; UI-SPEC S71, S74).
+  "settings.err.number": "Eine Zahl eingeben.",
+  "settings.err.range": "Einen Wert von {min} bis {max} eingeben.",
+  "settings.err.time": "Eine gültige Uhrzeit eingeben.",
+  "settings.err.choice": "Einen der aufgeführten Werte wählen.",
+  "settings.range": "Erlaubt: {min} bis {max}",
+  "settings.refused.value_out_of_range":
+    "Einen Wert innerhalb des erlaubten Bereichs eingeben.",
+  "settings.refused.cost_limit_needs_prices":
+    "Ein monatliches Kostenlimit benötigt beide Token-Preise. Beide Preise festlegen oder das Limit leeren.",
+  "settings.refused.max_tokens_above_run_cap":
+    "Das Maximum pro Aufruf darf nicht höher sein als das Limit für Ausgabe-Tokens pro Lauf. Das Maximum pro Aufruf senken oder das Lauf-Limit erhöhen.",
+  "settings.toast.budget_saved": "Limits gespeichert.",
+  "settings.budget.heading": "Token- und Kostenlimits",
+  "settings.budget.lead":
+    "Die Limits gelten je Lernlauf und je Kalendermonat. Reasoning-Modelle verbrauchen verborgene Tokens innerhalb des Maximums pro Aufruf; schlägt ein Lauf mit abgeschnittener Antwort fehl, den Wert erhöhen.",
+  "settings.budget.group.run": "Pro Aufruf und pro Lauf",
+  "settings.budget.group.month": "Pro Monat",
+  "settings.budget.group.price": "Preise und Kostenlimit (optional)",
+  "settings.budget.max_call": "Maximale Antwort-Tokens pro Aufruf",
+  "settings.budget.run_in": "Limit für Eingabe-Tokens pro Lauf",
+  "settings.budget.run_out": "Limit für Ausgabe-Tokens pro Lauf",
+  "settings.budget.month_in": "Limit für Eingabe-Tokens pro Monat",
+  "settings.budget.month_out": "Limit für Ausgabe-Tokens pro Monat",
+  "settings.budget.price_in": "Preis je 1 Million Eingabe-Tokens",
+  "settings.budget.price_out": "Preis je 1 Million Ausgabe-Tokens",
+  "settings.budget.limit": "Monatliches Kostenlimit",
+  "settings.budget.price.hint":
+    "In der eigenen Preiseinheit. Leer lassen, um den Preis nicht festzulegen.",
+  "settings.budget.limit.hint":
+    "Benötigt beide Preise. Leer lassen für kein Kostenlimit.",
+  "settings.budget.cta": "Limits speichern",
+
+  // Phase 22 (Plan 22-05): the Schedule card (SET-03; D-10; UI-SPEC S75).
+  "settings.schedule.heading": "Zeitplan",
+  "settings.schedule.lead":
+    "Startet einen Lernlauf automatisch. Die Token- und Kostenlimits gelten weiterhin.",
+  "settings.schedule.mode": "Automatisches Lernen",
+  "settings.schedule.off": "Aus",
+  "settings.schedule.weekly": "Wöchentlich",
+  "settings.schedule.weekday": "Wochentag",
+  "settings.schedule.time": "Uhrzeit",
+  "settings.schedule.when_hint": "Wird bei wöchentlichem Zeitplan verwendet.",
+  "settings.schedule.tz_hint":
+    "Wird bei wöchentlichem Zeitplan verwendet, in der Zeitzone von Home Assistant ({tz}).",
+  "settings.schedule.cta": "Zeitplan speichern",
+  "settings.toast.schedule_saved": "Zeitplan gespeichert.",
+
+  // Phase 22 (Plan 22-06): the LLM endpoint card and its probe job (SET-01,
+  // SET-02; D-09, D-10, D-15; UI-SPEC S72).
+  "settings.llm.heading": "LLM-Endpunkt",
+  "settings.llm.lead":
+    "Beim Lernen schlägt ein Endpunkt mit OpenAI-kompatibler Schnittstelle Geräte vor. Die alltägliche Erkennung bleibt lokal. Beim Speichern läuft ein kurzer Test mit einem festen Prompt, es werden keine Haushaltsdaten gesendet.",
+  "settings.llm.row.endpoint": "Gespeicherter Endpunkt",
+  "settings.llm.row.tested": "Letzter erfolgreicher Test",
+  "settings.llm.none": "Nicht eingerichtet",
+  "settings.llm.untested": "Noch nicht getestet",
+  "settings.llm.model_mismatch":
+    "Der Endpunkt hat als {model} geantwortet, nicht als das eingestellte Modell.",
+  "settings.llm.base_url": "Basis-URL",
+  "settings.llm.base_url.hint":
+    "Endet auf /v1, zum Beispiel Host:Port/v1. Leer lassen, um das Lernen auszuschalten.",
+  "settings.llm.model": "Modell",
+  "settings.llm.model.hint": "Die Modell-ID, die der Endpunkt erwartet.",
+  "settings.llm.key": "API-Schlüssel",
+  "settings.llm.key.set": "Schlüssel gesetzt",
+  "settings.llm.key.not_set": "Kein Schlüssel gesetzt",
+  "settings.llm.key.hint":
+    "Wird geheim gespeichert und nie wieder angezeigt. Feld leer lassen, um den gespeicherten Schlüssel zu behalten.",
+  "settings.llm.clear_key": "Gespeicherten API-Schlüssel entfernen",
+  "settings.llm.clear_key.hint": "Ein oben eingegebener Schlüssel wird trotzdem verwendet.",
+  "settings.llm.cta": "Speichern und testen",
+  "settings.llm.pending": "Wird getestet\u2026",
+  "settings.llm.testing":
+    "Der Endpunkt wird getestet. Das kann einige Minuten dauern.",
+  "settings.toast.llm_saved": "Endpunkt gespeichert und getestet.",
+
+  // Phase 22 (Plan 22-06, Task 2): the remove-endpoint state and the typed
+  // failures (D-15, D-25; UI-SPEC S72).
+  "settings.llm.cta_remove": "Endpunkt entfernen",
+  "settings.llm.pending_remove": "Wird entfernt\u2026",
+  "settings.llm.remove_notice":
+    "Speichern mit leerer Adresse entfernt Endpunkt, Modell und gespeicherten API-Schlüssel und damit die für diesen Endpunkt erteilte Zustimmung.",
+  "settings.llm.retype_key":
+    "Das Feld für den API-Schlüssel wurde aus Sicherheitsgründen geleert. Den Schlüssel vor dem nächsten Test erneut eingeben.",
+  "settings.toast.llm_removed": "Endpunkt entfernt.",
+  "settings.refused.invalid_url":
+    "Eine http- oder https-Adresse ohne Benutzername, Passwort, Abfrage oder Fragment eingeben.",
+  "settings.refused.model_required": "Die Modell-ID eingeben.",
+  "settings.refused.invalid_auth":
+    "Der Endpunkt hat den API-Schlüssel abgelehnt. Es wurde nichts gespeichert. Einen gültigen Schlüssel eingeben und erneut testen.",
+  "settings.refused.cannot_connect":
+    "Der Endpunkt war nicht erreichbar. Es wurde nichts gespeichert. Die Adresse prüfen und sicherstellen, dass der Endpunkt läuft, dann erneut versuchen.",
+  "settings.refused.model_unusable":
+    "Das Modell hat mit keiner unterstützten Methode gültige strukturierte Ausgabe geliefert. Es wurde nichts gespeichert. Die Modell-ID prüfen oder ein Modell mit Unterstützung für strukturierte Ausgabe wählen, dann erneut testen.",
+  "settings.refused.already_running":
+    "Ein Test dieser Endpunkt-Einstellungen läuft bereits. Abwarten und dann erneut versuchen.",
+  "settings.llm.job_conflict":
+    "Die Endpunkt-Einstellungen wurden während des Tests an anderer Stelle geändert, daher wurde nichts gespeichert. Die Eingaben bleiben stehen, bis dieser Bereich neu geladen wird.",
+  "settings.llm.consent_again_origin":
+    "Ein anderes Schema, ein anderer Host oder Port fragt vor dem nächsten Lernlauf erneut nach der Zustimmung.",
+
+  // Phase 22 (Plan 22-08): der Zustimmungsblock, die beiden Hinweise zu
+  // zustimmungsrelevanten Änderungen und die umgelenkte no_consent-Aktion.
+  "settings.toast.consent_granted": "Zustimmung erteilt.",
+  "settings.options.consent_again":
+    "Speichern führt dazu, dass vor dem nächsten Lernlauf erneut nach der Zustimmung gefragt wird.",
+  "settings.consent.heading": "Zustimmung zum Senden von Daten",
+  "settings.consent.none":
+    "Zuerst einen Endpunkt einrichten und testen. Die Zustimmung bezieht sich auf den gespeicherten Endpunkt.",
+  "settings.consent.chip.needed": "Nicht erteilt",
+  "settings.consent.chip.granted": "Erteilt",
+  "settings.consent.lead":
+    "Beim Lernen werden Zusammenfassungen der Leistungsdaten des Haushalts an diesen Endpunkt gesendet:",
+  "settings.consent.granted":
+    "Die Zustimmung für diesen Endpunkt und diese Einstellung zu Gerätenamen liegt vor.",
+  "settings.consent.row.endpoint": "Endpunkt",
+  "settings.consent.row.location": "Standort",
+  "settings.consent.local": "Lokales Netzwerk",
+  "settings.consent.remote": "Extern",
+  "settings.consent.row.transport": "Übertragung",
+  "settings.consent.https": "https",
+  "settings.consent.http": "http, unverschlüsselt",
+  "settings.consent.row.model": "Modell",
+  "settings.consent.row.names": "Gerätenamen",
+  "settings.consent.names_in": "Enthalten",
+  "settings.consent.names_out": "Nicht enthalten",
+  "settings.consent.row.size": "Erste Anfrage",
+  "settings.consent.size":
+    "Etwa {bytes} Byte, bis zu etwa {tokens} Tokens (Schätzung)",
+  "settings.consent.sent.1":
+    "Statistiken je Gruppe ähnlicher Leistungssprünge: Sprunghöhe, Dauer, Zählungen nach Tageszeit und Wochentag, Energieanteil.",
+  "settings.consent.sent.2":
+    "Referenzsitzungen von Geräten, die bereits einen eigenen Leistungsmesser haben.",
+  "settings.consent.sent.3":
+    "Zu jeder Aufnahme: Sprunghöhe, Dauer, Energie, Tageszeit und Wochentag. Die Bezeichnung der Aufnahme nur, wenn Gerätenamen enthalten sind.",
+  "settings.consent.sent.4":
+    "In Verfeinerungsrunden: wie gut jedes vorgeschlagene Gerät den Trainingszeitraum erklärt hat.",
+  "settings.consent.not_sent":
+    "Keine Rohwerte, keine Zeitstempel, keine Entitäts-IDs.",
+  "settings.consent.masked":
+    "Ein Lernlauf kann einen maskierten Validierungsdurchlauf enthalten: dieselbe Art von Zusammenfassungen, nur zur Messung der Genauigkeit auf dieser Installation.",
+  "settings.consent.provider":
+    "Der Anbieter darf Anfragen gemäß den eigenen Bedingungen speichern.",
+  "settings.consent.ask_again":
+    "Eine Änderung von Schema, Host oder Port des Endpunkts oder der Einstellung zu Gerätenamen führt zu einer erneuten Nachfrage.",
+  "settings.consent.grant": "Zustimmung erteilen",
+  "settings.consent.pending": "Wird erteilt\u2026",
+  "settings.consent.dirty_reason":
+    "Zuerst die Änderungen am Endpunkt speichern oder verwerfen, damit die Zustimmung zum gespeicherten Endpunkt passt.",
+  "settings.consent.refused.endpoint_changed":
+    "Der Endpunkt oder die Einstellung zu Gerätenamen hat sich geändert. Die Angaben oben sind aktualisiert; prüfen und erneut erteilen.",
+  // Siehe en.ts: der geschlossene Code `endpoint_changed` braucht auch den
+  // gemeinsamen `settings.refused.*`-Schlüssel (IN-01).
+  "settings.refused.endpoint_changed":
+    "Der Endpunkt oder die Einstellung zu Gerätenamen hat sich geändert. Die Angaben oben sind aktualisiert; prüfen und erneut erteilen.",
+
+  // Phase 22 (Plan 22-09): die Karte „Leistung je Phase“ und die gemeinsame
+  // Auswahlliste (SET-04; D-10, D-24; UI-SPEC S77).
+  "settings.choices.truncated":
+    "Die Liste ist gekürzt; nicht jeder Sensor wird angezeigt. Für einen anderen „Anderer Sensor“ wählen und seine Entitäts-ID eingeben.",
+  "settings.choices.other": "Anderer Sensor (Entitäts-ID eingeben)",
+  "settings.choices.entity_id": "Entitäts-ID",
+  "settings.choices.entity_id.hint":
+    "Die Entitäts-ID eines Leistungssensors, der nicht in der Liste steht.",
+  "settings.err.entity_id": "Eine Entitäts-ID eingeben.",
+  "settings.refused.not_power_sensor":
+    "Das ist kein Leistungssensor. Die Entitäts-ID eines Sensors mit der Geräteklasse Leistung eingeben oder einen aus der Liste wählen.",
+  "settings.refused.duplicate_phase":
+    "Derselbe Sensor ist mehreren Phasen zugeordnet. Für jede Phase einen anderen Sensor wählen oder die überzähligen auf „Nicht zugeordnet“ setzen.",
+  "settings.refused.phase_self_reference":
+    "Eigene Sensoren von PowerGuesser lassen sich nicht als Phasenleistung verwenden. Stattdessen einen Sensor wählen, der eine Netzphase misst.",
+  "settings.refused.phase_is_source":
+    "Dieser Sensor ist bereits eine Quelle oder ein gemessenes Gerät im Energie-Dashboard. Stattdessen einen Sensor wählen, der eine einzelne Netzphase misst.",
+  "settings.phases.heading": "Leistung je Phase",
+  "settings.phases.lead":
+    "Meldet der Zähler die Wirkleistung einzelner Netzphasen, lassen sich eine bis drei davon zuordnen, um Daten je Phase aufzuzeichnen. Brutto- und Restleistung basieren in jedem Fall auf der Gesamtleistung.",
+  "settings.phases.l1": "Leistung Phase L1",
+  "settings.phases.l2": "Leistung Phase L2",
+  "settings.phases.l3": "Leistung Phase L3",
+  "settings.phases.none": "Nicht zugeordnet",
+  "settings.phases.not_in_list": "{id} (nicht in der Liste)",
+  "settings.phases.list_hint": "Es werden nur Leistungssensoren aufgelistet.",
+  "settings.phases.grid_sensors":
+    "Leistungssensoren am Gerät des Netzzählers: {sensors}",
+  "settings.phases.grid_sensors_none":
+    "Leistungssensoren am Gerät des Netzzählers: keine gefunden",
+  "settings.phases.invert": "Phasenvorzeichen umkehren",
+  "settings.phases.invert.desc":
+    "Einschalten, wenn die Phasensensoren das umgekehrte Vorzeichen der Netzleistung melden.",
+  "settings.phases.check.title": "Phasenprüfung",
+  "settings.phases.check.ok":
+    "Die zugeordneten Phasen ergeben zusammen {phase} W; die Netzleistung beträgt {grid} W.",
+  "settings.phases.check.inverted":
+    "Die zugeordneten Phasen ergeben zusammen {phase} W, die Netzleistung beträgt {grid} W. Das sieht nach dem umgekehrten Vorzeichen aus; das Umkehren des Phasenvorzeichens erwägen.",
+  "settings.phases.check.mismatch":
+    "Die zugeordneten Phasen ergeben zusammen {phase} W, die Netzleistung beträgt {grid} W. Eine Abweichung ist direkt nach einer Laständerung oder bei nur teilweise zugeordneten Phasen zu erwarten. Speichern ist in jedem Fall möglich.",
+  "settings.phases.check.skipped":
+    "Noch kein Vergleich. Dafür sind mindestens eine zugeordnete Phase und ein aktueller Netzwert nötig.",
+  "settings.phases.check.checking": "Wird geprüft\u2026",
+  "settings.phases.check.error":
+    "Die Prüfung konnte nicht ausgeführt werden ({code}). Speichern ist trotzdem möglich.",
+  "settings.phases.check.again": "Erneut prüfen",
+  "settings.phases.clear_notice":
+    "Speichern ohne zugeordnete Phase entfernt die Zuordnung und die Einstellung zum Vorzeichen.",
+  "settings.phases.cta": "Phasen speichern",
+  "settings.toast.phases_saved": "Phasenzuordnung gespeichert.",
+
+  // Phase 22 (Plan 22-10): die Karte „Steckdosen-Sitzungen“ (SET-05; UI-SPEC S78).
+  "settings.sessions.heading": "Steckdosen-Sitzungen",
+  "settings.sessions.lead":
+    "Eine Sitzung verwendet den Leistungssensor einer Steckdose als Referenzmessung für einen Kandidaten oder ein Gerät.",
+  "settings.sessions.active.heading": "Laufende Sitzungen",
+  "settings.sessions.active.empty": "Keine Sitzung läuft.",
+  "settings.sessions.started": "Gestartet {when}",
+  "settings.sessions.ends": "Geplantes Ende {when}",
+  "settings.sessions.target_gone": "Ein Ziel, das nicht mehr existiert",
+  "settings.sessions.start.heading": "Sitzung starten",
+  "settings.sessions.plug": "Leistungssensor der Steckdose",
+  "settings.sessions.target": "Gemessen für",
+  "settings.sessions.group.candidates": "Kandidaten",
+  "settings.sessions.group.devices": "Bestätigte Geräte",
+  "settings.sessions.pick": "Auswählen\u2026",
+  "settings.sessions.end_at": "Geplantes Ende (optional)",
+  "settings.sessions.end.hint":
+    "Datum und Uhrzeit in der Zeitzone von Home Assistant ({tz}). Leer lassen, um die Sitzung von Hand zu beenden.",
+  "settings.sessions.cta": "Sitzung starten",
+  "settings.sessions.cta.pending": "Wird gestartet\u2026",
+  "settings.sessions.reason_pick": "Zuerst einen Leistungssensor und ein Ziel wählen.",
+  "settings.toast.session_started": "Sitzung gestartet.",
+  "settings.refused.plug_self_reference":
+    "Eigene Sensoren von PowerGuesser lassen sich nicht als Steckdose verwenden. Stattdessen den Leistungssensor einer Steckdose wählen.",
+  "settings.refused.plug_is_source":
+    "Dieser Sensor ist bereits eine Quelle oder ein gemessenes Gerät im Energie-Dashboard und würde doppelt abgezogen. Den Leistungssensor einer anderen Steckdose wählen.",
+  "settings.refused.plug_in_session":
+    "Diese Steckdose wird bereits von einer laufenden Sitzung verwendet. Zuerst diese Sitzung beenden.",
+  "settings.refused.target_gone": "Das verweist auf nichts mehr. Erneut auswählen.",
+  "settings.refused.end_date_past":
+    "Das geplante Ende muss in der Zukunft liegen. Einen späteren Zeitpunkt wählen oder das Feld leer lassen.",
+  "settings.sessions.end": "Sitzung beenden",
+  "settings.sessions.end.pending": "Wird beendet\u2026",
+  "settings.sessions.end_aria": "Sitzung für {target} beenden",
+  "settings.sessions.history.heading": "Frühere Sitzungen",
+  "settings.sessions.history.empty": "Keine früheren Sitzungen.",
+  "settings.sessions.range": "{start} bis {end}",
+  "settings.sessions.truncated": "Es werden nur die neuesten Sitzungen angezeigt.",
+  "settings.sessions.reason.user": "Von Hand beendet",
+  "settings.sessions.reason.end_date": "Geplantes Ende erreicht",
+  "settings.sessions.reason.plug_metered": "Steckdose wurde zur Leistungsquelle",
+  "settings.sessions.reason.other": "Beendet",
+  "settings.sessions.end_gone":
+    "Diese Sitzung war bereits beendet, daher wurde die Liste neu geladen.",
+  "settings.toast.session_ended": "Sitzung beendet.",
 };

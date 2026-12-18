@@ -353,6 +353,26 @@ export interface DeviceDetail {
   /** The device's back-fill block (D-11), read as `detail.backfill ?? {...}` so a
    *  backend without the block renders no card. */
   backfill?: DeviceBackfill;
+  /** Every stored parameter version, newest first (S79, D-17, D-22); read with
+   *  `?? []` so an older backend renders no Versions card. */
+  versions?: DeviceVersion[];
+  /** The token of the device's current name (D-27), or null; read with `?? null`. */
+  name_expect?: string | null;
+}
+
+/** One stored parameter version of a device (S79, D-17, D-22).
+ *
+ *  Exactly six scalars per row: `source` is one of the closed set `confirm`,
+ *  `proposal`, `capture`, `merge`, `learning` (anything else `other`); `merge` is
+ *  null for a non-merge version and `{ rolled_back }` for a merge version;
+ *  `undoes_merge` is true while some un-rolled merge version sits above this one. */
+export interface DeviceVersion {
+  v: number;
+  source: string;
+  accepted_at_ms: number | null;
+  active: boolean;
+  merge: { rolled_back: boolean } | null;
+  undoes_merge: boolean;
 }
 
 /** One pending device proposal (PROP-01, D-02).
@@ -509,6 +529,43 @@ export function undoMerge(
     type: "powerguesser/devices/merge/undo",
     uuid,
     expect_v: expectV,
+  });
+}
+
+/** Roll a device back to an earlier stored version (SET-08, D-02, D-17).
+ *
+ *  ``targetV`` is the version to restore, ``expectV`` the active version read
+ *  from `devices/detail` (the stale guard). The chosen version becomes active,
+ *  later versions stay stored, and the entity ids, unique ids and energy total
+ *  are unchanged; every unselectable version answers `conflict`. */
+export function rollbackDevice(
+  hass: HomeAssistant,
+  uuid: string,
+  targetV: number,
+  expectV: number,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/devices/rollback",
+    uuid,
+    target_v: targetV,
+    expect_v: expectV,
+  });
+}
+
+/** Rename a confirmed device (SET-09, D-18, D-27). The name is sent exactly as
+ *  typed; `expect` is the detail's `name_expect` (the stale guard), so a rename
+ *  from a tab that read the device before another rename answers `conflict`. */
+export function renameDevice(
+  hass: HomeAssistant,
+  uuid: string,
+  name: string,
+  expect: string,
+): Promise<null> {
+  return hass.callWS<null>({
+    type: "powerguesser/devices/rename",
+    uuid,
+    name,
+    expect,
   });
 }
 
@@ -1536,7 +1593,538 @@ export function runValidation(
   });
 }
 
-/** Save the power-window consent at once (D-14). Answers null; errors reject. */
+/** The settings refusal shape (D-08, UI-SPEC S71).
+ *
+ *  `code` is one of the closed set the server names; `field` is an option key
+ *  from the closed field set, or null for a card-level refusal. No backend prose
+ *  ever reaches the panel: the card maps the code to an i18n key. */
+export interface SettingsRefused {
+  code: string;
+  field: string | null;
+}
+
+/** A settings command's answer: ok with its own fields, or a typed refusal. */
+export type SettingsResult<T> =
+  | ({ ok: true } & T)
+  | { ok: false; refused: SettingsRefused };
+
+/** The closed refusal-code set of the settings commands (D-08).
+ *
+ *  The server's `panel_api.SETTINGS_CODES` is the source; a Python test pins the
+ *  two sets equal (`tests/ha/test_settings_panel_api.py`), so a vocabulary drift
+ *  fails at build time rather than showing a raw code to the user. Plans 22-05 to
+ *  22-10 add their own section codes on both sides. */
+export const KNOWN_SETTINGS_CODES: readonly string[] = [
+  "conflict",
+  "invalid_request",
+  "value_out_of_range",
+  "cost_limit_needs_prices",
+  "max_tokens_above_run_cap",
+  "invalid_url",
+  "model_required",
+  "invalid_auth",
+  "cannot_connect",
+  "model_unusable",
+  "already_running",
+  "endpoint_changed",
+  "duplicate_phase",
+  "phase_self_reference",
+  "phase_is_source",
+  "not_power_sensor",
+  "plug_self_reference",
+  "plug_is_source",
+  "plug_in_session",
+  "target_gone",
+  "end_date_past",
+];
+
+/** One numeric learning setting's server range (S74, the read model's `limits`). */
+export interface LearningLimit {
+  min: number;
+  max: number;
+  step: number;
+}
+
+/** The eight numeric ranges, keyed by option key (`const.LEARNING_LIMITS`). */
+export interface LearningLimits {
+  [key: string]: LearningLimit;
+}
+
+/** The Learning options card's three booleans (SET-03, UI-SPEC S76). */
+export type OptionsSettingsValues = {
+  share_entity_names: boolean;
+  truncation_guard: boolean;
+  validate_after_learning: boolean;
+};
+
+/** The Token and cost limits card's eight values (SET-03, UI-SPEC S74).
+ *
+ *  The five caps are always defined (the stored value or its default); a price or
+ *  the cost limit is `number` when set and `null` when unset (a blank field is
+ *  sent as `null` and the server pops the key, D-10). */
+export type BudgetSettingsValues = {
+  max_tokens_per_call: number;
+  run_input_tokens: number;
+  run_output_tokens: number;
+  month_input_tokens: number;
+  month_output_tokens: number;
+  price_input_per_1m: number | null;
+  price_output_per_1m: number | null;
+  month_cost_limit: number | null;
+};
+
+/** The Schedule card's three values (SET-03, UI-SPEC S75); the time is `HH:MM`. */
+export type ScheduleSettingsValues = {
+  schedule: string;
+  schedule_weekday: string;
+  schedule_time: string;
+};
+
+/** The whole settings read model's flat values: every section's keys.
+ *
+ *  The index signature carries later sections' keys without a second type, so the
+ *  cards slice the one mapping they all receive. */
+export type LearningSettingsValues = OptionsSettingsValues & {
+  max_tokens_per_call: number;
+  run_input_tokens: number;
+  run_output_tokens: number;
+  month_input_tokens: number;
+  month_output_tokens: number;
+  price_input_per_1m: number | null;
+  price_output_per_1m: number | null;
+  month_cost_limit: number | null;
+  schedule: string;
+  schedule_weekday: string;
+  schedule_time: string;
+  [key: string]: boolean | number | string | null;
+};
+
+/** One settings card's slice of the read model (D-13).
+ *
+ *  `values` holds every learning value, `limits` the eight server ranges and
+ *  `expect` one stale-guard token per section, so each card re-bases only its own
+ *  slice. */
+export interface LearningSettingsState {
+  values: LearningSettingsValues;
+  limits: LearningLimits;
+  expect: { options: string; budget: string; schedule: string; [section: string]: string };
+}
+
+/** Read the settings cards' slice of the Training read model (SET-03, D-13).
+ *
+ *  A memory-only read on the server: no Store, no executor job and no write, so
+ *  a card's re-read can never move a stored value or a token. */
+export function getLearningSettings(
+  hass: HomeAssistant,
+): Promise<SettingsResult<{ state: LearningSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: LearningSettingsState }>>({
+    type: "powerguesser/settings/learning/state",
+  });
+}
+
+/** Save the Learning options through the shared guarded write (SET-03, SET-07).
+ *
+ *  One explicit press, one write: `expect` is the section token the card read,
+ *  and a mismatch answers `conflict` and writes nothing (D-14). The answer
+ *  carries the new read model (including the new `expect`), so the card re-bases
+ *  from it rather than from a second read. */
+export function saveOptionsSettings(
+  hass: HomeAssistant,
+  values: OptionsSettingsValues,
+  expect: string,
+): Promise<SettingsResult<{ state: LearningSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: LearningSettingsState }>>({
+    type: "powerguesser/settings/options/save",
+    share_entity_names: values.share_entity_names,
+    truncation_guard: values.truncation_guard,
+    validate_after_learning: values.validate_after_learning,
+    expect,
+  });
+}
+
+/** Save the Token and cost limits through the shared guarded write (SET-03, S74).
+ *
+ *  One explicit press, one write: `expect` is the budget section token the card
+ *  read. A price or the cost limit that is unset travels as `null` (the server
+ *  pops the key), and a value outside its range answers `value_out_of_range` on
+ *  that field; nothing is written on a refusal (D-14). The answer carries the new
+ *  read model, so the card re-bases from it rather than from a second read. */
+export function saveBudgetSettings(
+  hass: HomeAssistant,
+  values: BudgetSettingsValues,
+  expect: string,
+): Promise<SettingsResult<{ state: LearningSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: LearningSettingsState }>>({
+    type: "powerguesser/settings/budget/save",
+    max_tokens_per_call: values.max_tokens_per_call,
+    run_input_tokens: values.run_input_tokens,
+    run_output_tokens: values.run_output_tokens,
+    month_input_tokens: values.month_input_tokens,
+    month_output_tokens: values.month_output_tokens,
+    price_input_per_1m: values.price_input_per_1m,
+    price_output_per_1m: values.price_output_per_1m,
+    month_cost_limit: values.month_cost_limit,
+    expect,
+  });
+}
+
+/** Save the Schedule through the shared guarded write (SET-03, S75; TRAIN-07).
+ *
+ *  `expect` is the schedule section token the card read. The time travels as
+ *  `HH:MM:SS` (the client appends the seconds to the `HH:MM` the time input
+ *  shows); a value the save refuses answers `value_out_of_range` on its field and
+ *  nothing is written. Saving re-arms the schedule with no reload, so the answer's
+ *  `learning/state` already reports the new next scheduled run. */
+export function saveScheduleSettings(
+  hass: HomeAssistant,
+  values: ScheduleSettingsValues,
+  expect: string,
+): Promise<SettingsResult<{ state: LearningSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: LearningSettingsState }>>({
+    type: "powerguesser/settings/schedule/save",
+    schedule: values.schedule,
+    schedule_weekday: values.schedule_weekday,
+    schedule_time: values.schedule_time,
+    expect,
+  });
+}
+
+/** One power sensor in the Phase power card's choice list (D-24, S77).
+ *
+ *  `id` is the entity id and `label` the server-composed friendly name (or the
+ *  id when the state carries no name); the card renders the label as a text
+ *  binding only. */
+export interface PhaseChoice {
+  id: string;
+  label: string;
+}
+
+/** The Phase power card's read model (SET-04, D-13, D-24, S77).
+ *
+ *  `l1`/`l2`/`l3` are the saved phase ids (`null` when unmapped, and the card
+ *  keeps a stored id missing from `choices` as its own option); `invert` the saved
+ *  invert flag; `choices` the server's bounded, sorted power-sensor list with its
+ *  `truncated` flag; `expect` the `phases` section token the card sends back;
+ *  `grid_device_sensors` the power sensors on the grid meter's device, server-sorted,
+ *  for one read-only hint line (D-14; empty when none were found). */
+export interface PhaseSettingsState {
+  l1: string | null;
+  l2: string | null;
+  l3: string | null;
+  invert: boolean;
+  choices: PhaseChoice[];
+  truncated: boolean;
+  expect: string;
+  grid_device_sensors: PhaseChoice[];
+}
+
+/** The phase-sum check's read-only answer (SET-04, S77).
+ *
+ *  `result` is `ok` | `inverted` | `mismatch` | `skipped`; `phase_w` is the sum
+ *  of the non-`null` phase readings (or `null`) and `grid_w` the grid reading
+ *  (or `null`), so the card formats both through `formatCount` and prints
+ *  `common.na` for a `null`. */
+export interface PhaseCheckState {
+  result: string;
+  phase_w: number | null;
+  grid_w: number | null;
+}
+
+/** Read the Phase power card's state (SET-04, D-13). A memory-only read on the
+ *  server: no Store, no executor job and no write. */
+export function getPhaseSettings(
+  hass: HomeAssistant,
+): Promise<SettingsResult<{ state: PhaseSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: PhaseSettingsState }>>({
+    type: "powerguesser/settings/phases/state",
+  });
+}
+
+/** Save the phase mapping through the shared guarded write (SET-04, D-10, D-24).
+ *
+ *  `l1`/`l2`/`l3` are the selected ids (or `null` for an unmapped select) and
+ *  `invert` the admin's explicit checkbox value. `expect` is the `phases` section
+ *  token the card read; a mismatch answers `conflict` and writes nothing. The
+ *  answer carries the new read model, so the card re-bases from it rather than
+ *  from a second read. */
+export function savePhaseSettings(
+  hass: HomeAssistant,
+  values: { l1: string | null; l2: string | null; l3: string | null; invert: boolean },
+  expect: string,
+): Promise<SettingsResult<{ state: PhaseSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: PhaseSettingsState }>>({
+    type: "powerguesser/settings/phases/save",
+    l1: values.l1,
+    l2: values.l2,
+    l3: values.l3,
+    invert: values.invert,
+    expect,
+  });
+}
+
+/** Run the live phase-sum check for a draft mapping, read-only (SET-04, S77).
+ *
+ *  Each id field is optional and absent means "use the stored value"; the check
+ *  sends no write and never blocks a Save. The card requests it on every select
+ *  `change` (latest wins), once on load with a saved mapping, and on `Check
+ *  again`. */
+export function checkPhases(
+  hass: HomeAssistant,
+  values: { l1?: string | null; l2?: string | null; l3?: string | null } = {},
+): Promise<SettingsResult<{ state: PhaseCheckState }>> {
+  const message: Record<string, unknown> = {
+    type: "powerguesser/settings/phases/check",
+  };
+  if (values.l1 !== undefined) {
+    message.l1 = values.l1;
+  }
+  if (values.l2 !== undefined) {
+    message.l2 = values.l2;
+  }
+  if (values.l3 !== undefined) {
+    message.l3 = values.l3;
+  }
+  return hass.callWS<SettingsResult<{ state: PhaseCheckState }>>(message);
+}
+
+/** One target in the Plug sessions card's choice list (S78, plan 22-10).
+ *
+ *  `value` is the `candidate_<sig>` / `device_<uuid>` the start command resolves,
+ *  `label` the server-composed display name (or null) and `kind` `candidate` |
+ *  `device`, so the card groups them into two `optgroup`s. */
+export interface SessionTarget {
+  value: string;
+  label: string | null;
+  kind: "candidate" | "device";
+}
+
+/** One running session row (S78). `plug` is the entity id, `plug_label` its
+ *  friendly name (or the id); `target_label` is null when the target no longer
+ *  resolves (the card prints settings.sessions.target_gone); `planned_end_ms` is
+ *  null for an open-ended session. */
+export interface SessionActiveRow {
+  id: string;
+  plug: string;
+  plug_label: string | null;
+  target_label: string | null;
+  started_ms: number | null;
+  planned_end_ms: number | null;
+}
+
+/** One earlier session row (S78). `ended_ms` is null for a row whose planned end
+ *  passed but whose end callback has not run (the card prints common.na). */
+export interface SessionHistoryRow {
+  id: string;
+  plug_label: string | null;
+  target_label: string | null;
+  started_ms: number | null;
+  ended_ms: number | null;
+  end_reason: string | null;
+}
+
+/** The Plug sessions card's read model (SET-05, D-23, D-24, S78). No expect
+ *  token: sessions are actions guarded by the review lock and their typed
+ *  refusals. */
+export interface SessionsState {
+  active: SessionActiveRow[];
+  history: SessionHistoryRow[];
+  history_truncated: boolean;
+  targets: SessionTarget[];
+  plugs: PhaseChoice[];
+  plugs_truncated: boolean;
+}
+
+/** Read the Plug sessions card's state (SET-05, D-23). A memory-only read on the
+ *  server: no Store, no executor job and no write. */
+export function getSessions(
+  hass: HomeAssistant,
+): Promise<SettingsResult<{ state: SessionsState }>> {
+  return hass.callWS<SettingsResult<{ state: SessionsState }>>({
+    type: "powerguesser/sessions/state",
+  });
+}
+
+/** Start a plug session through the shared guarded call (SET-05, D-10, D-23, D-24).
+ *
+ *  `plug` is the picked or typed power-sensor id, `target` the `candidate_<sig>` /
+ *  `device_<uuid>` value and `end` the typed naive datetime-local string (or null).
+ *  There is no expect token: the server guards the write with the review lock and
+ *  its typed refusals. A refusal keeps the flow's code on the card's field (plug /
+ *  target / end). The answer carries the new read model, so the card re-reads both
+ *  lists from it. */
+export function startSession(
+  hass: HomeAssistant,
+  values: { plug: string; target: string; end: string | null },
+): Promise<SettingsResult<{ state: SessionsState }>> {
+  return hass.callWS<SettingsResult<{ state: SessionsState }>>({
+    type: "powerguesser/sessions/start",
+    plug: values.plug,
+    target: values.target,
+    end: values.end,
+  });
+}
+
+/** End a running plug session (SET-05, D-11, D-23, D-25).
+ *
+ *  `id` is the session id from the read model, sent as the `session_id` wire field
+ *  (Home Assistant reserves the message's own `id`). There is no expect token: the
+ *  server guards the write with the review lock, and an unknown or already ended
+ *  id answers `target_gone` (the review actions' own code, D-25). */
+export function endSession(
+  hass: HomeAssistant,
+  id: string,
+): Promise<SettingsResult<{ state: SessionsState }>> {
+  return hass.callWS<SettingsResult<{ state: SessionsState }>>({
+    type: "powerguesser/sessions/end",
+    session_id: id,
+  });
+}
+
+/** The probe result block of `powerguesser/settings/llm/state` (S72).
+ *
+ *  `probed_at_ms` is the probe's timestamp (or null); `model_returned` is the
+ *  endpoint-authored model name, cut to 256 characters by the server (T-22-23),
+ *  rendered as a text binding only; `model_mismatch` flags a router fallback. */
+export interface LlmProbe {
+  probed_at_ms: number | null;
+  model_returned: string | null;
+  model_mismatch: boolean;
+}
+
+/** The single-flight probe job's state (D-15, D-25).
+ *
+ *  `status` is `idle` | `running` | `ok` | `failed`; `code` is the typed failure
+ *  code (`invalid_auth` | `cannot_connect` | `model_unusable` | `conflict`) or
+ *  null. `started_ms`/`finished_ms` bound the last job, so a card re-entering the
+ *  tab can tell a job it never observed from one it watched end. */
+export interface LlmJob {
+  status: string;
+  code: string | null;
+  started_ms: number | null;
+  finished_ms: number | null;
+}
+
+/** The LLM endpoint card's read model (SET-01, D-13, D-15).
+ *
+ *  `llm_api_key_set` is a boolean — never the key, its length or a hash (D-09);
+ *  `expect` is the `llm` section token the panel sends back with its save. */
+export interface LlmSettingsState {
+  base_url: string | null;
+  model: string | null;
+  llm_api_key_set: boolean;
+  probe: LlmProbe | null;
+  job: LlmJob;
+  expect: string;
+  consent: ConsentBlock;
+}
+
+/** The consent block's three states (UI-SPEC S73, SET-06). */
+export type ConsentState = "no_endpoint" | "needed" | "granted";
+
+/** The size estimate the Repairs notice already carries for the same endpoint and
+ *  names setting, or null when there is none (the block never prepares a payload). */
+export interface ConsentEstimate {
+  bytes: number;
+  tokens: number;
+}
+
+/** The consent block of the LLM card's read model (SET-06, D-01, D-16).
+ *
+ *  Every fact is the SAVED endpoint and the SAVED names setting, never the draft:
+ *  the grant echoes exactly `endpoint` and `names`, so what an admin reads is what
+ *  is sent. `location` is `local` | `remote`, `transport` is `https` | `http`. */
+export interface ConsentBlock {
+  state: ConsentState;
+  endpoint: string | null;
+  location: string | null;
+  transport: string | null;
+  model: string | null;
+  names: boolean | null;
+  estimate: ConsentEstimate | null;
+}
+
+/** The consent preview's answer (SET-06, D-16): whether a consent-coupled edit
+ *  would ask for consent again before the next learning run. */
+export interface ConsentPreviewState {
+  needs_consent: boolean;
+}
+
+/** Read the LLM endpoint card's state (SET-01, D-13). A memory-only read on the
+ *  server: no Store, no executor job and no write. */
+export function getLlmSettings(
+  hass: HomeAssistant,
+): Promise<SettingsResult<{ state: LlmSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: LlmSettingsState }>>({
+    type: "powerguesser/settings/llm/state",
+  });
+}
+
+/** Save and test the LLM endpoint through the shared guarded write (SET-01, D-15).
+ *
+ *  The typed key travels ONLY as `token` (the field Home Assistant's websocket
+ *  debug log redacts, D-09); `clear_key` is the "Remove the stored API key"
+ *  checkbox. The answer arrives at once with the job `running`; the card then
+ *  polls `settings/llm/state`. Nothing is saved unless the probe passes. */
+export function saveLlmSettings(
+  hass: HomeAssistant,
+  values: { base_url: string; model: string; token?: string; clear_key?: boolean },
+  expect: string,
+): Promise<SettingsResult<{ state: LlmSettingsState }>> {
+  const message: Record<string, unknown> = {
+    type: "powerguesser/settings/llm/save",
+    base_url: values.base_url,
+    model: values.model,
+    expect,
+  };
+  if (values.token !== undefined && values.token !== "") {
+    message.token = values.token;
+  }
+  if (values.clear_key === true) {
+    message.clear_key = true;
+  }
+  return hass.callWS<SettingsResult<{ state: LlmSettingsState }>>(message);
+}
+
+/** Grant LLM learning consent for exactly the displayed endpoint and names (SET-06).
+ *
+ *  `endpoint` is the `scheme://host:port` string the consent block showed and
+ *  `names` the boolean it showed; the server compares both with the live saved
+ *  settings and refuses `endpoint_changed` (granting nothing) when they differ.
+ *  The answer carries the live LLM read model, so the block re-bases from it. */
+export function grantConsent(
+  hass: HomeAssistant,
+  endpoint: string,
+  names: boolean,
+): Promise<SettingsResult<{ state: LlmSettingsState }>> {
+  return hass.callWS<SettingsResult<{ state: LlmSettingsState }>>({
+    type: "powerguesser/settings/consent/grant",
+    endpoint,
+    names,
+  });
+}
+
+/** Ask whether a consent-coupled edit would ask for consent again (SET-06, D-16).
+ *
+ *  Read-only: `base_url` is a draft address (on the Base URL `change` event) and
+ *  `share_names` the toggled names flag; each falls back to the stored value when
+ *  absent. The preview sends no request to the endpoint, accepts no token and never
+ *  blocks a Save. */
+export function previewConsent(
+  hass: HomeAssistant,
+  values: { base_url?: string; share_names?: boolean } = {},
+): Promise<SettingsResult<{ state: ConsentPreviewState }>> {
+  const message: Record<string, unknown> = {
+    type: "powerguesser/settings/llm/consent_preview",
+  };
+  if (values.base_url !== undefined) {
+    message.base_url = values.base_url;
+  }
+  if (values.share_names !== undefined) {
+    message.share_names = values.share_names;
+  }
+  return hass.callWS<SettingsResult<{ state: ConsentPreviewState }>>(message);
+}
+
 export function setShareConsent(
   hass: HomeAssistant,
   window: boolean,

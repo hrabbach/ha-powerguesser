@@ -190,7 +190,7 @@ async def _run_marker_merge(
 ) -> None:
     """Start a marker merge directly with the refit held (no worker run)."""
     monkeypatch.setattr(type(sup), "async_request_refit", AsyncMock())
-    await sup._async_merge_confirmed_devices(uuid, target_sig, [], source_sigs)
+    await sup._async_merge_candidates_into_device(uuid, target_sig, source_sigs)
 
 
 async def test_merge_gate_failed_returns_candidate_with_score_pair(
@@ -390,34 +390,6 @@ async def test_merge_refit_error_returns_candidates_under_review_lock(
     await sup._async_run_refit(uuid)
     await hass.async_block_till_done()
     assert locked_when_returned == [True]
-
-
-async def test_device_only_merge_refreshes_pending_candidates(
-    hass: HomeAssistant,
-    hass_storage: dict[str, Any],
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-) -> None:
-    """WR-02: a device-only merge (no candidate sources) refreshes pending_candidates."""
-    entry = await _setup_confirmed_kettle(
-        hass, energy_manager, std_prefs, hass_storage,
-        [make_switched_candidate("sig-toaster", "Toaster", rise_w=2600.0)],
-    )
-    devices = entry.runtime_data.devices
-    sup = entry.runtime_data.learning
-    uuid = devices.device_for_signature("sig-kettle-2k")
-    await async_confirm_candidate(hass, entry, "sig-toaster", "Toaster")
-    await hass.async_block_till_done()
-
-    # A deliberately stale count that only the device-only merge can correct.
-    sup.coordinator.async_set_updated_data(
-        {**dict(sup.coordinator.data or {}), "pending_candidates": 999}
-    )
-    await sup._async_merge_confirmed_devices(uuid, "sig-kettle-2k", ["sig-toaster"], [])
-    await hass.async_block_till_done()
-
-    assert sup.coordinator.data["pending_candidates"] == len(sup.visible_candidates())
-    assert sup.coordinator.data["pending_candidates"] != 999
 
 
 async def test_merge_discard_returns_candidate_and_refreshes_evidence(
@@ -974,26 +946,6 @@ async def _setup_two_devices(
     await async_confirm_candidate(hass, entry, "sig-toaster", "Toaster")
     await hass.async_block_till_done()
     return entry
-
-
-async def test_retire_returns_target_gone(
-    hass: HomeAssistant,
-    hass_storage: dict[str, Any],
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """D-02 target_gone: retiring a marked device returns its candidates inline."""
-    entry = await _setup_two_devices(hass, energy_manager, std_prefs, hass_storage)
-    devices = entry.runtime_data.devices
-    sup = entry.runtime_data.learning
-    uuid_a = devices.device_for_signature("sig-kettle-2k")
-    uuid_b = devices.device_for_signature("sig-toaster")
-    await _run_marker_merge(sup, uuid_a, "sig-kettle-2k", ["sig-cand-a"], monkeypatch)
-    await devices.async_retire(uuid_a, into=uuid_b)
-    await hass.async_block_till_done()
-    assert devices.pending_merge(uuid_a) is None
-    assert sup.review.decisions["sig-cand-a"]["merge_outcome"]["reason"] == "target_gone"
 
 
 async def test_startup_returns_stale_marker(

@@ -1,6 +1,7 @@
 """Tests for confirmed-device identity across learning runs (OUT-05, D-11, D-27)."""
 
 import copy
+import itertools
 import json
 import re
 from typing import Any
@@ -9,13 +10,11 @@ import pytest
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 
 from custom_components.powerguesser.const import REVIEW_STORE_KEY
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -25,6 +24,17 @@ from tests.conftest import (
 )
 from tests.fixtures.learning.fake_llm import chat_completion, kettle_proposal
 from tests.fixtures.learning.synth import SynthSpec
+
+_IDS = itertools.count(1)
+
+
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    """One admin websocket command; its result."""
+    await ws.send_json({"id": next(_IDS), **message})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]
+
 
 _CLUSTER_RE = re.compile(
     r"id=(?P<id>c\d+)\s+kind=(?P<kind>\w+)\s+n=(?P<n>\d+)\s+"
@@ -183,6 +193,7 @@ def _assert_kettle_still_owned(sup: Any, sig_kettle: str, n_devices: int = 1) ->
 async def test_drifted_library_entry_keeps_device_identity(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -235,13 +246,13 @@ async def test_drifted_library_entry_keeps_device_identity(
     _assert_kettle_still_owned(sup, sig_kettle)
     assert sup.visible_candidates() == []
 
-    # The review list has no option for the load (C1 across runs); the only
-    # entry is the confirmed device itself (Review contract C2, Plan 04-10).
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    assert [o["value"] for o in opts] == [
-        f"device_{entry.runtime_data.devices.device_for_signature(sig_kettle)}"
+    # The review list has no row for the load (C1 across runs); the only
+    # entry the panel knows is the confirmed device itself, in its devices list.
+    ws = await hass_ws_client(hass)
+    assert (await _send(ws, {"type": "powerguesser/review/list"}))["candidates"] == []
+    listed = await _send(ws, {"type": "powerguesser/devices/list"})
+    assert [row["uuid"] for row in listed["devices"]] == [
+        entry.runtime_data.devices.device_for_signature(sig_kettle)
     ]
 
 
@@ -377,6 +388,7 @@ def _make_device(ref: str, cluster: str, label: str | None = None) -> dict[str, 
 async def test_superset_of_confirmed_device_offered_with_overlap_note(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -387,8 +399,6 @@ async def test_superset_of_confirmed_device_offered_with_overlap_note(
     (more claimed episodes outside the device than inside, Jaccard below
     JACCARD_MIN) is NOT hidden: it stays in Review with Confirm and the review
     label ends with " — overlaps <device name>"."""
-    from custom_components.powerguesser.config_flow import _escape_markdown
-
     entry = await _setup_learning_env(hass, energy_manager, std_prefs, monkeypatch)
 
     call_count = 0
@@ -438,21 +448,17 @@ async def test_superset_of_confirmed_device_offered_with_overlap_note(
     label = sup.candidate_label(cand)
     assert label.endswith(" — overlaps Oven")
 
-    # The review list offers the candidate but no option for the device signature.
-    res_review = await async_open_options_step(hass, entry, "review")
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    values = [opt["value"] for opt in opts]
+    # The review list offers the candidate but no row for the device signature.
+    ws = await hass_ws_client(hass)
+    listed = await _send(ws, {"type": "powerguesser/review/list"})
+    values = [row["signature_id"] for row in listed["candidates"]]
     assert cand["signature_id"] in values
     assert sig_oven not in values
 
-    # The candidate menu escapes the whole label (note included) and, as a
-    # switched candidate, offers Confirm.
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": cand["signature_id"]}
-    )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert "confirm" in res_cand["menu_options"]
-    assert res_cand["description_placeholders"]["candidate"] == _escape_markdown(label)
+    # As a switched candidate it offers Confirm, and the row names the device it overlaps.
+    row = next(r for r in listed["candidates"] if r["signature_id"] == cand["signature_id"])
+    assert row["confirmable"] is True
+    assert row["overlaps"]["device"] == "Oven"
 
     # No second device was created.
     assert len(entry.runtime_data.devices._devices) == 1

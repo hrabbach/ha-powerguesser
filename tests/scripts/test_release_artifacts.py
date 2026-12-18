@@ -165,6 +165,25 @@ def test_user_guides_exist_and_are_linked() -> None:
         "Resembles {device}",
         "Compare with {device}",
         "Merge into {device}…",
+        # Phase 22 (UI-SPEC matrix 144): the Settings area of the Training and
+        # Devices tabs and the two device actions must be quoted too.
+        "Save and test",
+        "Grant consent",
+        "Save limits",
+        "Save schedule",
+        "Save options",
+        "Save phases",
+        "Start session",
+        "End session",
+        "Roll back…",
+        "Rename…",
+        # Phase 23 (D-07, D-08, D-14): the two published deep links, the warning
+        # that deleting a duplicate device takes its entities with it, and the
+        # read-only meter line of the Phase power card.
+        "/powerguesser/training/llm",
+        "/powerguesser/training/budget",
+        "removes its entities",
+        "Power sensors on your grid meter's device",
     ):
         assert label in panel, f"docs/PANEL.md does not quote the label {label!r}"
 
@@ -172,6 +191,73 @@ def test_user_guides_exist_and_are_linked() -> None:
         text = doc.read_text(encoding="utf-8")
         assert "CAPTURE.md" in text, f"{doc.name} does not link the capture guide"
         assert "PANEL.md" in text, f"{doc.name} does not link the panel guide"
+
+
+_CONFIGURATION = _REPO_ROOT / "docs" / "CONFIGURATION.md"
+
+
+def _current_docs() -> list[Path]:
+    """README and every guide under docs/, except the notes of earlier releases."""
+    guides = [
+        path
+        for path in sorted((_REPO_ROOT / "docs").rglob("*.md"))
+        if "releases" not in path.relative_to(_REPO_ROOT / "docs").parts
+    ]
+    return [_README, *guides]
+
+
+def _section(text: str, title: str) -> str:
+    """The text under the heading ``title`` up to the next heading of the same or a higher level."""
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        match = re.fullmatch(r"(#+)\s+" + re.escape(title) + r"\s*", line)
+        if match is None:
+            continue
+        level = len(match.group(1))
+        body: list[str] = []
+        for later in lines[index + 1 :]:
+            heading = re.match(r"(#+)\s", later)
+            if heading is not None and len(heading.group(1)) <= level:
+                break
+            body.append(later)
+        return "\n".join(body)
+    raise AssertionError(f"no heading {title!r}")
+
+
+def test_docs_describe_the_panel_as_the_only_settings_surface() -> None:
+    """FLOW-03, D-02: no current guide sends a reader into the retired options flow,
+    and CONFIGURATION.md names the two actions that work without the panel."""
+    for doc in _current_docs():
+        text = doc.read_text(encoding="utf-8").lower()
+        for phrase in ("options flow", "options-flow", "options step", "phase 23"):
+            assert phrase not in text, f"{doc.relative_to(_REPO_ROOT)} still says {phrase!r}"
+
+    configuration = _CONFIGURATION.read_text(encoding="utf-8")
+    without_panel = _section(configuration, "Without the panel")
+    assert "powerguesser.learn" in without_panel
+    assert "powerguesser.backfill_device" in without_panel
+    # The anchors other guides link to stay.
+    for heading in ("Guided capture", "Admin capture actions", "Automation event and recipes"):
+        _section(configuration, heading)
+
+
+def test_capture_docs_claim_only_what_capture_list_returns() -> None:
+    """D-17: the docs name the per-capture fields the action returns (pinned by
+    tests/ha/test_capture_services.py) and never a per-device total it does not."""
+    fields = ("llm_verdict", "replay", "similar", "earlier_runs", "attached_as")
+    for doc in (_CAPTURE, _CONFIGURATION):
+        text = doc.read_text(encoding="utf-8")
+        assert "capture_list" in text, f"{doc.name} does not name capture_list"
+        for field in fields:
+            assert f"`{field}`" in text or f"`result.{field}`" in text, (
+                f"{doc.name} does not name the capture_list field {field!r}"
+            )
+        for line in text.split("\n"):
+            if "capture_list" in line:
+                lowered = line.lower()
+                assert "not used for retraining" not in lowered, line
+                assert "would have claimed" not in lowered, line
+                assert "k of n" not in lowered, line
 
 
 def test_testing_doc_names_the_validation_jobs() -> None:

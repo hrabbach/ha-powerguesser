@@ -9,6 +9,7 @@ the ``evidence_enabled`` marker, so every other test in the net stays isolated.
 import asyncio
 import copy
 from datetime import timedelta
+import itertools
 import json
 from pathlib import Path
 import threading
@@ -19,7 +20,6 @@ import pytest
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers.storage import Store
 import homeassistant.util.dt as dt_util
 
@@ -36,7 +36,6 @@ from custom_components.powerguesser.learning import (
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -49,6 +48,14 @@ from tests.conftest import (
 from tests.fixtures.learning.synth import SynthSpec
 
 pytestmark = pytest.mark.evidence_enabled
+
+
+_IDS = itertools.count(1)
+
+
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    await ws.send_json({"id": next(_IDS), **message})
+    return await ws.receive_json()
 
 
 def _set_std_powers(hass: HomeAssistant) -> None:
@@ -828,11 +835,12 @@ async def test_unconfirmed_device_rows_are_not_candidate_targets(
 
 async def test_review_menus_are_read_only(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Opening Review and a candidate/device menu starts no job and writes nothing (D-12)."""
+    """Reading a candidate and a device over the websocket starts no job and writes nothing (D-12)."""
     entry = await _setup_env(hass, energy_manager, std_prefs)
     supervisor = entry.runtime_data.learning
     await _seed_evidence_less(supervisor, sigs=("sig-kettle", "sig-oven"))
@@ -862,18 +870,15 @@ async def test_review_menus_are_read_only(
 
     store_before = json.dumps(await supervisor._candidates_store.async_load(), sort_keys=True)
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-kettle"}
+    ws = await hass_ws_client(hass)
+    cand_answer = await _send(
+        ws, {"type": "powerguesser/review/candidate", "signature_id": "sig-kettle"}
     )
-    assert res_cand["step_id"] == "candidate"
-
-    res_review2 = await async_open_options_step(hass, entry, "review")
-    res_dev = await hass.config_entries.options.async_configure(
-        res_review2["flow_id"], {"candidate": f"device_{device_uuid}"}
+    assert cand_answer["success"], cand_answer
+    dev_answer = await _send(
+        ws, {"type": "powerguesser/devices/detail", "uuid": device_uuid}
     )
-    assert res_dev["step_id"] == "device"
+    assert dev_answer["success"], dev_answer
     await hass.async_block_till_done()
 
     assert calls["evidence"] == 1

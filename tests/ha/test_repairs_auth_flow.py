@@ -1,24 +1,29 @@
-"""Tests for the llm_auth repair flow driven through HA's repairs flow manager.
+"""Tests for the llm_auth Repairs issue, which links into the panel (FLOW-02, D-03, D-08).
 
-CLEAN-03 (D-17): repairs.py needs no change; the gap was the test. A direct call
-to LlmAuthRepairFlow.async_step_init is vacuous (PITFALLS 29), so this file starts
-the flow exactly as the HA frontend does - through hass.data["repairs"]["flow_manager"]
-- against the issue a real 401 run raised.
+The issue is not fixable any more: the fix flow that opened the options flow is gone,
+and the notice carries a "Learn more" link to the LLM endpoint card of the panel's
+Training tab. The first test starts a fix flow exactly as the HA frontend does -
+through hass.data["repairs"]["flow_manager"] - against the issue a real 401 run
+raised, and proves nothing can be started for it.
 """
 
+import json
+from pathlib import Path
 from typing import Any
 import pytest
 
 from homeassistant import data_entry_flow
-from homeassistant.components.repairs import FlowType
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 
 from custom_components.powerguesser.const import DOMAIN, ISSUE_LLM_AUTH
 from tests.conftest import mock_llm
 from tests.ha.test_learning_loop import _setup_ready_supervisor
+
+_STRINGS = (
+    Path(__file__).parents[2] / "custom_components" / "powerguesser" / "strings.json"
+)
 
 
 @pytest.mark.parametrize(
@@ -30,7 +35,7 @@ from tests.ha.test_learning_loop import _setup_ready_supervisor
         pytest.param({"data": {"issue_id": ISSUE_LLM_AUTH}}, id="data"),
     ],
 )
-async def test_llm_auth_fix_flow_via_repairs_manager(
+async def test_llm_auth_cannot_be_started_as_a_fix_flow(
     hass: HomeAssistant,
     energy_manager: Any,
     std_prefs: dict,
@@ -38,11 +43,7 @@ async def test_llm_auth_fix_flow_via_repairs_manager(
     inprocess_worker: Any,
     start_kwargs: dict[str, Any],
 ) -> None:
-    """A real 401 run raises the issue and the manager drives its fix flow end to end.
-
-    The manager injects {"issue_id": ...} into the init step's user_input, so the
-    init step must never treat its input as the user's confirmation.
-    """
+    """A real 401 run raises a linked, non-fixable issue; no fix flow can be started."""
     entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
 
     def _responder(request_data: Any) -> dict[str, Any]:
@@ -55,35 +56,34 @@ async def test_llm_auth_fix_flow_via_repairs_manager(
     assert supervisor.run_task is not None
     await supervisor.run_task
 
-    # The issue came from production code, so it is fixable with entry data
+    # The issue came from production code: not fixable, linked, nothing in data
     issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_LLM_AUTH)
     assert issue is not None
-    assert issue.is_fixable is True
-    assert issue.data.get("entry_id") == entry.entry_id
+    assert issue.is_fixable is False
+    assert issue.learn_more_url == "homeassistant://powerguesser/training/llm"
+    assert issue.data is None
+    assert issue.severity == ir.IssueSeverity.ERROR
 
+    # Starting a fix flow for it, as the frontend does, is refused
     assert await async_setup_component(hass, "repairs", {})
     flow_manager = hass.data["repairs"]["flow_manager"]
-    result = await flow_manager.async_init(DOMAIN, **start_kwargs)
+    with pytest.raises(data_entry_flow.UnknownStep):
+        await flow_manager.async_init(DOMAIN, **start_kwargs)
 
-    # The confirm form is shown, nothing is opened yet, the issue stays open
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "confirm"
+    # The refused start leaves the issue open until a successful test clears it
     assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_LLM_AUTH) is not None
 
-    # Submitting the (empty) confirm form aborts with next_flow pointing at options
-    result2 = await flow_manager.async_configure(result["flow_id"], {})
-    assert result2["type"] is FlowResultType.ABORT
-    assert result2["reason"] == "open_options"
-    assert result2["next_flow"][0] == FlowType.OPTIONS_FLOW
 
-    # The options flow the abort points at is a live, registered flow
-    # (async_get raises UnknownFlow when the flow id is not in progress)
-    options_flow_id = result2["next_flow"][1]
-    options_flow_result = hass.config_entries.options.async_get(options_flow_id)
-    assert options_flow_result["flow_id"] == options_flow_id
-
-    # ABORT keeps the issue until a successful run clears it
-    assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_LLM_AUTH) is not None
+def test_llm_auth_strings_name_the_card_in_words() -> None:
+    """The issue text reads correctly without the link: it names the panel, tab and card."""
+    issue = json.loads(_STRINGS.read_text(encoding="utf-8"))["issues"][ISSUE_LLM_AUTH]
+    assert "title" in issue
+    assert "description" in issue
+    assert "fix_flow" not in issue
+    assert "{host}" in issue["description"]
+    assert "PowerGuesser panel" in issue["description"]
+    assert "Training" in issue["description"]
+    assert "LLM endpoint" in issue["description"]
 
 
 async def test_unknown_issue_id_is_rejected_by_flow_manager(

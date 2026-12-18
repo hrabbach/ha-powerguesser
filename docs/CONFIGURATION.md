@@ -1,15 +1,15 @@
 <!-- generated-by: gsd-doc-writer -->
 # Configuration
 
-PowerGuesser is a Home Assistant custom integration. **It uses no environment variables and no config files of its own** — everything is configured in the Home Assistant UI through the integration's config flow and options flow, and persisted by Home Assistant in the config entry (`.storage/core.config_entries`) and in integration-owned storage files under `/config/.storage/`.
+PowerGuesser is a Home Assistant custom integration. **It uses no environment variables and no config files of its own** — everything is configured in the Home Assistant UI — the integration's config flow for setup and the PowerGuesser panel for every setting — and persisted by Home Assistant in the config entry (`.storage/core.config_entries`) and in integration-owned storage files under `/config/.storage/`.
 
 ## Where configuration lives
 
 | Location | Content |
 | --- | --- |
-| Config entry `data` | LLM endpoint settings: base URL, API key, model, probe profile. Written by the "LLM endpoint" options step after a successful probe. |
-| Config entry `options` | Phase mapping, learning schedule, token/cost caps, name sharing, validation toggle. Written by the other options steps. |
-| Config entry subentries | Confirmed devices (`device` subentries). Devices are created only by confirming a learning candidate under *Configure → Review candidates* — clicking the subentry "Add device" button aborts with the `use_review` reason directing you there. A device's **Configure** action in *Settings → Devices & services* only renames it (its entity IDs, history and energy total are kept). |
+| Config entry `data` | LLM endpoint settings: base URL, API key, model, probe profile. Written by the panel's **LLM endpoint** card after a successful test (**Save and test**). |
+| Config entry `options` | Phase mapping, learning schedule, token/cost caps, name sharing, validation toggle. Written by the panel's other settings cards (see [Settings](#settings)). |
+| Config entry subentries | Confirmed devices (`device` subentries). Devices are created only by confirming a learning candidate in the panel's **Review** tab — clicking the subentry "Add device" button aborts with the `use_review` reason directing you there. A device's **Configure** action in *Settings → Devices & services* only renames it (its entity IDs, history and energy total are kept). |
 | `/config/.storage/powerguesser.*` | Runtime stores owned by the integration: sample-interval profile, learning state, candidates, consent record, review decisions, plug sessions (`powerguesser.review_sessions`), dismissed runs (`powerguesser.dismissals`), device records and hot device state, capture records (`powerguesser.captures`), history back-fill records (`powerguesser.backfill`), shadow/validation data, and the upload consent and upload status (`powerguesser.share_upload`). These are managed by the integration; do not edit them by hand. |
 | `/config/powerguesser/` | SQLite sample buffer (`buffer.sqlite`), plus the `learning/` working directory with `prepare/` and `validation/` nested inside it, and the sibling `backfill/` (cached back-fill previews) and `export/` (built profile bundles) directories. The `learning/` directory is wiped on each full learning run; `backfill/` and `export/` are not nested under it for that reason. |
 
@@ -20,41 +20,57 @@ Energy dashboard sources (grid / gross power sensors and metered devices) are **
 *Settings → Devices & services → Add integration → PowerGuesser.*
 
 - Single-instance only: adding a second entry aborts with `single_instance_allowed`.
-- Setup creates the entry with empty `data`; all real configuration happens afterwards in the options flow.
+- Setup creates the entry with empty `data`; all real configuration happens afterwards in the panel.
 - Setup aborts early if the Energy dashboard has no usable power source (see the abort reasons in `strings.json`).
 
-## Options flow
+## Settings
 
-Open the integration's **Configure** button. The menu offers these areas: **Per-phase power (L1/L2/L3)**, **LLM endpoint**, **Learning**, **Review candidates**, **Plug sessions**, **Capture a device run** (see [Guided capture](#guided-capture)), and **Profile sharing**. The flow aborts with `not_loaded` while the integration is not loaded.
+Every setting is edited in the **PowerGuesser panel** (see [The PowerGuesser panel](PANEL.md#settings)): the **Training** tab holds the **LLM endpoint**, **Token and cost limits**, **Schedule** and **Learning options** cards, the **Devices** tab holds **Phase power** and **Plug sessions**, and the **Share** tab holds the power-window toggle. Each card saves on its own and applies at once, with no restart.
+
+**Configure** (the gear on the integration's entry in *Settings → Devices & services*) only points to the panel: it opens one screen with a link to it and changes nothing. There is no other place to edit a setting.
+
+Two direct links open a card in the panel, and the Repairs notices use them: `/powerguesser/training/llm` opens the Training tab with the focus on the **LLM endpoint** card, and `/powerguesser/training/budget` opens it on the **Token and cost limits** card. The bare `/powerguesser` and any other sub-path open the **Review** tab.
+
+### Without the panel
+
+If the panel is missing — the sidebar shows no PowerGuesser entry (a non-admin never sees it, by design), or **Configure** says the panel is not available right now — there is no other place to edit a setting, so settings cannot be changed until the panel is back:
+
+- check the Home Assistant log for PowerGuesser messages;
+- reload the PowerGuesser integration or restart Home Assistant;
+- reinstall PowerGuesser if the panel stays missing.
+
+Nothing stored is lost while the panel is away. While the integration is loaded, two actions work without the panel (call them from *Developer tools → Actions* or an automation): `powerguesser.learn` starts a learning run, and `powerguesser.backfill_device` back-fills one confirmed device's past energy statistics. Both are described under [Learning, validation and back-fill actions](#learning-validation-and-back-fill-actions).
 
 ### Phase mapping (`phase_l1`, `phase_l2`, `phase_l3`, `invert_phases`)
 
-Optional. Assign up to three power sensors (`sensor` with device class `power`) to phases L1–L3 so per-phase readings can be reconciled against the grid meter.
+The panel's **Phase power** card (Devices tab). Optional. Assign up to three power sensors (`sensor` with device class `power`) to phases L1–L3 so per-phase readings can be reconciled against the grid meter.
 
 - Leaving all three empty clears the mapping.
 - Validation rejects: the same entity in two fields (`duplicate_phase`), a PowerGuesser-owned sensor (`phase_self_reference`), and an entity that is already a gross/metered Energy source (`phase_is_source`).
-- After saving, the live phase sum is compared with the grid reading. On a mismatch or inverted result you get a confirmation step where `invert_phases` can be toggled (pre-selected when the sum looks inverted); the check is non-blocking. The stored `invert_phases` flag is carried forward on later saves.
-- The form suggests candidate sensors found on the grid meter's device.
+- The **Phase check** compares the live phase sum with the grid reading and says whether it looks consistent, inverted or simply different. It is advisory and never blocks a save; **Invert phase sign** (`invert_phases`) is yours to set. The stored flag stays as saved when another card is saved.
+- The card shows one read-only line, **Power sensors on your grid meter's device**, naming the power sensors found on the same Home Assistant device as the grid meter (or "none found"). It maps nothing and changes nothing you can save.
 
 ### LLM endpoint (`llm_base_url`, `llm_api_key`, `llm_model`)
 
-Required before any learning run. Points PowerGuesser at an OpenAI-compatible chat-completions endpoint.
+The panel's **LLM endpoint** card (Training tab). Required before any learning run. Points PowerGuesser at an OpenAI-compatible chat-completions endpoint.
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `llm_base_url` | Yes (to use LLM features) | Must be `http` or `https`, no userinfo, query, or fragment. A trailing `/v1` is normalised to exactly one `/v1`; requests go to `{base_url}/chat/completions`. Clearing the field removes the whole LLM configuration. |
-| `llm_api_key` | No | Sent as `Authorization: Bearer …` when non-empty; local endpoints without auth work with an empty key. A stored key is reused only when scheme, host, and port of the new URL match the stored one — it is never forwarded to a different origin. Tick `llm_clear_key` to drop the stored key. |
+| `llm_base_url` | Yes (to use LLM features) | Must be `http` or `https`, no userinfo, query, or fragment. A trailing `/v1` is normalised to exactly one `/v1`; requests go to `{base_url}/chat/completions`. Emptying the field over a saved endpoint turns the button into **Remove endpoint**, which clears the whole LLM configuration. |
+| `llm_api_key` | No | Sent as `Authorization: Bearer …` when non-empty; local endpoints without auth work with an empty key. A stored key is reused only when scheme, host, and port of the new URL match the stored one — it is never forwarded to a different origin. Tick **Remove the stored API key** (`llm_clear_key`) to drop the stored key. |
 | `llm_model` | Yes (when a base URL is set) | Model name sent in the request body. |
 
-Saving runs a capability probe (progress step, per-rung timeout 90 s) against the endpoint: it walks a strategy ladder, determines whether the endpoint wants `max_completion_tokens` or `max_tokens` and whether it accepts `temperature`, and verifies the model returns the expected JSON. The resulting profile is stored in the config entry as `llm_probe`. Failures surface as `invalid_auth` (401/403), `cannot_connect`, or `model_unusable`. If the endpoint answers with a different model than requested (router fallback), the mismatch is stored and logged but not failed.
+**Save and test** runs a capability probe (per-rung timeout 90 s) against the endpoint: it walks a strategy ladder, determines whether the endpoint wants `max_completion_tokens` or `max_tokens` and whether it accepts `temperature`, and verifies the model returns the expected JSON. The resulting profile is stored in the config entry as `llm_probe`. Failures surface as `invalid_auth` (401/403), `cannot_connect`, or `model_unusable`; the card names the cause in words and saves nothing. If the endpoint answers with a different model than requested (router fallback), the mismatch is stored and logged but not failed.
 
-### Learning (options)
+### Learning, limits and schedule (options)
 
-Consent for sharing data with the LLM endpoint is not an options-flow field: it is granted through a Repairs/notification prompt the first time a learning run needs it, and is stored per endpoint origin (scheme + host + port) together with the name-sharing flag. Changing the endpoint origin or the `share_entity_names` flag asks again.
+Consent for sharing data with the LLM endpoint is not one of these options: it is granted in the PowerGuesser panel's **LLM endpoint** card, where **Grant consent** sits in the consent block under the endpoint fields, or through the Repairs/notification prompt the first time a learning run needs it. Either way it is stored per endpoint origin (scheme + host + port) together with the name-sharing flag, and changing the endpoint origin or the `share_entity_names` flag asks again.
+
+The options below are edited on the panel's Training tab: the token, price and cost keys on **Token and cost limits** (**Save limits**), the three schedule keys on **Schedule** (**Save schedule**) and the rest on **Learning options** (**Save options**).
 
 | Option key | Required | Default | Description |
 | --- | --- | --- | --- |
-| `share_entity_names` | Yes (form field) | `false` | Share entity/device names with the LLM. Off = anonymised labels. Changing it invalidates stored consent. |
+| `share_entity_names` | Yes | `false` | Share entity/device names with the LLM. Off = anonymised labels. Changing it invalidates stored consent. |
 | `max_tokens_per_call` | Yes | `32000` | Max output tokens per LLM call (256–1 000 000). Must not exceed `run_output_tokens`. Reasoning models need headroom — they spend hidden reasoning tokens inside this budget. |
 | `run_input_tokens` | Yes | `300000` | Input-token cap per learning run (1 000–1 000 000 000). |
 | `run_output_tokens` | Yes | `256000` | Output-token cap per learning run (1 000–1 000 000 000). |
@@ -69,29 +85,29 @@ Consent for sharing data with the LLM endpoint is not an options-flow field: it 
 | `truncation_guard` | Yes | `true` | Guards against truncated LLM JSON responses. |
 | `validate_after_learning` | Yes | `false` | After each successful learning run, run the local holdout validation automatically. Sends nothing to the LLM. |
 
-Hitting a token or cost cap pauses learning and raises a `learning_capped` repair issue.
+Hitting a token or cost cap pauses learning and raises a `learning_capped` repair issue; its "Learn more" button opens the **Token and cost limits** card.
 
 ### Review candidates & plug sessions
 
-These options steps manage learned devices rather than settings: confirming/dismissing candidates, accepting or discarding proposed parameter updates, rolling back device versions, merging candidates or devices (and undoing the last merge), renaming, dismissing or restoring individual runs, and starting/ending plug sessions (assigning a plug power sensor to a candidate or device to gather validation data). No persistent options are written here; decisions are stored in the integration's own stores (see above).
+These panel actions manage learned devices rather than settings: on the **Review** and **Devices** tabs, confirming/dismissing candidates, accepting or discarding proposed parameter updates, rolling back device versions, merging candidates into a device (and undoing the last merge), renaming, dismissing or restoring individual runs, and, on the **Plug sessions** card of the Devices tab, starting/ending plug sessions (assigning a plug power sensor to a candidate or device to gather validation data). No persistent options are written here; decisions are stored in the integration's own stores (see above). Merging one *confirmed* device into another is not offered: see [Merging two confirmed devices](PANEL.md#merging-two-confirmed-devices).
 
 Dismissing a run leaves that occurrence out of evidence, refits and LLM examples for every candidate and device; the run stays in the buffer, validation figures do not change, and a dismissed run can be restored. Dismissing a run that is a smart-plug-labelled capture asks for an extra confirmation, because it is measured ground truth.
 
-Opening a candidate — or a confirmed device — shows an **evidence** block under its name, with run times in the Home Assistant time zone:
+Selecting a candidate — or a confirmed device — in the panel shows an **evidence** block, with run times in the Home Assistant time zone:
 
-- a summary line with the total run count and the observation span;
+- a summary with the total run count and the observation span;
 - the newest 5 occurrences (date, start, duration, step W, Wh), then "…and N more";
-- a **Rhythm** line (typical time of day and typical gap), suppressed below 5 runs;
-- a **Profile** line (typical step W, duration, Wh per run, Wh per day, and the phase when phase channels exist) — any missing value prints `n/a`, never `0`;
+- a **Rhythm** summary (typical time of day and typical gap), suppressed below 5 runs;
+- a **Profile** (typical step W, duration, Wh per run, Wh per day, and the phase when phase channels exist) — a missing value is shown as unknown, never as `0`;
 - **Hints** under an explicit heuristic label (few runs, wide step spread, short coverage).
 
 The hints describe the data behind the candidate; they are **heuristics, not an accuracy figure**, and no percentage is ever shown.
 
-The evidence block has four states. It is **"being computed"** in the background right after a restart or an upgrade from an earlier version — reopen Review in a few minutes. It becomes **ready** once the background `evidence` worker stage has run. After a run of failed refresh attempts it reads "**Evidence unavailable, will retry at the next learning run**". A confirmed device shows the same block, replayed from its **active learned parameters**, so it is directly comparable to the candidate it came from. Review is read-only: it never starts a learning or evidence job, and the background refresh sends nothing to the LLM endpoint.
+The evidence block has four states. It is **"being computed"** in the background right after a restart or an upgrade from an earlier version — check again in a few minutes. It becomes **ready** once the background `evidence` worker stage has run. After a run of failed refresh attempts it reads "**Evidence unavailable, will retry at the next learning run**". A confirmed device shows the same block, replayed from its **active learned parameters**, so it is directly comparable to the candidate it came from. Review is read-only: it never starts a learning or evidence job, and the background refresh sends nothing to the LLM endpoint.
 
-The review panel's candidate and device details show the same evidence, plus a **Weekday-and-hour heatmap**: a 7 × 24 table of how many detected runs start in each wall-clock hour, with the run count printed in every non-empty cell (so the cells always add up to the total run count). The hours are bucketed by wall clock in the **Home Assistant time zone** (correct across a clock change), so the heatmap matches the times you see in the panel; without a usable time zone the section reads **"heatmap unavailable"** rather than guessing UTC. The current evidence format is version 2: stored evidence from an earlier version is recomputed **once** in the background after the upgrade (it reads "being computed" until then), and that one-time recompute is what adds the heatmap.
+The candidate and device details also show a **Weekday-and-hour heatmap**: a 7 × 24 table of how many detected runs start in each wall-clock hour, with the run count printed in every non-empty cell (so the cells always add up to the total run count). The hours are bucketed by wall clock in the **Home Assistant time zone** (correct across a clock change), so the heatmap matches the times you see in the panel; without a usable time zone the section reads **"heatmap unavailable"** rather than guessing UTC. The current evidence format is version 2: stored evidence from an earlier version is recomputed **once** in the background after the upgrade (it reads "being computed" until then), and that one-time recompute is what adds the heatmap.
 
-Plug sessions assign a plug power sensor to a candidate or device to gather validation data; a candidate-target plug reading is subtracted from the remainder while the session is active, a confirmed device's own sensors keep running. Sessions stay open until you end them or their end date passes.
+Plug sessions (the **Plug sessions** card on the panel's Devices tab) assign a plug power sensor to a candidate or device to gather validation data; a candidate-target plug reading is subtracted from the remainder while the session is active, a confirmed device's own sensors keep running. Sessions stay open until you end them or their end date passes.
 
 ### Profile sharing (`share_power_window`)
 
@@ -99,7 +115,7 @@ Plug sessions assign a plug power sensor to a candidate or device to gather vali
 | --- | --- | --- | --- |
 | `share_power_window` | No | `false` (absent reads as off) | Include the power window in shareable profiles. |
 
-A shareable profile is built, previewed and downloaded in the PowerGuesser panel, on the **Share** tab; the options flow carries only this one toggle. It is a consent of its own, separate from `share_entity_names`: turning names sharing on never turns it on, and the other way round. It can be changed from the panel's Share tab or from this options step and both show the same stored value. Saving it does not reload the integration and does not touch learning.
+A shareable profile is built, previewed and downloaded in the PowerGuesser panel, on the **Share** tab; the **Power window** card of that tab carries this one toggle. It is a consent of its own, separate from `share_entity_names`: turning names sharing on never turns it on, and the other way round. Saving it does not reload the integration and does not touch learning.
 
 When on, a profile built afterwards also contains a window of the last 28 days of whole-house power and unexplained (residual) power as means of at least 5 minutes, with times relative to the window start (no dates or clock times). The setting is read once when a build starts; changing it afterwards marks a shown preview as out of date until you build again. The setting itself sends nothing: uploading a file to the PowerGuesser project needs the separate upload consent on the Share tab (see [PRIVACY.md](PRIVACY.md) for what is sent and how long it is kept), and changing this setting pauses an active upload consent until it is given again.
 
@@ -110,7 +126,7 @@ When on, a profile built afterwards also contains a window of the last 28 days o
 
 ## Defaults
 
-Defaults are applied when an option has never been saved. The token/cost cap and schedule defaults are defined in `custom_components/powerguesser/const.py` (`DEFAULT_*` constants); the `share_entity_names` (`false`) and `truncation_guard` (`true`) defaults are inline literals in `config_flow.py`/`learning.py`. Token and cap defaults:
+Defaults are applied when an option has never been saved. The token/cost cap and schedule defaults are defined in `custom_components/powerguesser/const.py` (`DEFAULT_*` constants); the `share_entity_names` (`false`) and `truncation_guard` (`true`) defaults are inline literals in `settings.py` and `learning.py`. Token and cap defaults:
 
 | Setting | Default |
 | --- | --- |
@@ -132,7 +148,7 @@ None. Home Assistant config entries are per-instance: there is no dev/staging/pr
 
 ## Learning, validation and back-fill actions
 
-Besides the options flow, PowerGuesser registers these actions (call them from *Developer tools → Actions* or an automation). The Learn button entity (`button.powerguesser_learn`) is the same as `learn`.
+Besides the panel, PowerGuesser registers these actions (call them from *Developer tools → Actions* or an automation). `learn` and `backfill_device` also work when the panel is not available (see [Without the panel](#without-the-panel)). The Learn button entity (`button.powerguesser_learn`) is the same as `learn`.
 
 | Action | Purpose |
 | --- | --- |
@@ -150,7 +166,7 @@ example for the next learning run. Captures stay local, except that **every sett
 becomes a numeric example in the next learning run** — numbers only (step, duration, energy,
 hour, weekday and cluster). The capture's **label** is sent only when you have opted in to
 `share_entity_names` (default off). You can start, stop and review captures from the dashboard,
-the options-flow **Capture** menu, the review panel's **Capture** tab (live, or drawing a window
+the review panel's **Capture** tab (live, or drawing a window
 on the residual chart with a read-only preview before you create), or the admin services described
 at the end of this section.
 
@@ -185,25 +201,9 @@ The status sensor carries `capture_id`, `target_kind`, `target_name` and `starte
 capture, and a `last_result` summary (quality, reason, `near_twin`, `earlier_runs`) of the newest
 finished capture. Nothing ticks: the state changes only on a transition.
 
-### Capture menu
-
-*Settings → Devices & services → PowerGuesser → Configure → Capture a device run* opens a Capture
-menu with four entries:
-
-- **Start a live capture** — a form (a new-device name, or an existing candidate or device) whose
-  Submit commits at once.
-- **Stop the live capture** — offered only while a live capture is recording.
-- **Capture a past run** — a form with a local start and end time that snaps the window to the
-  run's real edges.
-- **Recent captures** — the newest ten captures with their result, the most similar entry, the
-  earlier-runs count, the LLM's verdict and the replay-check evidence flag.
-
-No step waits: every entry calls the capture manager and returns immediately with the result
-text, exactly like the services below.
-
 ### Capture insight
 
-A capture that snaps to a rise/fall pair carries two read-only insights:
+A capture that snaps to a rise/fall pair carries three read-only insights (the Capture tab shows the newest capture's; `powerguesser.capture_list` returns them for every stored capture, oldest first, as `result.similar`, the near-twin flag and twin inside it, and `earlier_runs`):
 
 - **Most similar** — up to three candidates and confirmed devices, each with a similarity score,
   its step (W) and duration, computed from the capture's own tolerance box and the learned boxes.
@@ -232,8 +232,8 @@ the energy (Wh), the coarse hour and weekday and the digest cluster the run fall
   preview action's response and `captures_left_out_this_run` on the learning status sensor. The
   order is deterministic (one example per target first, then newest first, ties by capture id).
 - **Verdict.** The model may return an optional per-example verdict `consistent`, `inconsistent`
-  or `cannot_tell`, keyed by example id. It is stored and shown as `llm_verdict` on
-  `capture_list` and in Recent captures; it never changes a candidate, a preview or a device.
+  or `cannot_tell`, keyed by example id. It is stored and returned as `llm_verdict` by
+  `capture_list`; it never changes a candidate, a preview or a device.
 
 The preview action's body is byte-identical to the body the learning run sends (tested), so what
 you preview is exactly what leaves your network.
@@ -247,17 +247,18 @@ Clean captures aimed at a **confirmed device** are batched into the next learnin
   validation days that **exclude every captured window**, so a capture can never validate the
   update it informed.
 - At most one pending proposal exists per device. A newer gated update replaces an unaccepted one
-  (the supersession is recorded on the device). Accept it from the device menu
-  (*Configure → Review candidates → the device → Accept update*), which appends a new version that
+  (the supersession is recorded on the device). Accept it on the device's
+  **Update available** card in the panel (**Accept update**), which appends a new version that
   **rollback** can undo. Nothing changes in place without your Accept.
 - **Many capture-driven refits end with no proposal.** A few extra runs rarely move the learned
   boxes (state boxes are fitted from percentiles widened by 5 %), so the value is mostly better
   coverage for a run the active version missed, not a new accuracy claim.
 - **Contaminated and ambiguous captures never train** a proposal; they stay as labelled examples
   only, and the UI says so.
-- The **replay check** ("would the active version have claimed this run?") is shown in the
-  device menu and in Recent captures as **evidence only**; it never decides whether an update is
-  proposed.
+- The **replay check** ("would the active version have claimed this run?") is returned by
+  `capture_list` as `replay` (with `would_claim`) for a capture aimed at a confirmed device, as
+  **evidence only**; it never decides whether an update is proposed. A capture that is not used for
+  retraining reads `not_teaching` under `attached_as`.
 
 ### Automation event and recipes
 
@@ -399,7 +400,7 @@ read it from `capture_list`:
 
 ### Admin capture actions
 
-Besides the dashboard and the options flow, PowerGuesser exposes seven **admin-only** capture
+Besides the dashboard and the panel, PowerGuesser exposes seven **admin-only** capture
 actions (call them as services, or from *Developer tools → Actions*).
 
 | Action | Fields | Purpose |
@@ -408,7 +409,7 @@ actions (call them as services, or from *Developer tools → Actions*).
 | `capture_start` | `label`, `target_type`, `target`, `device_id` (optional) | Start a live "on now" capture (one at a time). |
 | `capture_stop` | `capture_id` (optional) | Stop the open live capture; returns at once with state `resolving`, and the result is read with `capture_list`. |
 | `capture_cancel` | `capture_id` (optional) | Cancel an open capture (idempotent on a finished one). |
-| `capture_list` | `capture_id` (optional) | Read every stored capture (or one) with its result, window and resolved target. |
+| `capture_list` | `capture_id` (optional) | Read every stored capture, oldest first (or the one named), each with its result, window and resolved target, plus `llm_verdict`, `replay`, `earlier_runs` and `attached_as`; `result.similar` holds the most similar loads at the time of the capture. |
 | `capture_delete` | `capture_id` | Delete a stored capture. |
 | `capture_reassign` | `capture_id`, `target_type`, `target`, `device_id` (optional) | Re-target a capture. |
 
@@ -435,7 +436,7 @@ Each capture result carries a quality **verdict**: `clean` (teaches), `contamina
 
 A capture aimed at a new device or an existing preview appears in Review at once as a preview
 card reading "from N captured examples". Backed by fewer than `CONFIRM_MIN_RUNS` clean runs it
-cannot be confirmed by default; the confirmation form offers **Confirm anyway**, which shows a
+cannot be confirmed by default; the panel offers a **Confirm anyway** option, which shows a
 warning, is logged, and is recorded as an attempted override on the decision. The gate never
 blocks reconciliation with the LLM's candidate.
 
@@ -483,7 +484,7 @@ result: the back-fill mirrors live detection.
 ### Capture tuning constants
 
 These are **code-level defaults** carried by `CaptureConfig`
-(`engine/capture/constants.py`); they have no options-flow setting and are measured and tuned
+(`engine/capture/constants.py`); they have no setting in the panel and are measured and tuned
 post-ship on the reference install. Values are the shipped defaults:
 
 | Constant | Default | Meaning |

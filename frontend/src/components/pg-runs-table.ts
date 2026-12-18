@@ -45,7 +45,7 @@ export interface Occurrence {
   plug_labelled?: boolean;
 }
 
-/** Rows shown before `Show all` is offered (matches the options flow). */
+/** Rows shown before `Show all` is offered (five, as the capture list has always shown). */
 export const SHOWN_ROWS = 5;
 
 export class PgRunsTable extends LitElement {

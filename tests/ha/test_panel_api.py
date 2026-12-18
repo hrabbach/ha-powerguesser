@@ -113,6 +113,20 @@ SAMPLE_MESSAGES: dict[str, dict[str, Any]] = {
         "uuid": "dev-1",
         "expect_v": 1,
     },
+    # Phase 22 (Plan 22-03): the rollback command (SET-08, D-17).
+    "powerguesser/devices/rollback": {
+        "type": "powerguesser/devices/rollback",
+        "uuid": "dev-1",
+        "target_v": 1,
+        "expect_v": 2,
+    },
+    # Phase 22 (Plan 22-03): the rename command (SET-09, D-18, D-27).
+    "powerguesser/devices/rename": {
+        "type": "powerguesser/devices/rename",
+        "uuid": "dev-1",
+        "name": "Kettle",
+        "expect": _SAMPLE_TOKEN,
+    },
     "powerguesser/capture/state": {"type": "powerguesser/capture/state"},
     "powerguesser/capture/start": {
         "type": "powerguesser/capture/start",
@@ -220,6 +234,105 @@ SAMPLE_MESSAGES: dict[str, dict[str, Any]] = {
     "powerguesser/learning/cancel": {"type": "powerguesser/learning/cancel"},
     # Phase 20 (Plan 20-07): the panel validation run. Its schema accepts only type.
     "powerguesser/validation/run": {"type": "powerguesser/validation/run"},
+    # Phase 22 (Plan 22-04): the settings commands (SET-03, SET-07). The state
+    # read takes no field besides type; the options save takes the three strict
+    # booleans and the section expect token.
+    "powerguesser/settings/learning/state": {
+        "type": "powerguesser/settings/learning/state",
+    },
+    "powerguesser/settings/options/save": {
+        "type": "powerguesser/settings/options/save",
+        "share_entity_names": False,
+        "truncation_guard": True,
+        "validate_after_learning": False,
+        "expect": _SAMPLE_TOKEN,
+    },
+    # Phase 22 (Plan 22-05): the Token and cost limits card (SET-03). The eight
+    # numbers each accept null (a blank optional price or limit means unset).
+    "powerguesser/settings/budget/save": {
+        "type": "powerguesser/settings/budget/save",
+        "max_tokens_per_call": 32_000,
+        "run_input_tokens": 300_000,
+        "run_output_tokens": 256_000,
+        "month_input_tokens": 2_000_000,
+        "month_output_tokens": 600_000,
+        "price_input_per_1m": None,
+        "price_output_per_1m": None,
+        "month_cost_limit": None,
+        "expect": _SAMPLE_TOKEN,
+    },
+    # Phase 22 (Plan 22-05): the Schedule card (SET-03). The three fields are
+    # bounded strings; the save validates their values.
+    "powerguesser/settings/schedule/save": {
+        "type": "powerguesser/settings/schedule/save",
+        "schedule": "off",
+        "schedule_weekday": "sun",
+        "schedule_time": "03:00:00",
+        "expect": _SAMPLE_TOKEN,
+    },
+    # Phase 22 (Plan 22-06): the LLM endpoint card (SET-01). The state read takes
+    # no field besides type; the save carries the typed key ONLY as ``token`` (the
+    # field Home Assistant's websocket debug log redacts).
+    "powerguesser/settings/llm/state": {
+        "type": "powerguesser/settings/llm/state",
+    },
+    "powerguesser/settings/llm/save": {
+        "type": "powerguesser/settings/llm/save",
+        "base_url": "http://llm.test/v1",
+        "model": "m1",
+        "token": "sk-sample",
+        "clear_key": False,
+        "expect": _SAMPLE_TOKEN,
+    },
+    # Phase 22 (Plan 22-08): the consent block (SET-06). The grant echoes the
+    # displayed origin and the device-names boolean; the preview is a read-only
+    # question with both fields optional.
+    "powerguesser/settings/consent/grant": {
+        "type": "powerguesser/settings/consent/grant",
+        "endpoint": "http://llm.test:80",
+        "names": False,
+    },
+    "powerguesser/settings/llm/consent_preview": {
+        "type": "powerguesser/settings/llm/consent_preview",
+        "base_url": "http://llm.test/v1",
+        "share_names": False,
+    },
+    # Phase 22 (Plan 22-09): the Phase power card (SET-04). The state read takes no
+    # field besides type; the save carries the three ids (or null), the strict JSON
+    # invert boolean and the phases expect token; the check's ids are optional.
+    "powerguesser/settings/phases/state": {
+        "type": "powerguesser/settings/phases/state",
+    },
+    "powerguesser/settings/phases/save": {
+        "type": "powerguesser/settings/phases/save",
+        "l1": "sensor.l1_power",
+        "l2": None,
+        "l3": None,
+        "invert": False,
+        "expect": _SAMPLE_TOKEN,
+    },
+    "powerguesser/settings/phases/check": {
+        "type": "powerguesser/settings/phases/check",
+        "l1": "sensor.l1_power",
+        "l2": None,
+        "l3": None,
+    },
+    # Phase 22 (Plan 22-10): the Plug sessions card (SET-05). The state read takes no
+    # field besides type; the start carries the plug id, the target value and an
+    # optional planned end (null or a bounded string); the end carries the session id.
+    "powerguesser/sessions/state": {
+        "type": "powerguesser/sessions/state",
+    },
+    "powerguesser/sessions/start": {
+        "type": "powerguesser/sessions/start",
+        "plug": "sensor.test_plug_power",
+        "target": "candidate_sig-1",
+        "end": None,
+    },
+    "powerguesser/sessions/end": {
+        "type": "powerguesser/sessions/end",
+        "session_id": "0" * 32,
+    },
 }
 
 # The UI-SPEC Verification Matrix item 9 XSS fixture: it must round-trip as the
