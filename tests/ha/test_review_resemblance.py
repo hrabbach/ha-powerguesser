@@ -586,7 +586,6 @@ async def test_never_calls_merge(
         "async_activate_version",
         "async_accept_proposal",
         "async_discard_proposal",
-        "async_retire",
         "async_mark_refit_pending",
         "async_set_category_override",
         "async_add_aliases",

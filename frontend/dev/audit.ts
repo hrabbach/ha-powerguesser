@@ -995,6 +995,14 @@ interface PgAuditState {
   calls: Record<string, unknown>[];
   /** The layout before and after each click of the scenario's steps. */
   presses: { pressed: string | null; before: ShareLayoutSnapshot; after: ShareLayoutSnapshot }[];
+  /** One sample per animation frame from the mount to the end of a deep-link
+   *  scenario (`sampleDeepFrame`), and the frame count when `routeAfter` was set. */
+  frames?: DeepFrame[];
+  routeFrame?: number;
+  /** The grid-meter line, one sample per animation frame from the mount and a mark
+   *  before the steps, after each press and at the end (Phase 23, V11). */
+  lineFrames?: GridLineSample[];
+  lineMarks?: GridLineMark[];
 }
 
 function auditState(): PgAuditState | null {
@@ -3017,12 +3025,1623 @@ function resemblesDialogReasons(reasons: string[], scenario: string): void {
 }
 
 /** The row checks that apply to a surface, run per scenario (plan 11-08). */
+/** The numeric value of a computed length in px, or null when unparseable. */
+function px(value: string): number | null {
+  const n = Number.parseFloat(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** Whether a computed length is one of the allowed 4 px scale values (matrix 128). */
+const SCALE_4 = new Set([0, 4, 8, 12, 16, 18, 20, 24, 32, 44, 48, 64, 240, 160, 1, 2, 3]);
+
+/** The settings card tags, in the order the Training tab mounts them (S70). */
+const TRAINING_SETTINGS_CARDS = [
+  "PG-SETTINGS-LLM-CARD",
+  "PG-SETTINGS-BUDGET-CARD",
+  "PG-SETTINGS-SCHEDULE-CARD",
+  "PG-SETTINGS-OPTIONS-CARD",
+];
+/** The Devices tab's two settings cards, in order (S70). */
+const DEVICES_SETTINGS_CARDS = ["PG-SETTINGS-PHASES-CARD", "PG-SETTINGS-SESSIONS-CARD"];
+
+/** The shadow root of a tab host, or null. */
+function tabRootOf(tag: string): ShadowRoot | null {
+  const host = hostOf(tag);
+  return host && "shadowRoot" in host ? (host.shadowRoot as ShadowRoot | null) : null;
+}
+
+/** Matrix 127 and 128: the Settings area's placement and the shared form kit's
+ *  geometry on the two tabs that carry it (plan 22-11 tasks 1 and 2).
+ *
+ *  Returns [] when neither tab is on the page. The check is deliberately measured
+ *  from `getBoundingClientRect()` / `getComputedStyle`, never from the stylesheet. */
+export function settingsSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const heading = t(lang, "settings.heading");
+
+  for (const [tabTag, cards] of [
+    ["PG-TRAINING-TAB", TRAINING_SETTINGS_CARDS],
+    ["PG-DEVICES-TAB", DEVICES_SETTINGS_CARDS],
+  ] as [string, string[]][]) {
+    const root = tabRootOf(tabTag);
+    if (root === null) {
+      continue;
+    }
+    const area = root.querySelector(".settings-area") as HTMLElement | null;
+    if (area === null) {
+      // The area is optional in the single-pane detail view; nothing to measure.
+      continue;
+    }
+    const h2 = area.querySelector(".settings-heading") as HTMLElement | null;
+    if (h2 === null || h2.tagName !== "H2") {
+      reasons.push(`settings(${tabTag}): no h2 heading in the Settings area`);
+      continue;
+    }
+    if (nodeText(h2).trim() !== heading) {
+      reasons.push(
+        `settings(${tabTag}): h2 reads "${nodeText(h2).trim()}", expected "${heading}"`,
+      );
+    }
+    // Card order (matrix 127).
+    const mounted = Array.from(area.children)
+      .map((child) => child.tagName)
+      .filter((tag) => tag.startsWith("PG-"));
+    if (mounted.join(",") !== cards.join(",")) {
+      reasons.push(
+        `settings(${tabTag}): card order ${mounted.join(",")}, expected ${cards.join(",")}`,
+      );
+    }
+    // The h2 sits `gap` below its predecessor and 16 px above the first card.
+    const prev = area.previousElementSibling as HTMLElement | null;
+    const firstCard = area.querySelector(cards[0].toLowerCase()) as HTMLElement | null;
+    if (prev !== null && firstCard !== null) {
+      const gap = h2.getBoundingClientRect().top - prev.getBoundingClientRect().bottom;
+      if (Math.abs(gap - 32) > 0.6) {
+        reasons.push(
+          `settings(${tabTag}): h2 ${gap.toFixed(1)} px below the previous card, expected 32`,
+        );
+      }
+      const inner = firstCard.getBoundingClientRect().top - h2.getBoundingClientRect().bottom;
+      if (Math.abs(inner - 16) > 0.6) {
+        reasons.push(
+          `settings(${tabTag}): first card ${inner.toFixed(1)} px below the h2, expected 16`,
+        );
+      }
+    }
+  }
+
+  // Matrix 128: the shared form kit. The field stack, the groups, the action row
+  // and the trailing slot carry the declared gaps (S71), measured from the styles.
+  for (const card of [...TRAINING_SETTINGS_CARDS, ...DEVICES_SETTINGS_CARDS]) {
+    const host = hostOf(card);
+    const cardRoot = host?.shadowRoot ?? null;
+    if (cardRoot === null) {
+      continue;
+    }
+    const fieldRows = Array.from(cardRoot.querySelectorAll(".field-row")) as HTMLElement[];
+    for (const row of fieldRows) {
+      const gap = px(getComputedStyle(row).rowGap);
+      if (gap !== null && gap !== 0 && gap !== 8) {
+        reasons.push(`settings(${card}): field row gap ${gap} px, expected 8`);
+      }
+    }
+    const fields = cardRoot.querySelector(".fields") as HTMLElement | null;
+    if (fields !== null) {
+      const gap = px(getComputedStyle(fields).rowGap);
+      if (gap !== null && gap !== 16) {
+        reasons.push(`settings(${card}): field stack gap ${gap} px, expected 16`);
+      }
+    }
+    const groups = cardRoot.querySelector(".groups") as HTMLElement | null;
+    if (groups !== null) {
+      const gap = px(getComputedStyle(groups).rowGap);
+      if (gap !== null && gap !== 24) {
+        reasons.push(`settings(${card}): group gap ${gap} px, expected 24`);
+      }
+    }
+    for (const part of [".action", ".trailing"]) {
+      const el = cardRoot.querySelector(part) as HTMLElement | null;
+      if (el === null) {
+        continue;
+      }
+      const expected = part === ".action" ? 24 : 16;
+      const margin = px(getComputedStyle(el).marginTop);
+      if (margin !== null && margin !== expected) {
+        reasons.push(`settings(${card}): ${part} margin-top ${margin} px, expected ${expected}`);
+      }
+    }
+  }
+
+  // Matrix 128: every text-like control in the two Settings areas is at least
+  // 44 px high with 8 px 12 px padding, a 1 px border and an 8 px radius; a
+  // numeric control is at most 240 px wide; no forbidden attribute is present.
+  const controls = allElements().filter((el) => {
+    if (el.namespaceURI !== "http://www.w3.org/1999/xhtml") {
+      return false;
+    }
+    const tag = el.tagName.toLowerCase();
+    if (tag === "select") {
+      return true;
+    }
+    if (tag !== "input") {
+      return false;
+    }
+    const type = (el as HTMLInputElement).type;
+    return ["text", "password", "time", "datetime-local"].includes(type);
+  });
+  for (const el of controls) {
+    if (!isVisible(el) || !insideSettingsArea(el)) {
+      continue;
+    }
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    const where = `${describe(el)}`;
+    if (rect.height > 0 && rect.height < 43.6) {
+      reasons.push(`settings: control under 44 px: ${where} ${rect.height.toFixed(1)}`);
+    }
+    const padTop = px(style.paddingTop);
+    const padInline = px(style.paddingInlineStart) ?? px(style.paddingLeft);
+    if (padTop !== null && padTop !== 8) {
+      reasons.push(`settings: control padding-block ${padTop} px, expected 8: ${where}`);
+    }
+    if (padInline !== null && padInline !== 12) {
+      reasons.push(`settings: control padding-inline ${padInline} px, expected 12: ${where}`);
+    }
+    const border = px(style.borderTopWidth);
+    if (border !== null && (border !== 1 || style.borderTopStyle === "none")) {
+      reasons.push(`settings: control border ${style.borderTopWidth} ${style.borderTopStyle}: ${where}`);
+    }
+    const radius = px(style.borderTopLeftRadius);
+    if (radius !== null && radius !== 8) {
+      reasons.push(`settings: control radius ${radius} px, expected 8: ${where}`);
+    }
+    for (const attr of ["placeholder", "min", "max", "step", "pattern"]) {
+      if (el.hasAttribute(attr)) {
+        reasons.push(`settings: forbidden attribute ${attr} on ${where}`);
+      }
+    }
+    if (el.tagName.toLowerCase() === "input") {
+      const inputmode = el.getAttribute("inputmode");
+      // A numeric control's declared inline size is `min(100%, 240px)` (S71);
+      // `fieldStyles` uses the default content box, so the paved border box is the
+      // declared size plus the 8 px 12 px padding and the 1 px border (the same
+      // content-box convention `shareSurfaceReasons` measures the card column with).
+      if (inputmode === "numeric" || inputmode === "decimal") {
+        const contentInline =
+          rect.width - (padInline ?? 0) * 2 - (border ?? 0) * 2;
+        if (contentInline > 240.5) {
+          reasons.push(
+            `settings: number input ${contentInline.toFixed(1)} px wide, expected <= 240: ${where}`,
+          );
+        }
+      }
+    }
+  }
+
+  // Matrix 128: every declared gap, padding and margin of the new kit is on the
+  // 4 px scale (the three inherited checkbox exceptions aside).
+  for (const el of allElements()) {
+    if (!isVisible(el) || !insideSettingsArea(el) || !insideSettingsCard(el)) {
+      continue;
+    }
+    if (el.closest(".check-row") !== null || el.classList.contains("mark")) {
+      continue;
+    }
+    // The shipped 1 px screen-reader clip box uses a -1 px margin by design.
+    if (el.classList.contains("visually-hidden")) {
+      continue;
+    }
+    const style = getComputedStyle(el);
+    for (const [name, value] of [
+      ["gap", style.rowGap],
+      ["padding-block-start", style.paddingTop],
+      ["padding-inline-start", style.paddingInlineStart],
+      ["margin-block-start", style.marginTop],
+    ] as [string, string][]) {
+      const n = px(value);
+      if (n !== null && n !== 0 && !SCALE_4.has(n)) {
+        reasons.push(
+          `settings: ${name} ${n} px is not on the 4 px scale: ${describe(el)}`,
+        );
+      }
+    }
+  }
+  return reasons;
+}
+
+/** Whether `el` sits inside either tab's Settings area (matrix 128's scope). */
+function insideSettingsArea(el: Element): boolean {
+  let node: Element | null = el;
+  while (node !== null) {
+    if (node.classList?.contains("settings-area")) {
+      return true;
+    }
+    node = node.parentElement ?? hostAbove(node);
+  }
+  return false;
+}
+
+/** Whether `el` sits inside a settings card (matrix 128's scale scope). */
+function insideSettingsCard(el: Element): boolean {
+  let node: Element | null = el;
+  while (node !== null) {
+    const tag = node.tagName;
+    if (tag.startsWith("PG-SETTINGS-")) {
+      return true;
+    }
+    node = node.parentElement ?? hostAbove(node);
+  }
+  return false;
+}
+
+/** The shadow host of a settings card, or null. */
+function cardRoot(tag: string): ShadowRoot | null {
+  const host = hostOf(tag);
+  return host?.shadowRoot ?? null;
+}
+
+/** The first element under a card whose `data-field` equals `field`. */
+function fieldOf(root: ShadowRoot | null, field: string): HTMLElement | null {
+  if (root === null) {
+    return null;
+  }
+  return root.querySelector(`[data-field="${field}"]`) as HTMLElement | null;
+}
+
+/** Whether a control is `aria-disabled` (or `disabled`) and still focusable.
+ *
+ *  `pg-button` puts `aria-disabled` on its INNER `<button>` (the host keeps the
+ *  `.disabled` property), so a host is checked through its inner button. */
+function ariaDisabled(el: HTMLElement): boolean {
+  const inner =
+    el.tagName === "PG-BUTTON"
+      ? (el.shadowRoot?.querySelector("button") as HTMLElement | null)
+      : null;
+  const target = inner ?? el;
+  return target.getAttribute("aria-disabled") === "true" || target.hasAttribute("disabled");
+}
+
+/** The call log recorded for this scenario (main.ts records every message). */
+function callLog(): Record<string, unknown>[] {
+  return auditState()?.calls ?? [];
+}
+
+/** The write commands of this phase (matrix 131: the only presses that write). */
+const SETTINGS_WRITES = [
+  "powerguesser/settings/llm/save",
+  "powerguesser/settings/options/save",
+  "powerguesser/settings/budget/save",
+  "powerguesser/settings/schedule/save",
+  "powerguesser/settings/phases/save",
+  "powerguesser/settings/consent/grant",
+  "powerguesser/sessions/start",
+  "powerguesser/sessions/end",
+  "powerguesser/devices/rollback",
+  "powerguesser/devices/rename",
+];
+/** The read-only requests a press-free edit may make (matrix 131, S71). */
+const SETTINGS_PRE_SAVE_READS = [
+  "powerguesser/settings/llm/consent_preview",
+  "powerguesser/settings/phases/check",
+];
+
+/** Matrix 131-137, 139-147: the settings surfaces' behaviour, read from the DOM
+ *  and the recorded call log of the scenario the page is on.
+ *
+ *  Returns [] when no settings card is mounted. Every check reads live state; a
+ *  scenario that does not exercise a step simply has nothing to assert there. */
+export function settingsBehaviourReasons(): string[] {
+  const reasons: string[] = [];
+  const record = auditState();
+  const scenario = record?.scenario ?? "";
+  const calls = callLog();
+  const writes = calls.filter((msg) => SETTINGS_WRITES.includes(String(msg.type ?? "")));
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+
+  // --- Matrix 147 / S70: the Devices Settings area is NOT rendered in the
+  // forbidden state; the tab shows its page-level forbidden block instead. The
+  // fixture can only assert presence, so the absence lives here.
+  if (scenario === "devices-forbidden") {
+    const area =
+      hostOf("PG-SETTINGS-PHASES-CARD") ?? hostOf("PG-SETTINGS-SESSIONS-CARD");
+    if (area !== undefined && area !== null) {
+      reasons.push("settings: the Settings area rendered in the forbidden state (S70)");
+    }
+  }
+
+  const llmRoot = cardRoot("PG-SETTINGS-LLM-CARD");
+  const cardHosts = [
+    "PG-SETTINGS-LLM-CARD",
+    "PG-SETTINGS-BUDGET-CARD",
+    "PG-SETTINGS-SCHEDULE-CARD",
+    "PG-SETTINGS-OPTIONS-CARD",
+    "PG-SETTINGS-PHASES-CARD",
+    "PG-SETTINGS-SESSIONS-CARD",
+  ] as const;
+  const anyCard = cardHosts.some((tag) => hostOf(tag) !== undefined);
+  if (!anyCard) {
+    return reasons;
+  }
+
+  // --- Matrix 132 (T-22-42): the typed key may exist only in the LLM save's
+  // `token` field, and nowhere else on the client.
+  const SENTINEL = "sentinel-key-9f3a2c";
+  const sentinel = (text: string | null | undefined): boolean =>
+    typeof text === "string" && text.includes(SENTINEL);
+  const leaks: string[] = [];
+  for (const el of allElements()) {
+    if (el instanceof HTMLInputElement && sentinel(el.value)) {
+      // Only the key field itself may hold it, and only while it is on the page.
+      if (el.getAttribute("data-key") === null) {
+        leaks.push(`input ${describe(el)}`);
+      }
+    }
+  }
+  for (const storage of [localStorage, sessionStorage]) {
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i);
+      const value = key === null ? null : storage.getItem(key);
+      if (sentinel(key) || sentinel(value)) {
+        leaks.push("browser storage");
+      }
+    }
+  }
+  if (sentinel(location.href)) {
+    leaks.push("location.href");
+  }
+  // Every write's own fields: only the LLM save's `token` may carry the key.
+  for (const msg of calls) {
+    for (const [field, value] of Object.entries(msg)) {
+      if (field === "type" || field === "id") {
+        continue;
+      }
+      if (String(msg.type) === "powerguesser/settings/llm/save" && field === "token") {
+        continue;
+      }
+      if (sentinel(typeof value === "string" ? value : JSON.stringify(value))) {
+        leaks.push(`request ${String(msg.type)}.${field}`);
+      }
+    }
+  }
+  for (const el of allElements()) {
+    if (!isVisible(el)) {
+      continue;
+    }
+    const text = nodeText(el);
+    if (sentinel(text)) {
+      leaks.push(`visible text ${describe(el)}`);
+    }
+  }
+  if (leaks.length > 0) {
+    reasons.push(`settings: the typed key reached ${[...new Set(leaks)].join(", ")}`);
+  }
+  // After a Save and test the field must be empty (S71, matrix 132).
+  const savedPaths = ["llm-probe-failed", "key-sentinel-after-save", "llm-job-conflict"];
+  if (savedPaths.includes(scenario)) {
+    // `llmRoot?.` yields `undefined` (not `null`) when the card is absent — the
+    // Devices tab — so the guard is a loose one.
+    const keyEl = llmRoot?.querySelector("input[data-key]") as HTMLInputElement | null | undefined;
+    if (keyEl != null && keyEl.value !== "") {
+      reasons.push("settings: the key field still holds a value after Save and test");
+    }
+  }
+  // Matrix 132 (accessibility): the API key input must have an accessible NAME.
+  // 22-UI-REVIEW measured `(no label) [password]` for it and it alone of 24 fields
+  // on the Settings card. This reads the RESOLVED name (an `aria-label`, else the
+  // element `aria-labelledby` points at, resolved inside the card's shadow root),
+  // never merely that a `<label>` element exists — the earlier matrix row checked
+  // the password attributes and missed a label with no association.
+  if (llmRoot !== null) {
+    const keyInput = llmRoot.querySelector("input[data-key]") as HTMLInputElement | null;
+    if (keyInput !== null) {
+      const labelledBy = keyInput.getAttribute("aria-labelledby");
+      const label = labelledBy === null ? null : llmRoot.querySelector(`#${labelledBy}`);
+      const name = (keyInput.getAttribute("aria-label") ?? label?.textContent ?? "").trim();
+      if (name === "") {
+        reasons.push("settings: the API key input has no accessible name (matrix 132)");
+      }
+    }
+  }
+
+  // --- Matrix 131 (D-13): a press-free scenario sends no write, and the only
+  // requests before a Save press are the two read-only ones.
+  const pressFree = [
+    "populated",
+    "llm-key-set",
+    "llm-no-key",
+    "llm-testing",
+    "llm-dirty",
+    "options-consent-notice",
+    "phases-other-sensor",
+    "check-ok",
+    "check-skipped",
+    "sessions-one-running",
+  ];
+  if (pressFree.includes(scenario)) {
+    const stray = writes.filter(
+      (msg) =>
+        !["powerguesser/settings/phases/check", "powerguesser/settings/llm/consent_preview"].includes(
+          String(msg.type ?? ""),
+        ),
+    );
+    for (const msg of stray) {
+      reasons.push(`settings: ${scenario} sent a write without a Save press: ${String(msg.type)}`);
+    }
+    for (const msg of calls) {
+      const type = String(msg.type ?? "");
+      if (
+        !SETTINGS_PRE_SAVE_READS.includes(type) &&
+        !SETTINGS_WRITES.includes(type) &&
+        ![
+          "powerguesser/learning/state",
+          "powerguesser/learning/history",
+          "powerguesser/settings/llm/state",
+          "powerguesser/settings/learning/state",
+          "powerguesser/settings/phases/state",
+          "powerguesser/sessions/state",
+          "powerguesser/devices/list",
+          "powerguesser/devices/detail",
+          "powerguesser/devices/report",
+          "powerguesser/capture/state",
+          "powerguesser/capture/residual",
+          "powerguesser/backfill/state",
+          "powerguesser/info",
+          "powerguesser/review/list",
+          "powerguesser/review/candidate",
+          "powerguesser/traces",
+        ].includes(type)
+      ) {
+        reasons.push(`settings: ${scenario} sent an unexpected request ${type}`);
+      }
+    }
+  }
+  // Exactly one write per Save press (matrix 131).
+  const oneWrite = [
+    "budget-saved",
+    "schedule-refused-time",
+    "options-saved",
+    "phases-refused-duplicate",
+    "phases-stale",
+    "llm-refused-invalid-url",
+    "sessions-ended-ok",
+    "rollback-ok",
+    "rename-ok",
+  ];
+  if (oneWrite.includes(scenario) && writes.length !== 1) {
+    reasons.push(`settings: ${scenario} sent ${writes.length} writes, expected exactly one`);
+  }
+
+  // --- Matrix 133 (D-14): a conflict keeps the typed values, shows the danger
+  // banner with Reload section as its only action, and focuses that action.
+  if (scenario === "phases-stale" || scenario === "llm-job-conflict") {
+    const banner = allElements().find(
+      (el) =>
+        el.tagName === "PG-BANNER" &&
+        (el as unknown as { variant?: string }).variant === "danger",
+    ) as HTMLElement | undefined;
+    if (banner === undefined) {
+      reasons.push("settings: a conflict shows no danger banner");
+    } else {
+      // `pg-banner` renders its action as a plain `<button class="action">`.
+      const actions = Array.from(banner.shadowRoot?.querySelectorAll("button.action") ?? []);
+      if (actions.length !== 1) {
+        reasons.push(`settings: the stale banner offers ${actions.length} actions, expected one`);
+      } else {
+        const label = nodeText(actions[0] as Element).trim();
+        const want = t(lang, "settings.stale.action");
+        if (!label.includes(want)) {
+          reasons.push(`settings: the stale action reads "${label}", expected "${want}"`);
+        }
+        const active = deepActiveElement();
+        if (active !== null && !isWithin(active, banner) && active !== banner) {
+          reasons.push("settings: focus is not on the stale banner's action");
+        }
+      }
+    }
+  }
+
+  // --- Matrix 136 (S73, D-01): the block's facts come from the SAVED state and
+  // the grant carries exactly the displayed endpoint and names.
+  if (llmRoot !== null) {
+    const facts = Array.from(llmRoot.querySelectorAll(".consent-facts dd")) as HTMLElement[];
+    const endpointFact = facts[0]?.textContent?.trim() ?? "";
+    const grantCalls = calls.filter(
+      (msg) => String(msg.type) === "powerguesser/settings/consent/grant",
+    );
+    for (const msg of grantCalls) {
+      if (msg.endpoint !== endpointFact) {
+        reasons.push(
+          `settings: the grant sent endpoint "${String(msg.endpoint)}", the block shows "${endpointFact}"`,
+        );
+      }
+      if (typeof msg.names !== "boolean") {
+        reasons.push("settings: the grant did not carry a names boolean");
+      }
+      if (msg.token !== undefined || msg.base_url !== undefined) {
+        reasons.push("settings: the grant carried a field beyond endpoint and names");
+      }
+    }
+    // The dirty-disabled grant carries its visible reason (matrix 136).
+    if (scenario === "llm-dirty") {
+      const grantBtn = allElements().find(
+        (el) =>
+          el.tagName === "PG-BUTTON" &&
+          nodeText(el).includes(t(lang, "settings.consent.grant")),
+      ) as HTMLElement | undefined;
+      if (grantBtn === undefined) {
+        reasons.push("settings: the dirty card lost its grant control");
+      } else {
+        if (!ariaDisabled(grantBtn)) {
+          reasons.push("settings: the grant control is enabled while the card is dirty");
+        }
+        const described = grantBtn.getAttribute("aria-describedby") ?? grantBtn.id;
+        const description = String(
+          (grantBtn as unknown as { description?: string }).description ?? "",
+        );
+        const shown =
+          description.length > 0 ||
+          (described !== "" &&
+            allElements().some((el) => el.id === described && isVisible(el)));
+        if (!shown) {
+          reasons.push("settings: the disabled grant control has no visible reason");
+        }
+      }
+    }
+  }
+
+  // --- Matrix 137 (S71): the consent-coupled notice shows only for an origin or
+  // names change while consent is currently granted.
+  if (llmRoot !== null) {
+    const notice = llmRoot.querySelector("pg-notice.consent-again") as HTMLElement | null;
+    const consentState = consentStateOf(llmRoot);
+    if (notice !== null && consentState !== "granted" && notice.offsetParent !== null) {
+      reasons.push("settings: the consent-coupled notice shows while consent is not granted");
+    }
+    if (scenario === "options-consent-notice") {
+      const optRoot = cardRoot("PG-SETTINGS-OPTIONS-CARD");
+      const shown = optRoot?.querySelector("pg-notice.consent-again") !== null;
+      if (!shown) {
+        reasons.push("settings: the names toggle showed no consent-coupled notice");
+      }
+    }
+    // A model-only edit must not fire a preview (matrix 137).
+    const previews = calls.filter(
+      (msg) => String(msg.type) === "powerguesser/settings/llm/consent_preview",
+    );
+    for (const msg of previews) {
+      if (msg.base_url === undefined && msg.share_names === undefined) {
+        reasons.push("settings: a consent preview carried neither base_url nor share_names");
+      }
+      if (msg.token !== undefined || msg.model !== undefined) {
+        reasons.push("settings: the consent preview carried a key or a probe field");
+      }
+    }
+  }
+
+  // --- Matrix 138 (S81): the three retargeted actions stay in the panel.
+  if (scenario.startsWith("training-refuse")) {
+    const refused = calls.some(
+      (msg) => String(msg.type) === "powerguesser/learning/start",
+    );
+    if (!refused) {
+      reasons.push("settings: the retargeted-action scenario never pressed Start training");
+    }
+    if (scrollX() !== 0) {
+      reasons.push("settings: a retargeted action scrolled the page sideways");
+    }
+  }
+
+  // --- Matrix 139 (S74-S76): the learning cards send only their own section with
+  // their own token, and the stored price renders in the page's decimal mark.
+  for (const msg of calls) {
+    const type = String(msg.type ?? "");
+    if (type === "powerguesser/settings/budget/save") {
+      if (msg.expect !== "bud-1") {
+        reasons.push(`settings: the budget save sent expect "${String(msg.expect)}"`);
+      }
+      if (msg.schedule !== undefined || msg.share_entity_names !== undefined) {
+        reasons.push("settings: the budget save carried another section's key");
+      }
+    }
+    if (type === "powerguesser/settings/schedule/save" && msg.expect !== "sch-1") {
+      reasons.push(`settings: the schedule save sent expect "${String(msg.expect)}"`);
+    }
+    if (type === "powerguesser/settings/options/save" && msg.expect !== "opt-1") {
+      reasons.push(`settings: the options save sent expect "${String(msg.expect)}"`);
+    }
+  }
+  if (scenario === "budget-large-numbers") {
+    // A control's value is a property, not a text node: read the input itself.
+    const priceEl = fieldOf(cardRoot("PG-SETTINGS-BUDGET-CARD"), "price_input_per_1m") as
+      | HTMLInputElement
+      | null;
+    const want = lang === "de" ? "0,0012" : "0.0012";
+    if (priceEl === null) {
+      reasons.push("settings: the budget card has no price input");
+    } else if (priceEl.value !== want) {
+      reasons.push(
+        `settings: the stored price renders as "${priceEl.value}" in ${lang}, expected "${want}"`,
+      );
+    }
+  }
+
+  // --- Matrix 140 (S77, D-24): the last option of every phase select is the typed
+  // entity ID one, and choosing it shows the input with the S71 geometry.
+  const phasesRoot = cardRoot("PG-SETTINGS-PHASES-CARD");
+  if (phasesRoot !== null) {
+    // The phase selects are keyed by the option key (`phase_l1`…), which is both
+    // the DOM `data-field` and the server's refusal field (S77, D-24).
+    for (const field of ["phase_l1", "phase_l2", "phase_l3"]) {
+      const select = fieldOf(phasesRoot, field) as HTMLSelectElement | null;
+      if (select === null) {
+        continue;
+      }
+      const options = Array.from(select.options);
+      const last = options[options.length - 1];
+      if (last === undefined || last.value !== "\u0000other") {
+        reasons.push(`settings: the phases select ${field} does not end with the Other sensor option`);
+      }
+    }
+    if (scenario === "phases-other-sensor") {
+      // The entity ID input specifically: `fieldOf` would match the phase SELECT
+      // first, which is the control the input appears under.
+      const input = phasesRoot.querySelector(
+        'input[data-field="phase_l1"]',
+      ) as HTMLInputElement | null;
+      const isText =
+        input !== null && input.tagName.toLowerCase() === "input" && input.type === "text";
+      if (!isText) {
+        reasons.push("settings: choosing Other sensor showed no text input");
+      } else {
+        const style = getComputedStyle(input);
+        const rect = input.getBoundingClientRect();
+        if (rect.height > 0 && rect.height < 43.6) {
+          reasons.push(`settings: the entity ID input is ${rect.height.toFixed(1)} px high`);
+        }
+        if (input.hasAttribute("placeholder") || input.hasAttribute("pattern")) {
+          reasons.push("settings: the entity ID input carries a forbidden attribute");
+        }
+        if (px(style.borderTopLeftRadius) !== 8) {
+          reasons.push("settings: the entity ID input has no 8 px radius");
+        }
+      }
+      // Choosing Other sensor must not request a phase check by itself.
+      const checks = calls.filter(
+        (msg) => String(msg.type) === "powerguesser/settings/phases/check",
+      );
+      if (checks.length > 1) {
+        reasons.push("settings: choosing Other sensor requested more than one phase check");
+      }
+    }
+    // The check never blocks Save and never ticks Invert itself (matrix 140). The
+    // check scenarios read `invert: false`, so an unticked box is the pass: no
+    // check response may tick it (the card never flips it on its own, A-5/C4).
+    const invert = phasesRoot.querySelector("input[type=checkbox]") as HTMLInputElement | null;
+    if (scenario.startsWith("check-") && invert !== null && invert.checked) {
+      reasons.push("settings: a phase check ticked Invert by itself");
+    }
+  }
+
+  // --- Matrix 141 (S78, D-24, D-25): the start button is aria-disabled with its
+  // visible reason until both selects carry a value, and the end write carries the
+  // row's id.
+  const sessionsRoot = cardRoot("PG-SETTINGS-SESSIONS-CARD");
+  if (sessionsRoot !== null) {
+    // The card's first read and its read error render no form at all (S70), so a
+    // Start control is only required once the card is loaded.
+    const notLoaded =
+      sessionsRoot.querySelector(".skeleton") !== null ||
+      sessionsRoot.querySelector(".state") !== null;
+    const startBtn = notLoaded
+      ? undefined
+      : (allElements().find(
+          (el) =>
+            el.tagName === "PG-BUTTON" &&
+            nodeText(el).includes(t(lang, "settings.sessions.cta")),
+        ) as HTMLElement | undefined);
+    if (!notLoaded && startBtn === undefined) {
+      reasons.push("settings: the sessions card has no Start session control");
+    } else if (startBtn !== undefined) {
+      const plug = fieldOf(sessionsRoot, "plug") as HTMLSelectElement | null;
+      const target = fieldOf(sessionsRoot, "target") as HTMLSelectElement | null;
+      const empty = (plug?.value ?? "") === "";
+      if (empty && !ariaDisabled(startBtn)) {
+        reasons.push("settings: Start session is enabled before both selects have a value");
+      }
+    }
+    const endCalls = calls.filter((msg) => String(msg.type) === "powerguesser/sessions/end");
+    for (const msg of endCalls) {
+      if (typeof msg.session_id !== "string" || msg.session_id === "") {
+        reasons.push("settings: the End session write carried no session_id");
+      }
+      if (msg.id !== undefined && typeof msg.id === "number") {
+        reasons.push("settings: the End session write overwrote the message id");
+      }
+    }
+    const startCalls = calls.filter((msg) => String(msg.type) === "powerguesser/sessions/start");
+    for (const msg of startCalls) {
+      if (msg.expect !== undefined) {
+        reasons.push("settings: the session start carried an expect token (A-4)");
+      }
+      if (typeof msg.end !== "string" && msg.end !== null) {
+        reasons.push("settings: the session start sent no end value or null");
+      }
+    }
+    // Matrix 141 (S78): after a successful End the card must have moved focus to a
+    // REAL control — never `<body>`. `pg-button`'s host has no tabindex, so the
+    // resolved active element must be the next row's INNER <button> (or the plug
+    // <select> when no running session is left). The harness clicks End without
+    // focusing it first, so before this fix the failed host focus left
+    // `document.activeElement === BODY` (22-UI-REVIEW sibling S1). This reads the
+    // RESULT (`deepActiveElement`), not the focus call.
+    if (scenario === "sessions-ended-ok") {
+      const active = deepActiveElement();
+      const rowBtn = sessionsRoot.querySelector(".row[data-session] pg-button") as HTMLElement | null;
+      const want =
+        (rowBtn?.shadowRoot?.querySelector("button") as HTMLElement | null) ??
+        (sessionsRoot.querySelector("select[data-field=plug]") as HTMLElement | null);
+      if (active === null || active === document.body) {
+        reasons.push("settings: focus is on <body> after the End session write (matrix 141)");
+      } else if (want !== null && active !== want) {
+        reasons.push(
+          `settings: the End session write focused <${describe(active)}>, expected the row's control (matrix 141)`,
+        );
+      }
+    }
+  }
+
+  // --- Matrix 129 (S71 "Forbidden placement"): no element with accent text sits
+  // on a --pg-chip fill on either new surface. The four themes are covered by the
+  // harness's own theme loop, so this reads the live tokens of the current theme.
+  {
+    const host = hostOf("PG-SETTINGS-LLM-CARD") ?? hostOf("PG-SETTINGS-PHASES-CARD");
+    const forced = window.matchMedia("(forced-colors: active)").matches;
+    if (host !== undefined && host !== null && !forced) {
+      const accent = getComputedStyle(host)
+        .getPropertyValue("--pg-accent")
+        .trim();
+      const chipProbe =
+        host.shadowRoot?.querySelector(".card") ?? null;
+      const chipFill = chipProbe !== null
+        ? parseColor(
+            getComputedStyle(host).getPropertyValue("--pg-chip").trim() ||
+              getComputedStyle(chipProbe).backgroundColor,
+          )
+        : null;
+      if (accent !== "" && chipFill !== null) {
+        const accentRgb = parseColor(accent);
+        for (const el of allElements()) {
+          if (isSvg(el) || !isVisible(el) || directText(el).length === 0) {
+            continue;
+          }
+          if (!insideSettingsCard(el)) {
+            continue;
+          }
+          const color = parseColor(getComputedStyle(el).color);
+          if (accentRgb === null || color === null) {
+            continue;
+          }
+          if (Math.abs(contrast(color, accentRgb)) > 0.001) {
+            continue;
+          }
+          const bg = effectiveBg(el);
+          if (bg !== null && bg[3] > 0.5 && Math.abs(contrast(bg, chipFill)) <= 1.01) {
+            reasons.push(
+              `settings: accent text sits on the --pg-chip fill: ${describe(el)} "` +
+                `${directText(el).slice(0, 30)}" (matrix 129)`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // --- Matrix 147: offline locks every write control in the area and keeps the
+  // key field empty.
+  if (scenario === "offline" || scenario === "key-sentinel-offline") {
+    for (const el of allElements()) {
+      if (el.tagName !== "PG-BUTTON" || !isVisible(el)) {
+        continue;
+      }
+      const label = nodeText(el);
+      const isWrite = [
+        "settings.llm.cta",
+        "settings.llm.cta_remove",
+        "settings.consent.grant",
+        "settings.budget.cta",
+        "settings.schedule.cta",
+        "settings.options.cta",
+        "settings.phases.cta",
+        "settings.sessions.cta",
+        "settings.sessions.end",
+        "dev.versions.rollback",
+        "dev.rename.open",
+      ].some((key) => label.includes(t(lang, key as StringKey)));
+      if (isWrite && !ariaDisabled(el as HTMLElement)) {
+        reasons.push(`settings: ${label.trim()} is enabled while offline`);
+      }
+    }
+    // A loose guard: `llmRoot?.` is `undefined` when the LLM card is absent (the
+    // Devices tab has no LLM card), and `undefined !== null` would slip through.
+    const keyEl = llmRoot?.querySelector("input[data-key]") as HTMLInputElement | null | undefined;
+    if (keyEl != null && keyEl.value !== "") {
+      reasons.push("settings: the key field is not empty while offline");
+    }
+  }
+
+  return reasons;
+}
+
+/** The consent block's `state`, read from the LLM card's rendered chip. */
+function consentStateOf(root: ShadowRoot): string {
+  const chip = root.querySelector(".consent-chip") as HTMLElement | null;
+  if (chip === null) {
+    return "no_endpoint";
+  }
+  const text = nodeText(chip);
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  if (text.includes(t(lang, "settings.consent.chip.granted"))) {
+    return "granted";
+  }
+  return "needed";
+}
+
+/** The page's horizontal scroll offset (matrix 138: no navigation, no sideways move). */
+function scrollX(): number {
+  return window.scrollX;
+}
+
+/** Matrix 142, 143 and 127: the device Versions card, the roll-back dialog and the
+ *  rename action, read from the live detail. Returns [] when no detail is open. */
+export function versionsSurfaceReasons(): string[] {
+  const reasons: string[] = [];
+  const devicesTab = hostOf("PG-DEVICES-TAB");
+  const tab = hostOf("PG-DEVICE-DETAIL");
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const record = auditState();
+  const scenario = record?.scenario ?? "";
+  const calls = callLog();
+
+  // Matrix 127: in the single-pane layout the Settings area is not rendered while
+  // a device detail is the page.
+  if (devicesTab?.shadowRoot) {
+    const wide = (devicesTab as unknown as { wide?: boolean }).wide === true;
+    const selected = (devicesTab as unknown as { selected?: string | null }).selected ?? null;
+    const area = devicesTab.shadowRoot.querySelector(".settings-area");
+    if (!wide && selected !== null && area !== null) {
+      reasons.push("settings: the Devices Settings area leaks below a single-pane detail");
+    }
+  }
+
+  if (tab?.shadowRoot === undefined || tab.shadowRoot === null) {
+    return reasons;
+  }
+  const root = tab.shadowRoot;
+  const card = root.querySelector("pg-device-versions-card") as HTMLElement | null;
+  if (card === null) {
+    reasons.push("versions: the device detail renders no Versions card");
+    return reasons;
+  }
+  const cardShadow = card.shadowRoot;
+  if (cardShadow === null) {
+    return reasons;
+  }
+  const table = cardShadow.querySelector('[role="table"]') as HTMLElement | null;
+  if (table === null) {
+    reasons.push("versions: the card has no ARIA table");
+  } else if ((table.getAttribute("aria-label") ?? "").trim() === "") {
+    reasons.push("versions: the ARIA table has no aria-label");
+  }
+  const headers = cardShadow.querySelectorAll('[role="columnheader"]');
+  // S79: four named columns plus the visually hidden header of the Roll back…
+  // action column, so five headers is the shipped, correct shape.
+  if (headers.length !== 5) {
+    reasons.push(
+      `versions: the table has ${headers.length} column headers, expected 4 plus the visually hidden action column`,
+    );
+  } else {
+    const actionHeader = headers[4] as HTMLElement;
+    if (!actionHeader.classList.contains("visually-hidden")) {
+      reasons.push("versions: the action column header is not visually hidden");
+    }
+    if (!nodeText(actionHeader).includes(t(lang, "dev.versions.rollback"))) {
+      reasons.push("versions: the action column header does not name dev.versions.rollback");
+    }
+  }
+  const rows = Array.from(cardShadow.querySelectorAll('[role="row"]')).filter(
+    (row) => row.querySelectorAll('[role="cell"]').length > 0,
+  );
+  // Newest first: the version numbers must fall (matrix 142, D-22).
+  const numbers = rows.map((row) => {
+    const cell = row.querySelector(".c-version-num");
+    return Number.parseInt(cell?.textContent?.trim() ?? "", 10);
+  });
+  for (let i = 1; i < numbers.length; i += 1) {
+    if (Number.isFinite(numbers[i]) && Number.isFinite(numbers[i - 1]) && numbers[i] > numbers[i - 1]) {
+      reasons.push(`versions: row ${i + 1} (v${numbers[i]}) follows v${numbers[i - 1]}: not newest first`);
+    }
+  }
+  if (numbers.length === 1) {
+    const onlyOne = cardShadow.querySelector(".note");
+    if (onlyOne === null || !nodeText(onlyOne).includes(t(lang, "dev.versions.only_one"))) {
+      reasons.push("versions: a single version shows no dev.versions.only_one line");
+    }
+  }
+  // Every row's button: 44 px, and an aria-disabled row carries its reason in the
+  // accessible name (matrix 142, S79). `pg-button` sets aria-label on its INNER
+  // button (the host keeps `.ariaLabel`), so the name is read there.
+  for (const [index, row] of rows.entries()) {
+    const button = row.querySelector("pg-button") as HTMLElement | null;
+    if (button === null) {
+      reasons.push("versions: a row has no Roll back… control");
+      continue;
+    }
+    const rect = button.getBoundingClientRect();
+    if (rect.height > 0 && rect.height < 43.6) {
+      reasons.push(`versions: a Roll back… control is ${rect.height.toFixed(1)} px high`);
+    }
+    const chipText = nodeText(row.querySelector(".c-state") ?? document.body);
+    const name = (
+      button.shadowRoot?.querySelector("button")?.getAttribute("aria-label") ??
+      button.getAttribute("aria-label") ??
+      ""
+    ).trim();
+    const v = (row.querySelector(".c-version-num")?.textContent ?? "").trim();
+    if (chipText.includes(t(lang, "dev.versions.state.active"))) {
+      if (!ariaDisabled(button)) {
+        reasons.push("versions: the active row's Roll back… is enabled");
+      }
+      const want = t(lang, "dev.versions.rollback_aria_active", { v });
+      if (!name.includes(want)) {
+        reasons.push(
+          `versions: the active row (${index + 1}) names "${name}", expected "${want}"`,
+        );
+      }
+    }
+    if (chipText.includes(t(lang, "dev.versions.state.merge_undone"))) {
+      if (!ariaDisabled(button)) {
+        reasons.push("versions: the merge-undone row's Roll back… is enabled");
+      }
+      const want = t(lang, "dev.versions.rollback_aria_merge_undone", { v });
+      if (!name.includes(want)) {
+        reasons.push(
+          `versions: the merge-undone row (${index + 1}) names "${name}", expected "${want}"`,
+        );
+      }
+    }
+  }
+
+  // Matrix 142: the dialog's safe default focus and the merge paragraph.
+  const dialog = document.querySelector("pg-rollback-dialog") as HTMLElement | null;
+  if (dialog !== null && isVisible(dialog)) {
+    const active = deepActiveElement();
+    const keep = Array.from(dialog.shadowRoot?.querySelectorAll("pg-button") ?? []).find(
+      (btn) => nodeText(btn).includes(t(lang, "dev.rollback.keep")),
+    );
+    if (keep !== undefined && active !== null && !isWithin(active, keep) && active !== keep) {
+      reasons.push("versions: the roll-back dialog did not focus Keep current version");
+    }
+    const mergeNote = dialog.shadowRoot?.querySelector(".merge-note") ?? null;
+    if (scenario === "rollback-merge-note" && mergeNote === null) {
+      reasons.push("versions: the dialog hid the merge paragraph for an undoes_merge row");
+    }
+    if (scenario === "rollback-open" && mergeNote !== null) {
+      reasons.push("versions: the dialog showed the merge paragraph for a plain row");
+    }
+  }
+  // The roll-back write carries (uuid, target_v, active_v) (matrix 142).
+  for (const msg of calls) {
+    if (String(msg.type) !== "powerguesser/devices/rollback") {
+      continue;
+    }
+    for (const field of ["uuid", "target_v", "expect_v"]) {
+      if (msg[field] === undefined) {
+        reasons.push(`versions: the roll-back write omitted ${field}`);
+      }
+    }
+  }
+  // Rename (matrix 143, D-27): the fourth header action, its disabled rule and the
+  // write's (uuid, name, expect).
+  const actions = root.querySelector(".actions");
+  const renameBtn = Array.from(actions?.querySelectorAll("pg-button") ?? []).find((btn) =>
+    nodeText(btn).includes(t(lang, "dev.rename.open")),
+  ) as HTMLElement | undefined;
+  if (renameBtn === undefined) {
+    reasons.push("versions: the detail header has no Rename… action");
+  } else {
+    const buttons = Array.from(actions?.querySelectorAll("pg-button") ?? []);
+    if (buttons.indexOf(renameBtn) !== buttons.length - 1) {
+      reasons.push("versions: Rename… is not the last header action");
+    }
+    if (scenario === "rename-without-name-expect" && !ariaDisabled(renameBtn)) {
+      reasons.push("versions: Rename… is enabled without a name_expect token");
+    }
+    if (scenario !== "rename-without-name-expect" && scenario.startsWith("rename")) {
+      if (ariaDisabled(renameBtn)) {
+        reasons.push("versions: Rename… is disabled with a name_expect token");
+      }
+    }
+  }
+  for (const msg of calls) {
+    if (String(msg.type) !== "powerguesser/devices/rename") {
+      continue;
+    }
+    for (const field of ["uuid", "name", "expect"]) {
+      if (msg[field] === undefined) {
+        reasons.push(`versions: the rename write omitted ${field}`);
+      }
+    }
+    if (msg.expect !== "name-token-1") {
+      reasons.push(`versions: the rename write sent expect "${String(msg.expect)}"`);
+    }
+  }
+  return reasons;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 23 (D-09, D-19): the deep-link surface, V1 to V7. A link from a Repairs
+// notice opens the Training tab and puts the focus on a card; these reasons prove
+// the linked card with the focus on it is right in every theme, language and width
+// (no UI-SPEC exists for this phase: the matrix of the plan binds).
+// ---------------------------------------------------------------------------
+
+/** One animation-frame sample of a deep-link scenario. */
+export interface DeepFrame {
+  /** True when a tab strip is on the page at this frame. */
+  strip: boolean;
+  /** The selected tab id, or null without a strip. */
+  tab: string | null;
+  /** A description of the deep active element ("body" when nothing has the focus). */
+  active: string;
+  /** The deep active element's top edge, or null for the body. */
+  top: number | null;
+}
+
+function describeActive(el: Element | null): string {
+  if (el === null || el === document.body || el === document.documentElement) {
+    return "body";
+  }
+  const host = hostAbove(el);
+  return `${host ? host.tagName.toLowerCase() : ""}>${describe(el)}#${el.id}`;
+}
+
+/** The sample `main.ts` takes at every animation frame of a deep-link scenario. */
+export function sampleDeepFrame(): DeepFrame {
+  const tabs = allElements().filter((el) => el.getAttribute("role") === "tab");
+  const selected = tabs.find((el) => el.getAttribute("aria-selected") === "true");
+  const active = deepActiveElement();
+  const onBody = active === null || active === document.body;
+  return {
+    strip: tabs.length > 0,
+    tab: selected ? selected.id.replace(/^tab-/, "") : null,
+    active: describeActive(active),
+    top: onBody || active === null ? null : active.getBoundingClientRect().top,
+  };
+}
+
+interface DeepCase {
+  /** The tab the scenario ends on. */
+  tab: "training" | "devices" | "review";
+  /** What takes the focus: the Base URL field, a card heading, a card's Try again
+   *  button, the body (nothing moved) or anything (not asserted). */
+  focus: "base_url" | "heading" | "retry" | "body" | "any";
+  /** The card that carries the focus (for `heading` and `retry`, and `base_url`). */
+  card?: "PG-SETTINGS-LLM-CARD" | "PG-SETTINGS-BUDGET-CARD";
+  /** `cold`: the route was set before the mount; `open`: it arrives while the panel
+   *  is open (exactly one tab change after it); `hand`: a tab chosen by hand stays. */
+  kind: "cold" | "open" | "hand";
+  /** No back arrow in the toolbar afterwards (an open detail was closed). */
+  noBack?: boolean;
+  /** The Review list is shown (single pane) or the selection kept (two panes). */
+  list?: boolean;
+}
+
+const DEEP_CASES: Record<string, DeepCase> = {
+  "deep-llm-cold": { tab: "training", focus: "base_url", card: "PG-SETTINGS-LLM-CARD", kind: "cold" },
+  "deep-llm-no-endpoint": { tab: "training", focus: "base_url", card: "PG-SETTINGS-LLM-CARD", kind: "cold" },
+  "deep-llm-slow-state": { tab: "training", focus: "base_url", card: "PG-SETTINGS-LLM-CARD", kind: "cold" },
+  "deep-budget-cold": { tab: "training", focus: "heading", card: "PG-SETTINGS-BUDGET-CARD", kind: "cold" },
+  "deep-llm-while-open": { tab: "training", focus: "base_url", card: "PG-SETTINGS-LLM-CARD", kind: "open" },
+  "deep-budget-while-open": { tab: "training", focus: "heading", card: "PG-SETTINGS-BUDGET-CARD", kind: "open" },
+  "deep-llm-card-error": { tab: "training", focus: "retry", card: "PG-SETTINGS-LLM-CARD", kind: "cold" },
+  "deep-budget-card-error": { tab: "training", focus: "retry", card: "PG-SETTINGS-BUDGET-CARD", kind: "cold" },
+  "deep-hand-tab": { tab: "devices", focus: "any", kind: "hand" },
+  "deep-unknown": { tab: "review", focus: "body", kind: "cold" },
+  "deep-llm-from-detail": {
+    tab: "training",
+    focus: "base_url",
+    card: "PG-SETTINGS-LLM-CARD",
+    kind: "open",
+    noBack: true,
+  },
+  "deep-unknown-from-detail": { tab: "review", focus: "any", kind: "open", noBack: true, list: true },
+};
+
+/** The elements from `el` up to the document, across shadow boundaries. */
+function composedAncestors(el: Element): Element[] {
+  const out: Element[] = [];
+  let node: Element | null = el.parentElement ?? hostAbove(el);
+  while (node !== null) {
+    out.push(node);
+    node = node.parentElement ?? hostAbove(node);
+  }
+  return out;
+}
+
+/** The element at a point, descending through shadow roots. */
+function deepElementFromPoint(x: number, y: number): Element | null {
+  let hit: Element | null = document.elementFromPoint(x, y);
+  for (;;) {
+    const inner: Element | null | undefined = hit?.shadowRoot?.elementFromPoint(x, y);
+    if (!inner || inner === hit) {
+      return hit;
+    }
+    hit = inner;
+  }
+}
+
+/** The colour `--pg-accent` resolves to next to `el`, via a probe element. */
+function accentNear(el: Element): [number, number, number, number] | null {
+  const parent = el.parentElement ?? (el.getRootNode() as ShadowRoot);
+  const probe = document.createElement("span");
+  probe.style.color = "var(--pg-accent)";
+  probe.style.position = "absolute";
+  probe.style.visibility = "hidden";
+  (parent as ParentNode).appendChild(probe);
+  const color = parseColor(getComputedStyle(probe).color);
+  probe.remove();
+  return color;
+}
+
+/** V1 to V7 for the deep-link surface (plan 23-01 Task 4). Returns [] for any
+ *  scenario that is not one of its twelve. */
+export function deepLinkReasons(): string[] {
+  const state = auditState();
+  const name = state?.scenario ?? "";
+  const spec = DEEP_CASES[name];
+  if (state === null || spec === undefined) {
+    return [];
+  }
+  const reasons: string[] = [];
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const frames = state.frames ?? [];
+  const routeFrame = state.routeFrame ?? 0;
+  const fail = (code: string, text: string): void => {
+    reasons.push(`deep-link ${code}: ${name}: ${text}`);
+  };
+
+  // V1 tab: no frame with a tab strip shows another tab than the link asks for.
+  if (frames.length < 5) {
+    fail("V1", `only ${frames.length} animation frames were recorded`);
+  }
+  const strip = frames.filter((f) => f.strip);
+  if (spec.kind === "cold") {
+    const wrong = strip.filter((f) => f.tab !== spec.tab);
+    if (wrong.length > 0) {
+      fail(
+        "V1",
+        `${wrong.length} of ${strip.length} frames with a tab strip show "${wrong[0].tab}", expected "${spec.tab}" from the first one`,
+      );
+    }
+  } else if (spec.kind === "open") {
+    const after = frames
+      .slice(Math.max(0, routeFrame - 1))
+      .filter((f) => f.strip)
+      .map((f) => f.tab);
+    const compressed = after.filter((tab, i) => i === 0 || tab !== after[i - 1]);
+    if (spec.tab === "review") {
+      // A bare or unknown path changes no tab at all.
+      if (compressed.length !== 1 || compressed[0] !== "review") {
+        fail("V1", `the tab went ${compressed.join(" > ")} after the route, expected to stay on review`);
+      }
+    } else if (compressed.length !== 2 || compressed[1] !== spec.tab) {
+      fail(
+        "V1",
+        `the tab went ${compressed.join(" > ")} after the route (${after.length} frames of ${frames.length}, route at ${routeFrame}), expected exactly one change to ${spec.tab}`,
+      );
+    }
+  } else {
+    const after = frames.slice(routeFrame).filter((f) => f.strip);
+    const moved = after.filter((f) => f.tab !== spec.tab);
+    if (after.length === 0 || moved.length > 0) {
+      fail("V1", `a tab chosen by hand did not stay on ${spec.tab} (${moved[0]?.tab ?? "no frames"})`);
+    }
+  }
+  const tabs = allElements().filter((el) => el.getAttribute("role") === "tab");
+  const finalTab = tabs.find((el) => el.getAttribute("aria-selected") === "true")?.id.replace(/^tab-/, "");
+  if (finalTab !== spec.tab) {
+    fail("V1", `the scenario ends on "${finalTab ?? "no tab"}", expected "${spec.tab}"`);
+  }
+  if (spec.noBack === true) {
+    const back = allElements().some(
+      (el) => el.tagName === "PG-BUTTON" && el.getAttribute("icon") === "arrow-left",
+    );
+    if (back) {
+      fail("V1", "the toolbar still shows a back arrow");
+    }
+  }
+  if (spec.list === true) {
+    const wide = window.innerWidth >= 900;
+    const visible = (tag: string): boolean => {
+      const host = hostOf(tag);
+      return host !== undefined && host.getClientRects().length > 0;
+    };
+    if (wide && !visible("PG-CANDIDATE-DETAIL")) {
+      fail("V1", "the two-pane layout lost its selected candidate");
+    }
+    if (!wide && (!visible("PG-CANDIDATE-LIST") || visible("PG-CANDIDATE-DETAIL"))) {
+      fail("V1", "a bare link must show the Review list, not the open candidate");
+    }
+  }
+
+  const active = deepActiveElement();
+  const onBody = active === null || active === document.body || active === document.documentElement;
+  if (spec.focus === "any") {
+    return reasons;
+  }
+  if (spec.focus === "body") {
+    if (!onBody) {
+      fail("V2", `the focus moved to ${describeActive(active)}`);
+    }
+    return reasons;
+  }
+
+  // V2 focus: the Base URL input, the limits heading or the retry button, never the body.
+  if (onBody || active === null) {
+    fail("V2", "the focus ended on the page body");
+    return reasons;
+  }
+  const host = hostAbove(active);
+  const cardHost = spec.card === undefined ? null : hostOf(spec.card);
+  let inCard = false;
+  if (cardHost !== null && cardHost !== undefined) {
+    inCard = isWithin(active, cardHost);
+  }
+  if (!inCard) {
+    fail("V2", `the focus is on ${describeActive(active)}, outside ${spec.card}`);
+  }
+  if (spec.focus === "base_url") {
+    if (active.tagName !== "INPUT" || active.getAttribute("data-field") !== "base_url") {
+      fail("V2", `the focus is on ${describeActive(active)}, expected the Base URL input`);
+    }
+  } else if (spec.focus === "heading") {
+    if (active.tagName !== "H3" || nodeText(active).trim() !== t(lang, "settings.budget.heading")) {
+      fail("V2", `the focus is on ${describeActive(active)}, expected the limits heading`);
+    }
+  } else if (
+    active.tagName !== "BUTTON" ||
+    host === null ||
+    host.tagName !== "PG-BUTTON" ||
+    !nodeText(active).includes(t(lang, "error.retry"))
+  ) {
+    fail("V2", `the focus is on ${describeActive(active)}, expected the inner button of the retry control`);
+  }
+
+  // V3 in view: the box plus the ring (2 px + 4 px offset) lies inside the viewport
+  // and nothing covers the element's centre.
+  const rect = active.getBoundingClientRect();
+  const RING = 6;
+  if (
+    rect.top - RING < -0.5 ||
+    rect.left - RING < -0.5 ||
+    rect.bottom + RING > window.innerHeight + 0.5 ||
+    rect.right + RING > window.innerWidth + 0.5
+  ) {
+    fail(
+      "V3",
+      `box plus ring ${rect.left.toFixed(0)},${rect.top.toFixed(0)} to ${rect.right.toFixed(0)},${rect.bottom.toFixed(0)} leaves the ${window.innerWidth}x${window.innerHeight} viewport`,
+    );
+  }
+  const hit = deepElementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  if (hit === null || !(hit === active || isWithin(hit, active) || isWithin(active, hit))) {
+    fail("V3", `the element at the centre of the focused control is ${hit === null ? "nothing" : describeActive(hit)}`);
+  }
+
+  // V4 ring: the 2 px solid accent outline at a 4 px offset, 3:1 against what is
+  // behind it, and no clipping ancestor cutting the ring box.
+  if (!active.matches(":focus-visible")) {
+    fail("V4", `the focused control does not match :focus-visible (document.hasFocus() ${document.hasFocus()})`);
+  }
+  const style = getComputedStyle(active);
+  const forced = window.matchMedia("(forced-colors: active)").matches;
+  if (style.outlineStyle === "none" || Number.parseFloat(style.outlineWidth) <= 0) {
+    fail("V4", `no outline is drawn (${style.outlineStyle} ${style.outlineWidth})`);
+  } else {
+    if (style.outlineStyle !== "solid" || Math.abs(Number.parseFloat(style.outlineWidth) - 2) > 0.01) {
+      fail("V4", `the outline is ${style.outlineStyle} ${style.outlineWidth}, expected 2px solid`);
+    }
+    if (Math.abs(Number.parseFloat(style.outlineOffset) - 4) > 0.01) {
+      fail("V4", `the outline offset is ${style.outlineOffset}, expected 4px`);
+    }
+    if (!forced) {
+      const ring = parseColor(style.outlineColor);
+      const accent = accentNear(active);
+      if (ring === null || accent === null || contrast(ring, accent) > 1.01) {
+        fail("V4", `the ring colour ${style.outlineColor} is not the accent colour`);
+      }
+      const behind = backgroundBehind(active);
+      if (ring !== null && behind !== null && contrast(ring, behind) < 3 - 0.01) {
+        fail("V4", `the ring has ${contrast(ring, behind).toFixed(2)}:1 against its background, expected 3:1`);
+      }
+    }
+  }
+  for (const ancestor of composedAncestors(active)) {
+    if (ancestor === document.documentElement || ancestor === document.body) {
+      continue;
+    }
+    const cs = getComputedStyle(ancestor);
+    if (cs.overflowX === "visible" && cs.overflowY === "visible") {
+      continue;
+    }
+    const box = ancestor.getBoundingClientRect();
+    if (
+      rect.top - RING < box.top - 0.5 ||
+      rect.left - RING < box.left - 0.5 ||
+      rect.bottom + RING > box.bottom + 0.5 ||
+      rect.right + RING > box.right + 0.5
+    ) {
+      fail("V4", `${describe(ancestor)} clips the ring box`);
+    }
+  }
+
+  // V5 stable: once it got the focus, the element's top edge moves by at most 1 px,
+  // and nothing in the Settings area is animating.
+  const descriptor = describeActive(active);
+  const first = frames.findIndex((f) => f.active === descriptor);
+  if (first < 0) {
+    fail("V5", "the focused control was never recorded in a frame");
+  } else {
+    const moved = frames
+      .slice(first)
+      .filter((f) => f.top !== null && Math.abs(f.top - rect.top) > 1);
+    if (moved.length > 0) {
+      fail("V5", `the focused control moved ${Math.abs((moved[0].top ?? 0) - rect.top).toFixed(1)} px after it got the focus`);
+    }
+  }
+  for (const el of allElements()) {
+    if (!insideSettingsArea(el) || typeof el.getAnimations !== "function") {
+      continue;
+    }
+    const running = el.getAnimations().filter((a) => a.playState === "running");
+    if (running.length > 0) {
+      fail("V5", `${describe(el)} has ${running.length} running animation(s)`);
+      break;
+    }
+  }
+  return reasons;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 23 plan 02 (D-14, D-19): the read-only grid-meter line of the Phase power
+// card, V8 to V11. No UI-SPEC exists for this phase: the plan's matrix binds.
+// ---------------------------------------------------------------------------
+
+/** One look at the grid-meter line: whether the card shows its populated form,
+ *  whether the line is there, its text and its box (top relative to the card's
+ *  `.list-notes` block, left and width relative to the card). */
+export interface GridLineSample {
+  ready: boolean;
+  present: boolean;
+  text: string;
+  top: number;
+  left: number;
+  width: number;
+  height: number;
+}
+
+/** A sample taken at a named moment of a scenario (before the steps, after a
+ *  press, at the end). */
+export interface GridLineMark {
+  when: string;
+  sample: GridLineSample;
+}
+
+/** The text every grid-meter line starts with, in the page language. */
+function gridLinePrefix(lang: Lang): string {
+  return t(lang, "settings.phases.grid_sensors", { sensors: "" }).trim();
+}
+
+/** The Phase power card's shadow root, or null while it is not on the page. */
+function phasesCardRoot(): ShadowRoot | null {
+  return hostOf("PG-SETTINGS-PHASES-CARD")?.shadowRoot ?? null;
+}
+
+/** The sample `main.ts` takes at every animation frame and at each mark. */
+export function sampleGridLine(): GridLineSample {
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const none: GridLineSample = {
+    ready: false,
+    present: false,
+    text: "",
+    top: 0,
+    left: 0,
+    width: 0,
+    height: 0,
+  };
+  const root = phasesCardRoot();
+  const notes = root?.querySelector(".list-notes") as HTMLElement | null | undefined;
+  if (!root || !notes) {
+    return none;
+  }
+  const line = notes.lastElementChild as HTMLElement | null;
+  const text = line?.textContent?.trim() ?? "";
+  if (line === null || line.tagName !== "P" || !text.startsWith(gridLinePrefix(lang))) {
+    return { ...none, ready: true };
+  }
+  const card = (root.querySelector(".card") as HTMLElement | null) ?? notes;
+  const box = line.getBoundingClientRect();
+  return {
+    ready: true,
+    present: true,
+    text,
+    top: box.top - notes.getBoundingClientRect().top,
+    left: box.left - card.getBoundingClientRect().left,
+    width: box.width,
+    height: box.height,
+  };
+}
+
+/** V11, the series half: the line is there from the first sample in which the card
+ *  is populated (it does not appear late and does not vanish), and its box at every
+ *  mark equals the box before the steps (a save and a re-read do not move it). The
+ *  samples are one per animation frame plus one every 8 ms; the marks count as
+ *  samples of a populated card too. Pure: it reads only the samples. */
+export function gridLineSeriesReasons(
+  frames: GridLineSample[],
+  marks: GridLineMark[],
+): string[] {
+  const reasons: string[] = [];
+  const first = frames.findIndex((frame) => frame.ready);
+  if (first === -1 && !marks.some((mark) => mark.sample.ready)) {
+    reasons.push(`V11 stable: the card never showed its populated form in ${frames.length} samples`);
+  } else if (first !== -1) {
+    const populated = frames.slice(first);
+    const missing = populated.filter((frame) => !frame.present).length;
+    if (missing > 0) {
+      reasons.push(
+        `V11 stable: the line was missing in ${missing} of ${populated.length} frames from the first populated one`,
+      );
+    }
+  }
+  const [reference, ...later] = marks;
+  if (reference !== undefined) {
+    for (const mark of later) {
+      for (const field of ["top", "left", "width", "height"] as const) {
+        const moved = Math.abs(mark.sample[field] - reference.sample[field]);
+        if (moved > 0.5) {
+          reasons.push(
+            `V11 stable: the line's ${field} went from ${reference.sample[field].toFixed(1)} to ${mark.sample[field].toFixed(1)} px at "${mark.when}"`,
+          );
+        }
+      }
+      if (!mark.sample.present) {
+        reasons.push(`V11 stable: the line was gone at "${mark.when}"`);
+      }
+    }
+  }
+  return reasons;
+}
+
+/** V8 to V11 for the grid-meter line. Returns [] where the Phase power card does
+ *  not show its populated form (loading, error, not loaded). */
+export function gridSensorLineReasons(): string[] {
+  const state = auditState();
+  const name = state?.scenario ?? "";
+  const host = hostOf("PG-SETTINGS-PHASES-CARD");
+  const root = host?.shadowRoot ?? null;
+  const notes = root?.querySelector(".list-notes") as HTMLElement | null | undefined;
+  if (!host || !root || !notes) {
+    return [];
+  }
+  const lang: Lang = document.documentElement.lang === "de" ? "de" : "en";
+  const reasons: string[] = [];
+  const fail = (code: string, text: string): void => {
+    reasons.push(`grid line ${code}: ${name}: ${text}`);
+  };
+
+  // V8 look: the last element of .list-notes, set exactly like the list hint above it.
+  const hint = notes.firstElementChild as HTMLElement | null;
+  const line = notes.lastElementChild as HTMLElement | null;
+  const prefix = gridLinePrefix(lang);
+  if (line === null || hint === null || line === hint || !nodeText(line).trim().startsWith(prefix)) {
+    fail("V8", `the last element of .list-notes is not the grid-meter line ("${nodeText(line ?? notes).slice(0, 50)}")`);
+    return reasons;
+  }
+  if (line.tagName !== "P" || !line.classList.contains("field-hint") || !line.classList.contains("pg-label")) {
+    fail("V8", `the line is <${line.tagName.toLowerCase()} class="${line.className}">, expected <p class="field-hint pg-label">`);
+  }
+  const hintStyle = getComputedStyle(hint);
+  const lineStyle = getComputedStyle(line);
+  for (const property of ["color", "fontSize", "fontWeight", "lineHeight", "fontFamily"] as const) {
+    if (lineStyle[property] !== hintStyle[property]) {
+      fail("V8", `${property} is ${lineStyle[property]}, the list hint has ${hintStyle[property]}`);
+    }
+  }
+  const fg = parseColor(lineStyle.color);
+  const bg = effectiveBg(line);
+  if (fg && bg) {
+    const ratio = contrast(fg, bg);
+    if (ratio < MIN_TEXT - 0.01) {
+      fail("V8", `contrast ${ratio.toFixed(2)} < ${MIN_TEXT}`);
+    }
+  }
+
+  // V9 wrapping: inside the card, nothing clipped, nothing wider than the card.
+  const cardEl = root.querySelector(".card") as HTMLElement | null;
+  const box = line.getBoundingClientRect();
+  if (lineStyle.overflowWrap !== "anywhere") {
+    fail("V9", `overflow-wrap is ${lineStyle.overflowWrap}, expected anywhere`);
+  }
+  if (line.scrollWidth > line.clientWidth + 1) {
+    fail("V9", `the line clips: scrollWidth ${line.scrollWidth} > clientWidth ${line.clientWidth}`);
+  }
+  if (cardEl !== null) {
+    const card = cardEl.getBoundingClientRect();
+    if (box.right > card.right + 0.5 || box.left < card.left - 0.5 || box.bottom > card.bottom + 0.5) {
+      fail("V9", `the line (${box.left.toFixed(0)}..${box.right.toFixed(0)}) leaves the card (${card.left.toFixed(0)}..${card.right.toFixed(0)})`);
+    }
+    const expected = window.innerWidth === 320 ? 288 : window.innerWidth === 360 ? 328 : null;
+    if (expected !== null && card.width > expected + 0.5) {
+      fail("V9", `the card is ${card.width.toFixed(1)} px wide at ${window.innerWidth} px, expected at most ${expected}`);
+    }
+  }
+  if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+    fail("V9", `sideways scroll: ${document.documentElement.scrollWidth} > ${window.innerWidth}`);
+  }
+
+  // V10 no control: the line is plain text, and every control of the card is at least 44 px.
+  if (line.children.length > 0 || line.querySelector("a,button,input,select,textarea,[tabindex]") !== null) {
+    fail("V10", "the line holds an element; it must be a text binding only");
+  }
+  for (const el of allElements()) {
+    if (!isInteractive(el) || !isVisible(el) || (el !== host && !composedAncestors(el).includes(host))) {
+      continue;
+    }
+    const rect = el.getBoundingClientRect();
+    const smaller = Math.min(rect.width, rect.height);
+    if (smaller > 0 && smaller < MIN_TARGET - 0.5) {
+      fail("V10", `control under 44 px: ${describe(el)} ${rect.width.toFixed(0)}x${rect.height.toFixed(0)}`);
+    }
+  }
+
+  // V11 stable (the series half runs for the scenarios that record it).
+  if (state?.lineFrames !== undefined) {
+    for (const reason of gridLineSeriesReasons(state.lineFrames, state.lineMarks ?? [])) {
+      fail("V11", reason);
+    }
+    for (const el of allElements()) {
+      if (el !== host && !composedAncestors(el).includes(host)) {
+        continue;
+      }
+      const running = el.getAnimations().filter((animation) => animation.playState === "running");
+      if (running.length > 0) {
+        fail("V11", `a running animation on ${describe(el)}`);
+      }
+    }
+  }
+  return reasons;
+}
+
 export function rowCheckReasons(surface: string): string[] {
   const reasons: string[] = [];
   reasons.push(...chartContrastReasons());
   reasons.push(...flashReasons());
   if (surface === "heatmap") {
     reasons.push(...heatmapReasons());
+  }
+  if (surface === "settings-devices") {
+    // Phase 23 plan 02 (D-14, D-19): the read-only grid-meter line, V8 to V11.
+    reasons.push(...gridSensorLineReasons());
+  }
+  if (surface === "deep-link") {
+    // Phase 23 (D-09, D-19): a linked card with the focus on it. The shared layout
+    // reasons run too (V6); the save and consent steps of `settingsBehaviourReasons`
+    // are not part of this surface.
+    reasons.push(...phoneLayoutReasons());
+    reasons.push(...tabStripReasons());
+    reasons.push(...settingsSurfaceReasons());
+    reasons.push(...deepLinkReasons());
   }
   if (
     surface === "capture" ||
@@ -3031,7 +4650,10 @@ export function rowCheckReasons(surface: string): string[] {
     surface === "traces" ||
     surface === "share" ||
     surface === "training" ||
-    surface === "resembles"
+    surface === "resembles" ||
+    surface === "settings" ||
+    surface === "settings-devices" ||
+    surface === "versions"
   ) {
     reasons.push(...phoneLayoutReasons());
   }
@@ -3042,9 +4664,23 @@ export function rowCheckReasons(surface: string): string[] {
     surface === "traces" ||
     surface === "share" ||
     surface === "training" ||
-    surface === "resembles"
+    surface === "resembles" ||
+    surface === "settings" ||
+    surface === "settings-devices" ||
+    surface === "versions"
   ) {
     reasons.push(...tabStripReasons());
+  }
+  if (
+    surface === "settings" ||
+    surface === "settings-devices" ||
+    surface === "versions"
+  ) {
+    reasons.push(...settingsSurfaceReasons());
+    reasons.push(...settingsBehaviourReasons());
+  }
+  if (surface === "versions") {
+    reasons.push(...versionsSurfaceReasons());
   }
   if (surface === "training") {
     reasons.push(...trainingSurfaceReasons());

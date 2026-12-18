@@ -26,12 +26,14 @@ import {
   type DeviceProposal,
   type DeviceRow,
   type DeviceValidation,
+  type DeviceVersion,
   type Evidence,
   type MergeUndo,
   type PendingMerge,
 } from "../lib/api.ts";
 import "./pg-backfill-card.ts";
 import "./pg-chip.ts";
+import "./pg-device-versions-card.ts";
 import "./pg-drift.ts";
 import "./pg-evidence.ts";
 import "./pg-merge-applied-card.ts";
@@ -39,6 +41,7 @@ import "./pg-merge-pending-card.ts";
 import "./pg-proposal-card.ts";
 import type { ProposalPending } from "./pg-proposal-card.ts";
 import "./pg-traces.ts";
+import type { PgDeviceVersionsCard } from "./pg-device-versions-card.ts";
 import type { PgEvidence } from "./pg-evidence.ts";
 import type { PgTraces } from "./pg-traces.ts";
 
@@ -70,6 +73,13 @@ export class PgDeviceDetail extends LitElement {
     backfillState: { attribute: false },
     // "cancel" while a back-fill cancel is in flight (D-08).
     backfillPending: { type: String },
+    // Every stored parameter version, newest first (S79, D-22), read `?? []`.
+    versions: { attribute: false },
+    // The active version number (the row the card marks Active), or null.
+    activeV: { attribute: false },
+    // The token of the device's current name (D-27), or null; the Rename… header
+    // action is disabled while it is absent (a device without a config subentry).
+    nameExpect: { attribute: false },
   };
 
   declare lang: Lang;
@@ -91,6 +101,9 @@ export class PgDeviceDetail extends LitElement {
   declare backfill: DeviceBackfill | null;
   declare backfillState: BackfillState | null;
   declare backfillPending: string | null;
+  declare versions: DeviceVersion[] | null;
+  declare activeV: number | null;
+  declare nameExpect: string | null;
 
   static styles = [
     tokens,
@@ -236,6 +249,13 @@ export class PgDeviceDetail extends LitElement {
     );
   }
 
+  /** Tell the panel to open the S80 device rename dialog for this device (D-27). */
+  private _emitRenameOpen(): void {
+    this.dispatchEvent(
+      new CustomEvent("pg-device-rename-open", { bubbles: true, composed: true }),
+    );
+  }
+
   private _chips(lang: Lang) {
     const out = [html`<pg-chip .label=${t(lang, validationChip(this.device))}></pg-chip>`];
     if (this.device.drift) {
@@ -289,6 +309,13 @@ export class PgDeviceDetail extends LitElement {
             .label=${t(lang, "bkf.open")}
             .disabled=${this.disabled || this.offline}
             @click=${() => this._emitBackfillOpen()}
+          ></pg-button>
+          <pg-button
+            data-action="rename-device"
+            variant="outlined"
+            .label=${t(lang, "dev.rename.open")}
+            .disabled=${this.disabled || this.offline || !this.nameExpect}
+            @click=${() => this._emitRenameOpen()}
           ></pg-button>
         </div>
       </section>
@@ -406,6 +433,24 @@ export class PgDeviceDetail extends LitElement {
     (inner as HTMLElement | null)?.focus();
   }
 
+  /** Move focus to the Versions card heading (S79: a rollback succeeded and the
+   *  pressed row's meaning changed, so the focus returns to the card heading). */
+  focusVersionsHeading(): void {
+    const card = this.renderRoot.querySelector(
+      "pg-device-versions-card",
+    ) as PgDeviceVersionsCard | null;
+    card?.focusHeading();
+  }
+
+  /** Move focus to the `Rename…` header button (S80: a rename succeeded). */
+  focusRenameOpen(): void {
+    const host = this.renderRoot.querySelector(
+      'pg-button[data-action="rename-device"]',
+    ) as HTMLElement | null;
+    const button = host?.shadowRoot?.querySelector("button") ?? host;
+    (button as HTMLElement | null)?.focus();
+  }
+
   private _evidenceEl(): PgEvidence | null {
     return this.renderRoot.querySelector("pg-evidence");
   }
@@ -490,6 +535,14 @@ export class PgDeviceDetail extends LitElement {
         <section class="card">
           <pg-drift .lang=${lang} .tz=${this.tz} .drift=${this.drift}></pg-drift>
         </section>
+        <pg-device-versions-card
+          .lang=${lang}
+          .tz=${this.tz}
+          .versions=${this.versions ?? []}
+          .activeV=${this.activeV}
+          .disabled=${this.disabled}
+          .offline=${this.offline}
+        ></pg-device-versions-card>
         <section class="card">
           <pg-traces
             .lang=${lang}

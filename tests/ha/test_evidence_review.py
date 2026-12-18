@@ -1,12 +1,13 @@
 """Phase 7 tracer: a learning run's evidence reaches the candidate menu.
 
-EVID-01 (recent occurrences + summary) and EVID-04 (evidence as concise text
-in the options-flow Review) end to end, plus the pure formatter/engine
-boundary tests (D-03, D-06, D-08, D-09, D-11, D-19).
+EVID-01 (recent occurrences + summary) and EVID-04 (evidence in the panel's review
+read model) end to end, plus the pure payload/engine boundary tests (D-03, D-06,
+D-08, D-09, D-11, D-19).
 """
 
 import json
 import copy
+import itertools
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,11 +17,9 @@ import numpy as np
 import pytest
 
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 
 from custom_components.powerguesser import review_actions
-from custom_components.powerguesser.config_flow import _escape_markdown
 from custom_components.powerguesser.const import (
     BUFFER_DIR,
     DOMAIN,
@@ -28,6 +27,7 @@ from custom_components.powerguesser.const import (
     LEARNING_DIR,
 )
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
+from custom_components.powerguesser.panel_views import OCCURRENCES_SENT, evidence_payload
 from custom_components.powerguesser.engine.learning.evidence import (
     EVIDENCE_VERSION,
     MAX_OCCURRENCES,
@@ -36,13 +36,7 @@ from custom_components.powerguesser.engine.learning.evidence import (
     build_evidence,
 )
 from custom_components.powerguesser.review_actions import (
-    EVIDENCE_FAILED_TEXT,
-    EVIDENCE_PENDING_TEXT,
     evidence_state,
-    evidence_text,
-    format_duration,
-    format_energy_wh,
-    format_gap,
     overlay_captured,
     pick_weekdays,
     rhythm_view,
@@ -51,7 +45,6 @@ from custom_components.powerguesser.review_actions import (
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -64,6 +57,7 @@ from tests.conftest import (
 from tests.fixtures.learning.synth import SynthSpec
 
 _DAY_MS = 86_400_000
+_IDS = itertools.count(1)
 _BASE_MS = 1_700_000_000_000
 
 
@@ -223,16 +217,6 @@ def _build(
     return result["sig"]
 
 
-def _assert_no_accuracy(block: str) -> None:
-    """No percentage and no accuracy wording outside the fixed header (D-05)."""
-    assert "%" not in block
-    for line in block.split("\n"):
-        if line == "**Evidence** (heuristics, not accuracy)":
-            continue
-        assert "accura" not in line.lower(), line
-
-
-
 # ---------------------------------------------------------------------------
 # Tracer: engine -> compile_score -> candidates Store -> candidate menu
 # ---------------------------------------------------------------------------
@@ -244,8 +228,9 @@ async def test_tracer_run_evidence_reaches_candidate_menu(
     std_prefs: dict,
     aioclient_mock: object,
     inprocess_worker: None,
+    hass_ws_client: Any,
 ) -> None:
-    """A real run stores evidence and the candidate menu renders it in local time."""
+    """A real run stores evidence and the panel's candidate read model carries it."""
     await hass.config.async_set_time_zone("Europe/Berlin")
     energy_manager.data = std_prefs
     _set_std_powers(hass)
@@ -281,26 +266,16 @@ async def test_tracer_run_evidence_reaches_candidate_menu(
 
     target = next(c for c in candidates if c["evidence"]["n_runs"] >= 1)
 
-    review = await async_open_options_step(hass, entry, "review")
-    assert review["type"] is FlowResultType.FORM
-    cand_menu = await hass.config_entries.options.async_configure(
-        review["flow_id"], {"candidate": target["signature_id"]}
-    )
-    assert cand_menu["type"] is FlowResultType.MENU
-    assert cand_menu["step_id"] == "candidate"
-
-    placeholders = cand_menu["description_placeholders"]
-    block = placeholders["evidence"]
-    lines = block.split("\n")
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert "times in Europe/Berlin" in block
-    assert "Recent runs, newest first:" in block
-    assert any(line.startswith("- ") for line in lines)
-    assert len([line for line in lines if line.strip()]) <= 12
-    assert lines[1] == ""
-    assert placeholders["candidate"] == _escape_markdown(
-        supervisor.candidate_label(target)
-    )
+    ws = await hass_ws_client(hass)
+    answer = await _candidate_answer(ws, target["signature_id"])
+    shown = answer["evidence"]
+    data = shown["data"]
+    assert shown["state"] == "ready"
+    starts = [occ["start_ms"] for occ in data["occurrences"]]
+    assert starts == sorted(starts, reverse=True)
+    assert data["occurrences"]
+    assert len(data["occurrences"]) <= OCCURRENCES_SENT
+    assert answer["candidate"]["name"] == supervisor._display_name(target)
 
 
 # ---------------------------------------------------------------------------
@@ -308,102 +283,29 @@ async def test_tracer_run_evidence_reaches_candidate_menu(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("n_runs", [0, 5, 6])
-def test_sections_are_blank_line_separated(n_runs: int) -> None:
-    """Every section is its own paragraph; only bullets may be adjacent."""
-    full = _ready(
-        n_runs,
-        rhythm=_rhythm() if n_runs >= MIN_RHYTHM_RUNS else None,
-        profile=_profile() if n_runs else None,
-        hints=["few_runs"] if n_runs < 10 else [],
-    )
-    # The 30-run block (the 12-line cap) has the same structure.
-    big = _ready(
-        30, rhythm=_rhythm(), profile=_profile(), hints=["short_coverage"]
-    )
-    for ev in (_evidence(n_runs), full, big):
-        lines = evidence_text(ev, "ready").split("\n")
-        for prev, cur in zip(lines, lines[1:]):
-            if prev.strip() and cur.strip():
-                assert prev.startswith("- ") and cur.startswith("- "), (prev, cur)
-        for marker in ("Rhythm:", "Profile:", "Hints (heuristic):"):
-            idx = next(i for i, line in enumerate(lines) if line.startswith(marker))
-            assert lines[idx - 1] == "", (marker, lines)
-
-    # The "none" block (a device without an active artefact) is separated too.
-    none_lines = evidence_text(None, "none").split("\n")
-    for prev, cur in zip(none_lines, none_lines[1:]):
-        if prev.strip() and cur.strip():
-            assert prev.startswith("- ") and cur.startswith("- "), (prev, cur)
-
-    lines = evidence_text(_evidence(n_runs), "ready").split("\n")
-    assert lines[0] == "**Evidence** (heuristics, not accuracy)"
-    assert lines[1] == ""
-    assert lines[3] == ""  # the line after the summary line (index 2)
-
-
-def test_occurrence_list_boundaries() -> None:
-    """5 runs: 5 bullets, no more-line; 6: newest 5 + more; 0: none; capped: true total."""
-    five = evidence_text(_evidence(5), "ready").split("\n")
-    assert len([ln for ln in five if ln.startswith("- ")]) == 5
-    assert not any("…and" in ln for ln in five)
-
-    six = evidence_text(_evidence(6), "ready").split("\n")
-    bullets = [ln for ln in six if ln.startswith("- ") and "…and" not in ln]
-    assert len(bullets) == 5
-    assert "- …and 1 more" in six
-
-    zero = evidence_text(_evidence(0), "ready").split("\n")
-    assert "Recent runs: none" in zero
-    assert zero[2].startswith("0 runs")
-
-    # The stored occurrence list is capped at MAX_OCCURRENCES (25); the tail must
-    # count the true total (n_runs), not len(occurrences) (which would read 20).
-    capped = evidence_text(_evidence(30), "ready").split("\n")
-    assert len([ln for ln in capped if ln.startswith("- ") and "…and" not in ln]) == 5
-    assert "- …and 25 more" in capped
-
-
 def test_overlay_on_zero_run_evidence_lists_the_captures() -> None:
-    """A capture-only group (zero detected runs) lists its captures, not "none"."""
+    """A capture-only group (zero detected runs) keeps its captures as occurrences (EVID-05)."""
     ev = _evidence(0)
-    assert "Recent runs: none" in evidence_text(ev, "ready")
+    assert ev["occurrences"] == []
 
     out = overlay_captured(ev, [_run(_BASE_MS)], 30_000)
     assert out["n_runs"] == 0
+    assert out["n_captured"] == 1
     assert out["n_captured_unmatched"] == 1
-    block = evidence_text(out, "ready")
-    assert "Recent runs: none" not in block
-    assert "Recent runs, newest first:" in block
-    assert "0 runs, 1 captured" in block
-    assert len(_bullets(block)) == 1
+    assert len(out["occurrences"]) == 1
+    assert out["occurrences"][0]["captured"] is True
+    assert out["occurrences"][0]["detected"] is False
+    data = evidence_payload(out, "ready")["data"]
+    assert data["n_total"] == 1
+    assert len(data["occurrences"]) == 1
 
 
-def test_energy_and_duration_formatting() -> None:
-    """The formatting contract: rounded Wh/kWh, minute durations, n/a for None."""
-    assert format_energy_wh(999.4) == "999 Wh"
-    assert format_energy_wh(999.6) == "1.00 kWh"
-    assert format_energy_wh(None) == "n/a"
-    assert format_duration(59) == "<1 min"
-    assert format_duration(90) == "2 min"
-    assert format_duration(3720) == "1 h 2 min"
-    assert format_duration(None) == "n/a"
-
-
-def test_bullet_missing_step_reads_bare_n_a() -> None:
-    """A missing step_w (e.g. NaN rise_w) prints "step n/a", not "step +n/a W"."""
+def test_missing_step_stays_null_in_the_payload() -> None:
+    """A missing step_w (e.g. NaN rise_w) reaches the panel as null, never as a coerced 0."""
     ev = _evidence(1)
     ev["occurrences"][0]["step_w"] = None
-    block = evidence_text(ev, "ready")
-    assert "step n/a," in block
-    assert "+n/a" not in block
-
-
-def test_candidate_without_evidence_shows_pending_text() -> None:
-    """A candidate with no evidence yet shows the D-12 pending text."""
-    assert evidence_text(None, "pending") == EVIDENCE_PENDING_TEXT
-    assert evidence_text({}, "pending") == EVIDENCE_PENDING_TEXT
-    assert evidence_text(None, "failed") == EVIDENCE_FAILED_TEXT
+    row = evidence_payload(ev, "ready")["data"]["occurrences"][0]
+    assert row["step_w"] is None
 
 
 def test_build_evidence_caps_stored_occurrences() -> None:
@@ -540,46 +442,50 @@ def test_heat_excludes_captured_unmatched_run() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_rhythm_line_present_and_suppressed() -> None:
-    """A build_evidence result with 5+ runs renders the rhythm line; 4 runs the short form."""
+def test_rhythm_present_at_five_runs_and_absent_below() -> None:
+    """A build_evidence result with 5+ runs carries a rhythm; 4 runs carry none."""
     five = _build(5, minute_of_day=400)
     assert five["rhythm"] is not None
-    block = evidence_text(five, "ready")
-    assert "Rhythm: about " in block
-    assert "runs per day (" in block
-    assert "per week)" in block
-    assert f"(from 5 runs over {five['window']['observed_days']} observed days)" in block
+    data = evidence_payload(five, "ready")["data"]
+    assert data["rhythm"] is not None
+    assert data["rhythm_min_runs"] == MIN_RHYTHM_RUNS == 5
+    assert data["n_runs"] == 5
+    assert data["window"]["observed_days"] == five["window"]["observed_days"]
 
     four = _build(4, minute_of_day=400)
     assert four["rhythm"] is None
-    assert "Rhythm: too few runs yet (4 of 5 needed)" in evidence_text(four, "ready")
+    short = evidence_payload(four, "ready")["data"]
+    assert short["rhythm"] is None
+    assert short["n_runs"] == 4
 
 
 def test_rhythm_time_window_and_no_fixed_time() -> None:
-    """A concentrated time of day renders mostly HH:MM-HH:MM (wrapping); a spread one does not."""
+    """A concentrated time of day is a (from, to) window, wrapping kept; a spread one has none."""
     fixed = _build(6, minute_of_day=400)
     assert fixed["rhythm"]["tod"]["concentration"] >= TOD_MIN_CONCENTRATION
     tod = fixed["rhythm"]["tod"]
-    lo = f"{tod['lo_min'] // 60:02d}:{tod['lo_min'] % 60:02d}"
-    hi = f"{tod['hi_min'] // 60:02d}:{tod['hi_min'] % 60:02d}"
-    assert f"mostly {lo}-{hi}" in evidence_text(fixed, "ready")
+    assert rhythm_view(fixed["rhythm"])["tod"] == {
+        "from_min": tod["lo_min"],
+        "to_min": tod["hi_min"],
+    }
 
     wrapped = _build(6, minutes=[1430, 1430, 1430, 10, 10, 10])
     assert wrapped["rhythm"]["tod"]["lo_min"] > wrapped["rhythm"]["tod"]["hi_min"]
-    assert "mostly 23:50-00:10" in evidence_text(wrapped, "ready")
+    # 23:50 to 00:10
+    assert rhythm_view(wrapped["rhythm"])["tod"] == {"from_min": 1430, "to_min": 10}
 
     spread = _build(6, minutes=[180, 900, 180, 900, 180, 900])
     assert spread["rhythm"]["tod"]["concentration"] < TOD_MIN_CONCENTRATION
-    assert "no fixed time of day" in evidence_text(spread, "ready")
+    assert rhythm_view(spread["rhythm"])["tod"] is None
 
 
 def test_rhythm_weekday_pattern() -> None:
-    """A dominant weekday renders 'most often' with the picked abbreviations; a flat week does not."""
-    dominant = _rhythm(dow_counts=[0, 0, 0, 0, 5, 0, 0])
-    assert "most often Fri" in evidence_text(_ready(5, rhythm=dominant), "ready")
+    """A dominant weekday is picked by index (4 = Friday); a flat week picks none."""
+    dominant = rhythm_view(_rhythm(dow_counts=[0, 0, 0, 0, 5, 0, 0]))
+    assert dominant["weekdays"] == [4]
 
-    flat = _rhythm(dow_counts=[3, 3, 3, 3, 3, 3, 3])
-    assert "spread over the week" in evidence_text(_ready(5, rhythm=flat), "ready")
+    flat = rhythm_view(_rhythm(dow_counts=[3, 3, 3, 3, 3, 3, 3]))
+    assert flat["weekdays"] == []
 
 
 def test_rhythm_pick_weekdays() -> None:
@@ -633,66 +539,33 @@ def test_rhythm_view_keys() -> None:
     assert spread == {"runs_per_day": None, "runs_per_week": None, "tod": None, "weekdays": [], "gap_median_s": None}
 
 
-def test_profile_line_never_zero() -> None:
-    """A missing value prints n/a (never 0); the line is always present."""
-    full = evidence_text(_ready(5, profile=_profile()), "ready")
-    assert (
-        "Profile: step ~2150 W, ~11 min, ~390 Wh per run, ~780 Wh per day, phase L2"
-        in full
-    )
+def test_missing_profile_values_stay_null_in_the_payload() -> None:
+    """A missing profile value reaches the panel as null (never 0); the profile itself may be null."""
+    full = evidence_payload(_ready(5, profile=_profile()), "ready")["data"]["profile"]
+    assert full["step_w"]["p50"] == 2150.0
+    assert full["dur_s"]["p50"] == 660.0
+    assert full["wh_per_run"] == 390.0
+    assert full["wh_per_day"] == 780.0
+    assert full["phase"] == "l2"
 
-    missing = evidence_text(_ready(0, profile=None), "ready")
-    assert (
-        "Profile: step n/a, n/a, n/a per run, n/a per day, phase n/a" in missing
-    )
-    assert "step ~0" not in missing
+    missing = evidence_payload(_ready(0, profile=None), "ready")["data"]
+    assert missing["profile"] is None
 
-    no_phase = evidence_text(_ready(5, profile=_profile(phase=None)), "ready")
-    assert "phase n/a" in no_phase
+    no_phase = evidence_payload(_ready(5, profile=_profile(phase=None)), "ready")["data"]["profile"]
+    assert no_phase["phase"] is None
+    assert no_phase["phase_available"] is False
 
-
-def test_hints_line_wording() -> None:
-    """Each hint code maps to its phrase; an empty list says none triggered."""
-    block = evidence_text(
-        _ready(4, hints=["few_runs", "wide_step_spread", "short_coverage"]), "ready"
-    )
-    assert (
-        "Hints (heuristic): few runs (4); step size varies widely; "
-        "short coverage (20 observed days)" in block
-    )
-
-    assert (
-        "Hints (heuristic): none triggered"
-        in evidence_text(_ready(20, hints=[]), "ready")
-    )
-
-
-def test_no_accuracy_wording_or_percent() -> None:
-    """No percentage and no accuracy wording except the fixed header (D-05)."""
-    ready = _ready(
-        30, rhythm=_rhythm(), profile=_profile(), hints=["short_coverage"]
-    )
-    for block in (
-        evidence_text(ready, "ready"),
-        evidence_text(None, "pending"),
-        evidence_text(None, "failed"),
-        evidence_text(None, "none"),
-    ):
-        _assert_no_accuracy(block)
-
-
-def test_block_line_cap() -> None:
-    """A 30-run evidence renders exactly 12 non-blank lines with the markup unescaped."""
-    block = evidence_text(
-        _ready(30, rhythm=_rhythm(), profile=_profile(), hints=["short_coverage"]),
+    gaps = evidence_payload(
+        _ready(
+            5,
+            profile=_profile(step_p50=None, dur_p50=None, wh_per_run=None, wh_per_day=None),
+        ),
         "ready",
-    )
-    non_blank = [line for line in block.splitlines() if line.strip()]
-    assert len(non_blank) == 12
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert any(line.startswith("- ") for line in block.split("\n"))
-    assert "\\*" not in block
-    assert "\\-" not in block
+    )["data"]["profile"]
+    assert gaps["step_w"] is None
+    assert gaps["dur_s"] is None
+    assert gaps["wh_per_run"] is None
+    assert gaps["wh_per_day"] is None
 
 
 def test_evidence_state_transitions() -> None:
@@ -707,31 +580,14 @@ def test_evidence_state_transitions() -> None:
     assert evidence_state(_evidence(5), EVIDENCE_MAX_FAILURES) == "ready"
 
 
-@pytest.mark.parametrize(
-    ("seconds", "expected"),
-    [
-        (None, "n/a"),
-        (600.0, "10 min"),
-        (3000.0, "50 min"),
-        (3900.0, "1 h"),
-        (7200.0, "2 h"),
-        (86400.0, "24 h"),
-        (172800.0, "2 d 0 h"),
-        (180000.0, "2 d 2 h"),
-    ],
-)
-def test_format_gap(seconds: float | None, expected: str) -> None:
-    """Gaps render as minutes, hours or days+hours."""
-    assert format_gap(seconds) == expected
-
-
 async def test_review_states(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """No evidence -> pending, the cap -> failed, evidence -> the block (D-12)."""
+    """No evidence -> pending, the cap -> failed, evidence -> ready (D-12)."""
     energy_manager.data = std_prefs
     _set_std_powers(hass)
     seed_candidates(
@@ -739,57 +595,29 @@ async def test_review_states(
     )
     entry = await async_setup_via_flow(hass)
     supervisor = entry.runtime_data.learning
+    ws = await hass_ws_client(hass)
 
     def _set_failures(value: int) -> None:
         data = dict(supervisor.coordinator.data or {})
         data["evidence_failures"] = value
         supervisor.coordinator.async_set_updated_data(data)
 
-    async def _evidence_placeholder() -> str:
-        review = await async_open_options_step(hass, entry, "review")
-        assert review["type"] is FlowResultType.FORM
-        menu = await hass.config_entries.options.async_configure(
-            review["flow_id"], {"candidate": "sig-kettle"}
-        )
-        assert menu["type"] is FlowResultType.MENU
-        assert menu["step_id"] == "candidate"
-        return menu["description_placeholders"]["evidence"]
+    async def _evidence_state() -> str:
+        return (await _candidate_evidence(ws, "sig-kettle"))["state"]
 
     _set_failures(0)
-    assert await _evidence_placeholder() == EVIDENCE_PENDING_TEXT
+    assert await _evidence_state() == "pending"
 
     _set_failures(EVIDENCE_MAX_FAILURES)
-    assert await _evidence_placeholder() == EVIDENCE_FAILED_TEXT
+    assert await _evidence_state() == "failed"
 
     cand = next(
         c for c in supervisor.candidates if c["signature_id"] == "sig-kettle"
     )
     cand["evidence"] = _evidence(5)
     _set_failures(0)
-    block = await _evidence_placeholder()
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert "5 runs" in block
-
-
-async def test_evidence_times_in_berlin(hass: HomeAssistant) -> None:
-    """Occurrence times render in the HA time zone (Europe/Berlin, D-03)."""
-    await hass.config.async_set_time_zone("Europe/Berlin")
-    start_ms = int(
-        datetime(2026, 11, 1, 5, 52, tzinfo=timezone.utc).timestamp() * 1000
-    )
-    ev = _evidence(1)
-    ev["occurrences"] = [
-        {
-            "start_ms": start_ms,
-            "dur_s": 660.0,
-            "step_w": 2150.0,
-            "energy_wh": 390.0,
-            "phase": "l2",
-        }
-    ]
-    block = evidence_text(ev, "ready")
-    assert "times in Europe/Berlin" in block
-    assert "06:52" in block
+    assert await _evidence_state() == "ready"
+    assert (await _candidate_evidence(ws, "sig-kettle"))["data"]["n_runs"] == 5
 
 
 # ---------------------------------------------------------------------------
@@ -820,30 +648,29 @@ def _set_failures(supervisor: Any, value: int) -> None:
     supervisor.coordinator.async_set_updated_data(data)
 
 
-async def _open_candidate_menu(
-    hass: HomeAssistant, entry: Any, cand_id: str
-) -> dict[str, Any]:
-    review = await async_open_options_step(hass, entry, "review")
-    assert review["type"] is FlowResultType.FORM
-    menu = await hass.config_entries.options.async_configure(
-        review["flow_id"], {"candidate": cand_id}
-    )
-    assert menu["type"] is FlowResultType.MENU
-    assert menu["step_id"] == "candidate"
-    return menu
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    await ws.send_json({"id": next(_IDS), **message})
+    return await ws.receive_json()
 
 
-async def _open_device_menu(
-    hass: HomeAssistant, entry: Any, dev_uuid: str
-) -> dict[str, Any]:
-    review = await async_open_options_step(hass, entry, "review")
-    assert review["type"] is FlowResultType.FORM
-    menu = await hass.config_entries.options.async_configure(
-        review["flow_id"], {"candidate": f"device_{dev_uuid}"}
+async def _candidate_answer(ws: Any, cand_id: str) -> dict[str, Any]:
+    """The panel's ``powerguesser/review/candidate`` result: the row and its evidence."""
+    answer = await _send(
+        ws, {"type": "powerguesser/review/candidate", "signature_id": cand_id}
     )
-    assert menu["type"] is FlowResultType.MENU
-    assert menu["step_id"] == "device"
-    return menu
+    assert answer["success"], answer
+    return answer["result"]
+
+
+async def _candidate_evidence(ws: Any, cand_id: str) -> dict[str, Any]:
+    return (await _candidate_answer(ws, cand_id))["evidence"]
+
+
+async def _device_evidence(ws: Any, dev_uuid: str) -> dict[str, Any]:
+    """The evidence block of the panel's ``powerguesser/devices/detail``."""
+    answer = await _send(ws, {"type": "powerguesser/devices/detail", "uuid": dev_uuid})
+    assert answer["success"], answer
+    return answer["result"]["evidence"]
 
 
 async def _confirmed_uuid(entry: Any, title: str) -> str:
@@ -854,12 +681,13 @@ async def _confirmed_uuid(entry: Any, title: str) -> str:
 @pytest.mark.evidence_enabled
 async def test_device_menu_shows_replayed_evidence(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
     inprocess_worker: Any,
 ) -> None:
-    """A confirmed device shows the stage's replay of its active artefact (D-07a)."""
+    """A confirmed device carries the stage's replay of its active artefact (D-07a)."""
     energy_manager.data = std_prefs
     _set_std_powers(hass)
     entry = await async_setup_via_flow(hass)
@@ -881,22 +709,21 @@ async def test_device_menu_shows_replayed_evidence(
     assert isinstance(evidence, dict)
     assert evidence["source"] == "refresh"
 
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    block = menu["description_placeholders"]["evidence"]
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    summary = block.split("\n")[2]
-    assert summary.startswith(str(evidence["n_runs"]))
-    assert "days observed" in block
-    lines = block.split("\n")
-    assert any(line.startswith("Rhythm:") for line in lines)
-    assert any(line.startswith("Profile:") for line in lines)
-    assert any(line.startswith("Hints (heuristic):") for line in lines)
-    assert EVIDENCE_PENDING_TEXT not in block
-    assert "Runs: n/a" not in block
+    ws = await hass_ws_client(hass)
+    shown = await _device_evidence(ws, dev_uuid)
+    assert shown["state"] == "ready"
+    assert shown["data"]["n_runs"] == evidence["n_runs"]
+    assert {"observed_days", "n_days"} <= set(shown["data"]["window"])
+    assert "rhythm" in shown["data"]
+    assert "profile" in shown["data"]
+    assert "hints" in shown["data"]
+    assert shown["state"] != "pending"
+    assert shown["data"] is not None
 
 
 async def test_device_menu_right_after_confirm_uses_candidate_evidence(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -911,20 +738,21 @@ async def test_device_menu_right_after_confirm_uses_candidate_evidence(
     await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
     dev_uuid = await _confirmed_uuid(entry, "Kettle")
 
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    block = menu["description_placeholders"]["evidence"]
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert "7 runs" in block
-    assert EVIDENCE_PENDING_TEXT not in block
+    ws = await hass_ws_client(hass)
+    shown = await _device_evidence(ws, dev_uuid)
+    assert shown["state"] == "ready"
+    assert shown["data"]["n_runs"] == 7
+    assert shown["state"] != "pending"
 
 
 async def test_device_pending_and_failed_states(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A device without evidence shows pending, then failed at the cap (D-12)."""
+    """A device without evidence reads pending, then failed at the cap (D-12)."""
     energy_manager.data = std_prefs
     _set_std_powers(hass)
     seed_candidates(
@@ -934,24 +762,26 @@ async def test_device_pending_and_failed_states(
     supervisor = entry.runtime_data.learning
     await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
     dev_uuid = await _confirmed_uuid(entry, "Kettle")
+    ws = await hass_ws_client(hass)
 
     _set_failures(supervisor, 0)
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert menu["description_placeholders"]["evidence"] == EVIDENCE_PENDING_TEXT
+    shown = await _device_evidence(ws, dev_uuid)
+    assert shown["state"] == "pending"
 
     _set_failures(supervisor, EVIDENCE_MAX_FAILURES)
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert menu["description_placeholders"]["evidence"] == EVIDENCE_FAILED_TEXT
+    shown = await _device_evidence(ws, dev_uuid)
+    assert shown["state"] == "failed"
 
 
 async def test_device_without_artefact_prints_na(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A device with no active artefact (nothing to replay) shows every value n/a."""
+    """A device with no active artefact (nothing to replay) reads state none with no data."""
     energy_manager.data = std_prefs
     _set_std_powers(hass)
     seed_candidates(
@@ -966,27 +796,20 @@ async def test_device_without_artefact_prints_na(
         lambda uuid: (None, 0),
     )
 
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    block = menu["description_placeholders"]["evidence"]
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert "Runs: n/a" in block
-    assert "Recent runs: n/a" in block
-    assert "Rhythm: n/a" in block
-    assert "Profile: step n/a, n/a, n/a per run, n/a per day, phase n/a" in block
-    assert "Hints (heuristic): n/a" in block
-    assert "0 runs" not in block
-    assert EVIDENCE_PENDING_TEXT not in block
-    assert EVIDENCE_FAILED_TEXT not in block
-    _assert_no_accuracy(block)
+    ws = await hass_ws_client(hass)
+    shown = await _device_evidence(ws, dev_uuid)
+    assert shown["state"] == "none"
+    assert shown["data"] is None
 
 
 async def test_unconfirmed_device_row_uses_device_evidence(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A deleted device's review row reads its device evidence, never the pending text."""
+    """A deleted device's review row reads its device evidence, never the pending state."""
     energy_manager.data = std_prefs
     _set_std_powers(hass)
     seed_candidates(
@@ -1019,11 +842,11 @@ async def test_unconfirmed_device_row_uses_device_evidence(
         c.get("signature_id") for c in supervisor.candidates
     }
 
-    menu = await _open_candidate_menu(hass, entry, "sig-kettle")
-    block = menu["description_placeholders"]["evidence"]
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert "9 runs" in block
-    assert EVIDENCE_PENDING_TEXT not in block
+    ws = await hass_ws_client(hass)
+    shown = await _candidate_evidence(ws, "sig-kettle")
+    assert shown["state"] == "ready"
+    assert shown["data"]["n_runs"] == 9
+    assert shown["state"] != "pending"
 
 
 def test_unconfirmed_row_uuid_tie_break() -> None:
@@ -1082,8 +905,8 @@ def test_unconfirmed_row_uuid_tie_break() -> None:
     assert evidence["n_runs"] == 3
 
 
-def test_strings_identical_and_placeholders() -> None:
-    """Both string files are byte-identical and both menus carry both placeholders."""
+def test_strings_files_are_identical() -> None:
+    """Both string files are byte-identical."""
     root = (
         Path(__file__).resolve().parents[2]
         / "custom_components"
@@ -1092,17 +915,6 @@ def test_strings_identical_and_placeholders() -> None:
     strings_bytes = (root / "strings.json").read_bytes()
     en_bytes = (root / "translations" / "en.json").read_bytes()
     assert strings_bytes == en_bytes
-
-    step = json.loads(strings_bytes)["options"]["step"]
-    assert step["candidate"]["description"] == "{candidate}\n\n{evidence}"
-    # Plan 09-06 appended the {proposal} block to the device menu (D-09/D-10).
-    # Plan 14-04 inserted the {merge_pending} line between evidence and proposal
-    # (UI-SPEC S31): shown only while a merge marker exists and no merge proposal
-    # is pending, so it defaults to an empty string.
-    assert (
-        step["device"]["description"]
-        == "{candidate}\n\n{evidence}{merge_pending}{proposal}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1218,10 +1030,6 @@ def _occ_evidence(starts: list[int]) -> dict[str, Any]:
     return ev
 
 
-def _bullets(block: str) -> list[str]:
-    return [ln for ln in block.split("\n") if ln.startswith("- ") and "…and" not in ln]
-
-
 # --- overlay_captured unit tests (Edge EVID-05) -----------------------------
 
 
@@ -1292,14 +1100,11 @@ def test_overlay_marks_across_grid_phase() -> None:
 
 
 def test_overlay_without_captures_is_identical() -> None:
-    """No captures returns the evidence unchanged and the same rendered text."""
+    """No captures returns the evidence unchanged and marks no occurrence as captured."""
     ev = _ready(6)
     assert overlay_captured(ev, [], 30_000) is ev
-    assert evidence_text(overlay_captured(ev, [], 30_000), "ready") == evidence_text(
-        ev, "ready"
-    )
     # A none-verdict capture has no pair and never reaches the overlay.
-    assert "captured" not in evidence_text(overlay_captured(ev, [], 30_000), "ready")
+    assert not any(o.get("captured") for o in overlay_captured(ev, [], 30_000)["occurrences"])
 
 
 def test_overlay_ordering_and_more_count() -> None:
@@ -1320,9 +1125,11 @@ def test_overlay_ordering_and_more_count() -> None:
     assert len(out["occurrences"]) == 9
     assert out["n_captured_unmatched"] == 2
 
-    block = evidence_text(out, "ready")
-    assert "- …and 4 more" in block
-    assert _bullets(block)[0].startswith("- ")
+    data = evidence_payload(out, "ready")["data"]
+    # Seven detected runs plus two appended captures: the panel's more-runs line
+    # counts every occurrence beyond the ones it lists.
+    assert data["n_total"] == 9
+    assert len(data["occurrences"]) == min(9, OCCURRENCES_SENT)
 
 
 # --- HA end-to-end evidence tests ------------------------------------------
@@ -1330,11 +1137,12 @@ def test_overlay_ordering_and_more_count() -> None:
 
 async def test_preview_card_evidence_is_ready(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A 2-capture preview's menu shows the capture evidence block, both runs marked."""
+    """A 2-capture preview's evidence is ready, with both runs marked captured."""
     entry, data = await _setup_capture(hass, energy_manager, std_prefs, hass_storage)
     on_ms, off_ms = data.kettle_runs[-1]
     first = await _capture_window(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
@@ -1347,18 +1155,19 @@ async def test_preview_card_evidence_is_ready(
         target="Kettle",
     )
 
-    menu = await _open_candidate_menu(hass, entry, sig)
-    block = menu["description_placeholders"]["evidence"]
-    assert block.startswith("**Evidence** (heuristics, not accuracy)")
-    assert "2 runs, 2 captured" in block
-    bullets = _bullets(block)
-    assert len(bullets) == 2
-    assert all(ln.endswith(" (captured)") for ln in bullets)
-    assert EVIDENCE_PENDING_TEXT not in block
+    ws = await hass_ws_client(hass)
+    shown = await _candidate_evidence(ws, sig)
+    evidence = shown["data"]
+    assert shown["state"] == "ready"
+    assert evidence["n_runs"] == 2 and evidence["n_captured"] == 2
+    assert len(evidence["occurrences"]) == 2
+    assert all(occ.get("captured") is True for occ in evidence["occurrences"])
+    assert shown["state"] != "pending"
 
 
 async def test_learned_candidate_marks_captured_occurrence(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -1385,13 +1194,13 @@ async def test_learned_candidate_marks_captured_occurrence(
     live["evidence"] = _occ_evidence(starts)
     stored_before = copy.deepcopy(live["evidence"])
 
-    menu = await _open_candidate_menu(hass, entry, "sig-kettle")
-    block = menu["description_placeholders"]["evidence"]
-    assert "6 runs, 1 captured" in block
-    bullets = _bullets(block)
-    assert bullets[3].endswith(" (captured)")
+    ws = await hass_ws_client(hass)
+    evidence = (await _candidate_evidence(ws, "sig-kettle"))["data"]
+    assert evidence["n_runs"] == 6 and evidence["n_captured"] == 1
+    occurrences = evidence["occurrences"]
+    assert occurrences[3].get("captured") is True
     for i in (0, 1, 2, 4):
-        assert not bullets[i].endswith(" (captured)")
+        assert not occurrences[i].get("captured")
 
     # The overlay works on a copy: the stored evidence dict is unchanged.
     assert live["evidence"] == stored_before
@@ -1400,11 +1209,12 @@ async def test_learned_candidate_marks_captured_occurrence(
 
 async def test_unmatched_capture_is_appended(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A captured rise matching no occurrence is appended as a not-matched bullet."""
+    """A captured rise matching no occurrence is appended as a not-detected run."""
     cand = make_switched_candidate("sig-kettle", "Kettle")
     entry, data = await _setup_capture(
         hass, energy_manager, std_prefs, hass_storage, candidates=[cand]
@@ -1422,15 +1232,16 @@ async def test_unmatched_capture_is_appended(
     live = next(c for c in hub.learning.candidates if c["signature_id"] == "sig-kettle")
     live["evidence"] = _occ_evidence([rise - 100 * _DAY, rise - 101 * _DAY])
 
-    menu = await _open_candidate_menu(hass, entry, "sig-kettle")
-    bullets = _bullets(menu["description_placeholders"]["evidence"])
-    appended = [ln for ln in bullets if ln.endswith(" (captured, not matched by the detector)")]
+    ws = await hass_ws_client(hass)
+    occurrences = (await _candidate_evidence(ws, "sig-kettle"))["data"]["occurrences"]
+    appended = [occ for occ in occurrences if occ.get("detected") is False]
     assert len(appended) == 1
-    assert bullets[0] == appended[0]
+    assert occurrences[0] == appended[0]
 
 
 async def test_device_evidence_marks_captures(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -1462,21 +1273,21 @@ async def test_device_evidence_marks_captures(
         "active_v": int(hub.devices.record(uuid)["active_v"]),
     }
 
-    menu = await _open_device_menu(hass, entry, uuid)
-    block = menu["description_placeholders"]["evidence"]
-    assert "3 runs, 3 captured" in block
-    bullets = _bullets(block)
-    assert len(bullets) == 3
-    assert all(ln.endswith(" (captured)") for ln in bullets)
+    ws = await hass_ws_client(hass)
+    evidence = (await _device_evidence(ws, uuid))["data"]
+    assert evidence["n_runs"] == 3 and evidence["n_captured"] == 3
+    assert len(evidence["occurrences"]) == 3
+    assert all(occ.get("captured") is True for occ in evidence["occurrences"])
 
 
 async def test_evidence_with_captures_has_only_fixed_words(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A capture label never reaches the evidence block (only numbers, dates, fixed words)."""
+    """A capture label never reaches the evidence the panel reads (only numbers, dates, codes)."""
     entry, data = await _setup_capture(hass, energy_manager, std_prefs, hass_storage)
     on_ms, off_ms = data.kettle_runs[-1]
     label = "*bold* [x](y)"
@@ -1485,10 +1296,10 @@ async def test_evidence_with_captures_has_only_fixed_words(
     )
     sig = first["target"]["id"]
 
-    menu = await _open_candidate_menu(hass, entry, sig)
-    block = menu["description_placeholders"]["evidence"]
-    assert "*bold*" not in block
-    assert "[x](y)" not in block
-    assert "\\*" not in block
+    ws = await hass_ws_client(hass)
+    blob = json.dumps(await _candidate_evidence(ws, sig))
+    assert "*bold*" not in blob
+    assert "[x](y)" not in blob
+    assert "\\*" not in blob
 
 

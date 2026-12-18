@@ -1,11 +1,11 @@
 // `pg-dismiss-dialog`: the Dismiss candidate dialog (UI-SPEC Dialogs, E5).
 //
-// The panel-only confirmation step before a dismiss (the options flow dismisses
-// immediately): one body sentence and no fields, a filled-danger
+// The panel's confirmation step before a dismiss (the dismiss itself is not
+// undone by it): one body sentence and no fields, a filled-danger
 // `dismiss.cta` submit and the safe-default cancel button `dismiss.cancel`
 // ("Keep candidate") that takes the initial focus. Escape triggers the same
-// cancel, so Escape keeps the candidate. The backend result equals the
-// options-flow dismiss (D-14).
+// cancel, so Escape keeps the candidate. The backend result is the same
+// dismiss the review actions perform (D-14).
 import { html } from "lit";
 
 import { t } from "../lib/i18n.ts";

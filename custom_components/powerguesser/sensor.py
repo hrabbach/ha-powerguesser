@@ -27,7 +27,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
 )
 
-from . import PowerGuesserConfigEntry
+from . import PowerGuesserConfigEntry, settings
 from .const import (
     CONF_LLM_MODEL,
     CONF_LLM_PROBE,
@@ -371,14 +371,14 @@ class LearningStatusSensor(
         """Return (model mismatch, returned model) of the stored endpoint probe."""
         if self._entry is None:
             return None, None
-        probe = self._entry.data.get(CONF_LLM_PROBE)
+        probe = settings.data_value(self._entry, CONF_LLM_PROBE)
         if not isinstance(probe, dict):
             return None, None
         returned = probe.get("model_returned")
         mismatch = probe.get("model_mismatch")
         if mismatch is None:
             # Probe stored before the mismatch check existed
-            requested = self._entry.data.get(CONF_LLM_MODEL)
+            requested = settings.data_value(self._entry, CONF_LLM_MODEL)
             mismatch = (
                 not model_matches(str(requested), returned) if requested else None
             )

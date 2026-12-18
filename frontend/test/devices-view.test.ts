@@ -15,9 +15,12 @@ import {
   reportChipKey,
   reportDetailsOffered,
   reportReasonText,
+  renameSubmitOutcome,
+  rollbackSubmitOutcome,
   validationChip,
+  versionsView,
 } from "../src/lib/devices-view.ts";
-import type { DeviceDrift, DeviceRow } from "../src/lib/api.ts";
+import type { DeviceDrift, DeviceRow, DeviceVersion } from "../src/lib/api.ts";
 
 function drift(overrides: Partial<DeviceDrift>): DeviceDrift {
   return {
@@ -269,5 +272,130 @@ test("reportReasonText prints common.na for a missing threshold and {code} for a
     }),
     "es sind zu wenig Daten vorhanden: mindestens 5 nutzbare Tage und 3 abgedeckte Prüftage nötig.",
   );
+});
+
+// --- Device versions card (S79; SET-08, D-17, D-22) -------------------------
+
+function version(overrides: Partial<DeviceVersion>): DeviceVersion {
+  return {
+    v: 1,
+    source: "confirm",
+    accepted_at_ms: 1_700_000_000_000,
+    active: false,
+    merge: null,
+    undoes_merge: false,
+    ...overrides,
+  };
+}
+
+test("versionsView turns a payload into newest-first rows with the active row disabled", () => {
+  const view = versionsView(
+    [
+      version({ v: 1, source: "confirm", accepted_at_ms: 1_700_000_000_000 }),
+      version({ v: 2, source: "proposal", active: true }),
+    ],
+    2,
+    "en",
+    "UTC",
+  );
+  assert.equal(view.rows.length, 2);
+  assert.deepEqual(
+    view.rows.map((r) => r.v),
+    [2, 1],
+  );
+  // The active row: disabled, with the Active chip and the reason aria key.
+  assert.equal(view.rows[0].enabled, false);
+  assert.equal(view.rows[0].stateKey, "dev.versions.state.active");
+  assert.equal(view.rows[0].ariaKey, "dev.versions.rollback_aria_active");
+  // The enabled row names its source and its rollback target.
+  assert.equal(view.rows[1].enabled, true);
+  assert.equal(view.rows[1].sourceKey, "dev.versions.source.confirm");
+  assert.equal(view.rows[1].ariaKey, "dev.versions.rollback_aria");
+  assert.equal(view.onlyOne, false);
+});
+
+test("versionsView maps an unknown source, a missing time and stays newest first (S79 partial)", () => {
+  const view = versionsView(
+    [
+      version({ v: 3, source: "learning", active: true }),
+      version({ v: 1, source: "bogus_source", accepted_at_ms: null }),
+      version({ v: 2, source: "merge", merge: { rolled_back: true } }),
+    ],
+    3,
+    "en",
+    "UTC",
+  );
+  // Any input order still lists newest first.
+  assert.deepEqual(
+    view.rows.map((r) => r.v),
+    [3, 2, 1],
+  );
+  const [active, mergeUndone, other] = view.rows;
+  assert.equal(active.stateKey, "dev.versions.state.active");
+  assert.equal(mergeUndone.enabled, false);
+  assert.equal(mergeUndone.stateKey, "dev.versions.state.merge_undone");
+  assert.equal(mergeUndone.ariaKey, "dev.versions.rollback_aria_merge_undone");
+  assert.equal(other.sourceKey, "dev.versions.source.other");
+  assert.equal(other.acceptedText, "n/a");
+});
+
+test("versionsView flags a single-version device and disables its only row (S79 empty)", () => {
+  const view = versionsView([version({ v: 1, active: true })], 1, "en", "UTC");
+  assert.equal(view.onlyOne, true);
+  assert.equal(view.rows.length, 1);
+  assert.equal(view.rows[0].enabled, false);
+  assert.equal(view.rows[0].stateKey, "dev.versions.state.active");
+});
+
+test("rollbackSubmitOutcome closes, focuses and toasts per code (S79, E9 error)", () => {
+  const ok = rollbackSubmitOutcome({ ok: true });
+  assert.equal(ok.closeDialog, true);
+  assert.equal(ok.focus, "versions-heading");
+  assert.equal(ok.toastKey, "dev.toast.rolled_back");
+  assert.equal(ok.alertKey, null);
+
+  const conflict = rollbackSubmitOutcome({ ok: false, code: "conflict" });
+  assert.equal(conflict.closeDialog, true);
+  assert.equal(conflict.focus, "versions-stale");
+  assert.equal(conflict.toastKey, null);
+  assert.equal(conflict.alertKey, null);
+
+  const other = rollbackSubmitOutcome({ ok: false, code: "invalid_request" });
+  assert.equal(other.closeDialog, false);
+  assert.equal(other.focus, null);
+  assert.equal(other.alertKey, "error.generic");
+  assert.equal(other.code, "invalid_request");
+
+  // A network error reaches the reducer as its "unknown" code: stay open too.
+  const network = rollbackSubmitOutcome({ ok: false, code: "unknown" });
+  assert.equal(network.closeDialog, false);
+  assert.equal(network.alertKey, "error.generic");
+});
+
+test("renameSubmitOutcome closes on ok, keeps the field open on name_invalid and banners on conflict (S80, D-27)", () => {
+  const ok = renameSubmitOutcome({ ok: true });
+  assert.equal(ok.closeDialog, true);
+  assert.equal(ok.fieldError, false);
+  assert.equal(ok.focus, "rename-open");
+  assert.equal(ok.toastKey, "dev.toast.renamed");
+  assert.equal(ok.banner, false);
+
+  const invalid = renameSubmitOutcome({ ok: false, code: "name_invalid" });
+  assert.equal(invalid.closeDialog, false);
+  assert.equal(invalid.fieldError, true);
+  assert.equal(invalid.banner, false);
+  assert.equal(invalid.alertKey, null);
+
+  const conflict = renameSubmitOutcome({ ok: false, code: "conflict" });
+  assert.equal(conflict.closeDialog, true);
+  assert.equal(conflict.fieldError, false);
+  assert.equal(conflict.banner, true);
+  assert.equal(conflict.focus, "rename-stale");
+  assert.equal(conflict.alertKey, null);
+
+  const other = renameSubmitOutcome({ ok: false, code: "invalid_request" });
+  assert.equal(other.closeDialog, false);
+  assert.equal(other.alertKey, "error.generic");
+  assert.equal(other.code, "invalid_request");
 });
 

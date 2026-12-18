@@ -259,6 +259,37 @@ async def test_wrong_expect_conflict_nothing_changed(
     assert rec["active_v"] == active_before
 
 
+async def test_discard_with_a_replaced_proposal_is_refused(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """Discard refuses a replaced proposal as conflict and applies nothing (T-13-23)."""
+    entry = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        [make_switched_candidate("sig-kettle", "Kettle")],
+    )
+    devices = entry.runtime_data.devices
+    uuid = devices.device_for_signature("sig-kettle")
+    await _set_proposal(devices, uuid, proposed_at="2026-11-19T00:00:00+00:00")
+    # A newer proposal replaces it with a fresh proposed_at.
+    await _set_proposal(
+        devices, uuid, proposed_at="2026-11-20T00:00:00+00:00", run_id="run-2"
+    )
+
+    ws = await hass_ws_client(hass)
+    answer = await _discard(ws, uuid, "2026-11-19T00:00:00+00:00")
+    assert answer["success"] is False, answer
+    assert answer["error"]["code"] == "conflict"
+    assert devices.record(uuid)["pending_proposal"]["run_id"] == "run-2"
+
+
 async def test_no_pending_proposal_conflict(
     recorder_mock: Any,
     hass: HomeAssistant,

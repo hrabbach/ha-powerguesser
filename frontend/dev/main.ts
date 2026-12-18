@@ -20,7 +20,12 @@ import {
   nodeText,
   rowCheckReasons,
   runAudit,
+  sampleDeepFrame,
+  sampleGridLine,
   shareLayoutSnapshot,
+  type DeepFrame,
+  type GridLineMark,
+  type GridLineSample,
   type ShareLayoutSnapshot,
 } from "./audit.ts";
 import { clearCapture, clearDevices, clearResidual, clearTraces, session } from "../src/lib/store.ts";
@@ -196,6 +201,14 @@ interface PgState {
   calls: Record<string, unknown>[];
   /** The layout before and after each click of the scenario's steps. */
   presses: { pressed: string | null; before: ShareLayoutSnapshot; after: ShareLayoutSnapshot }[];
+  /** One sample per animation frame of a deep-link scenario, and the frame count
+   *  when its `routeAfter` was set (Phase 23). */
+  frames?: DeepFrame[];
+  routeFrame?: number;
+  /** The grid-meter line (Phase 23, V11): one sample per animation frame from the
+   *  mount, and a mark before the steps, after each press and at the end. */
+  lineFrames?: GridLineSample[];
+  lineMarks?: GridLineMark[];
 }
 
 function pgState(): PgState {
@@ -247,7 +260,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-async function mountPanel(): Promise<void> {
+async function mountPanel(route?: unknown): Promise<void> {
   if (root === null) {
     return;
   }
@@ -255,11 +268,72 @@ async function mountPanel(): Promise<void> {
   const panel = document.createElement("powerguesser-panel") as HTMLElement & {
     hass?: HomeAssistant;
     narrow?: boolean;
+    route?: unknown;
   };
   panel.hass = hass;
   panel.narrow = narrow;
+  if (route !== undefined) {
+    // A deep link opened cold: Home Assistant sets `route` on creation (Phase 23).
+    panel.route = route;
+  }
   root.appendChild(panel);
   await delay(delayMs + 60);
+}
+
+/** Record one sample per animation frame from here until `stopFrames` (Phase 23's
+ *  deep-link scenarios: the selected tab and the focused element's top edge). */
+let frameLoop = 0;
+let framesOn = false;
+function startFrames(): void {
+  const state = pgState();
+  state.frames = [];
+  state.routeFrame = undefined;
+  framesOn = true;
+  const tick = (): void => {
+    if (!framesOn) {
+      return;
+    }
+    state.frames?.push(sampleDeepFrame());
+    frameLoop = window.requestAnimationFrame(tick);
+  };
+  frameLoop = window.requestAnimationFrame(tick);
+}
+function stopFrames(): void {
+  framesOn = false;
+  window.cancelAnimationFrame(frameLoop);
+}
+
+/** The grid-meter line's own frame series (Phase 23 plan 02, V11): one sample per
+ *  animation frame from the mount, so a line that appears late is seen. */
+let lineLoop = 0;
+let lineTimer = 0;
+let lineOn = false;
+function startLineFrames(): void {
+  const state = pgState();
+  state.lineFrames = [];
+  state.lineMarks = [];
+  lineOn = true;
+  const tick = (): void => {
+    if (!lineOn) {
+      return;
+    }
+    state.lineFrames?.push(sampleGridLine());
+    lineLoop = window.requestAnimationFrame(tick);
+  };
+  lineLoop = window.requestAnimationFrame(tick);
+  // A headless browser under load hands out few animation frames, so a timer takes
+  // a sample every 8 ms as well: the first populated state is seen either way.
+  lineTimer = window.setInterval(() => {
+    state.lineFrames?.push(sampleGridLine());
+  }, 8);
+}
+function stopLineFrames(): void {
+  lineOn = false;
+  window.cancelAnimationFrame(lineLoop);
+  window.clearInterval(lineTimer);
+}
+function markLine(when: string): void {
+  pgState().lineMarks?.push({ when, sample: sampleGridLine() });
 }
 
 function clickable(el: Element): HTMLElement {
@@ -314,6 +388,12 @@ async function clickSpec(spec: ClickSpec): Promise<void> {
     }
     if (spec.value !== undefined) {
       (inner as HTMLSelectElement).value = spec.value;
+      inner.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    } else if (spec.type !== undefined) {
+      // A typed value: the element gets the text, then the `input` and the
+      // `change` a person's typing and leaving the field fire (plan 22-11).
+      (inner as HTMLInputElement).value = spec.type;
+      inner.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
       inner.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
     } else {
       inner.click();
@@ -512,6 +592,8 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
     state.keyLog = [];
     state.calls = [];
     state.presses = [];
+    state.lineFrames = undefined;
+    state.lineMarks = undefined;
     Reflect.deleteProperty(navigator, "clipboard");
     // An offline scenario mounts with hass.connected false, so the panel's write
     // controls render aria-disabled (UI-SPEC Banners Offline).
@@ -521,15 +603,52 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
     clearCapture();
     clearResidual();
     scenario.before?.();
-    await mountPanel();
+    const deep = scenario.route !== undefined || scenario.routeAfter !== undefined;
+    if (deep) {
+      startFrames();
+    }
+    const line = scenario.gridLine === true;
+    if (line) {
+      startLineFrames();
+    }
+    await mountPanel(scenario.route);
     for (const click of surface.open) {
       await clickSpec(click);
     }
     await delay(delayMs + 60);
+    if (line) {
+      markLine("before the steps");
+    }
     for (const click of scenario.steps ?? []) {
       await pressStep(click);
+      if (line) {
+        markLine(`after ${pressedKey(click) ?? click.key ?? click.tag}`);
+      }
+    }
+    if (scenario.routeAfter !== undefined) {
+      // A route arriving while the panel is open: HA forwards the changed `route`.
+      const panel = document.querySelector("powerguesser-panel") as
+        | (HTMLElement & { route?: unknown })
+        | null;
+      // One sample taken here, not left to an animation frame: the state just
+      // before the route is what "exactly one change" is counted from, and a frame
+      // that the browser dropped must not hide it.
+      state.frames?.push(sampleDeepFrame());
+      state.routeFrame = state.frames?.length ?? 0;
+      if (panel !== null) {
+        panel.route = scenario.routeAfter;
+      }
     }
     await delay(delayMs + 120 + (scenario.settle ?? 0));
+    if (line) {
+      stopLineFrames();
+      markLine("the end");
+    }
+    if (deep) {
+      stopFrames();
+      // The state the probes read is the last sample.
+      state.frames?.push(sampleDeepFrame());
+    }
     lines.push(window.__pgAudit());
   }
   return lines;

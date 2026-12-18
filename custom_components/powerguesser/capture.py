@@ -1762,41 +1762,6 @@ class CaptureManager:
             )
         return out
 
-    def device_capture_counts(self, uuid: str) -> dict[str, int]:
-        """Counts behind the device menu's capture lines (D-09, D-10).
-
-        Over every ``done`` capture that resolves at read time to the device:
-        ``clean`` counts the captures that train a proposal (clean and paired),
-        ``not_clean`` the ones that do not (contaminated, ambiguous or
-        pair-less), and ``replay_checked``/``replay_claimed`` the stored Phase 8
-        replay evidence (records with a replay dict, of which those whose
-        ``would_claim`` is True). The replay figures are evidence only and never
-        decide whether an update is proposed.
-        """
-        decisions = self.hub.learning.review.decisions
-        counts = {"clean": 0, "not_clean": 0, "replay_checked": 0, "replay_claimed": 0}
-        for rec in self._active_records():
-            if rec.get("state") != "done":
-                continue
-            resolved = resolve_session_target(rec, decisions, self._device_lookup)
-            if resolved is None or resolved[0] != "device" or str(resolved[1]) != uuid:
-                continue
-            result = rec.get("result")
-            if (
-                isinstance(result, Mapping)
-                and result.get("verdict") == "clean"
-                and result.get("rise_ms") is not None
-            ):
-                counts["clean"] += 1
-            else:
-                counts["not_clean"] += 1
-            replay = rec.get("replay")
-            if isinstance(replay, Mapping):
-                counts["replay_checked"] += 1
-                if replay.get("would_claim") is True:
-                    counts["replay_claimed"] += 1
-        return counts
-
     def identity_priors(self) -> list[dict[str, Any]]:
         """Prior preview artefacts for the next run's identity matching (CAP-09).
 

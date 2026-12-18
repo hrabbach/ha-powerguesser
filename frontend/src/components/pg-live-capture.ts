@@ -1,7 +1,7 @@
 // `pg-live-capture`: the S7 live capture card (UI-SPEC S7, PANEL-04, owner Q2/Q3).
 //
 // It mirrors the SERVER's capture state, not only what this tab started
-// (Pitfall 18): a capture opened on the options flow or the hub entities shows
+// (Pitfall 18): a capture opened by the hub entities or another tab shows
 // here too. A state chip names the state; the body, the buttons and the
 // Start/Stop pending labels change with it. There is no ticking counter. It
 // emits `pg-start`, `pg-stop`, `pg-cancel` and `pg-check`.

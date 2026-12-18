@@ -5,7 +5,7 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from . import PowerGuesserConfigEntry
+from . import PowerGuesserConfigEntry, settings
 from .const import (
     CONF_LLM_API_KEY,
     CONF_LLM_BASE_URL,
@@ -117,17 +117,21 @@ async def async_get_config_entry_diagnostics(
     bootstrap = dict(hub.bootstrap_coordinator.data or {})
 
     # Entry options (redacted: the upload endpoint override may name a private host)
-    options = async_redact_data(dict(entry.options), {CONF_SHARE_ENDPOINT})
+    options = async_redact_data(
+        dict(settings.options_view(entry)), {CONF_SHARE_ENDPOINT}
+    )
 
     # Entry data (redacted: the key and the whole base URL, which may carry
     # userinfo or a key in the query, CLEAN-01 / T-07-04)
-    data = async_redact_data(dict(entry.data), {CONF_LLM_API_KEY, CONF_LLM_BASE_URL})
+    data = async_redact_data(
+        dict(settings.data_view(entry)), {CONF_LLM_API_KEY, CONF_LLM_BASE_URL}
+    )
 
     # The probe result, copied once from a snapshot of entry.data with no await in
     # between, so a probe re-run racing this download yields the old or the new
     # six-field record, never a mix (CLEAN-01). A missing probe (or a non-dict)
     # reads None; model_mismatch is copied as stored, never recomputed.
-    probe = entry.data.get(CONF_LLM_PROBE)
+    probe = settings.data_value(entry, CONF_LLM_PROBE)
     llm_probe = (
         {k: probe.get(k) for k in LLM_PROBE_DIAG_KEYS}
         if isinstance(probe, dict)

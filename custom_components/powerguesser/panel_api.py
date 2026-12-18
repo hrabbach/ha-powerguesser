@@ -27,9 +27,30 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
 
-from . import review_actions
+from . import review_actions, settings, settings_actions
 from .capture import CaptureResnapped
-from .const import DOMAIN
+from .const import (
+    CONF_INVERT_PHASES,
+    CONF_MAX_TOKENS,
+    CONF_MONTH_COST_LIMIT,
+    CONF_MONTH_INPUT_TOKENS,
+    CONF_MONTH_OUTPUT_TOKENS,
+    CONF_PHASE_L1,
+    CONF_PHASE_L2,
+    CONF_PHASE_L3,
+    CONF_PRICE_INPUT,
+    CONF_PRICE_OUTPUT,
+    CONF_RUN_INPUT_TOKENS,
+    CONF_RUN_OUTPUT_TOKENS,
+    CONF_SCHEDULE,
+    CONF_SCHEDULE_TIME,
+    CONF_SCHEDULE_WEEKDAY,
+    CONF_SHARE_NAMES,
+    CONF_TRUNCATION_GUARD,
+    CONF_VALIDATE_AFTER_LEARNING,
+    DOMAIN,
+    PANEL_URL_PATH,
+)
 from .engine.capture.constants import LIVE_MAX_OPEN_S, TRACE_PAD_S
 from .engine.learning.evidence import EVIDENCE_VERSION
 from .engine.learning.identity import similar_dismissed
@@ -69,16 +90,19 @@ from .panel_views import (
     device_row,
     evidence_payload,
     learning_history_view,
+    learning_settings_view,
     learning_state_view,
+    llm_settings_view,
+    phases_settings_view,
     preview_view,
     report_view,
+    sessions_view,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 API_VERSION = 1
 
-PANEL_URL_PATH = "powerguesser"
 WEBCOMPONENT = "powerguesser-panel"
 SIDEBAR_TITLE = "PowerGuesser"
 SIDEBAR_ICON = "mdi:home-lightning-bolt-outline"
@@ -244,6 +268,106 @@ LEARN_CODES = frozenset(
         "invalid_request",
     }
 )
+
+# Phase 22 (Plan 22-04/22-05, D-08): the closed set of settings refusal codes a
+# settings command can name. It starts with the two codes the shared write path
+# itself can raise and gains each section's own codes here as the cards land
+# (Plan 22-05 adds the three Token and cost limits codes); the matching
+# ``KNOWN_SETTINGS_CODES`` in ``frontend/src/lib/api.ts`` is pinned equal by a test.
+# Fixed codes only, never ``str(exception)``; a code outside the set answers
+# ``invalid_request`` so an unexpected refusal can never name a code the panel
+# does not know.
+SETTINGS_CODES = frozenset(
+    {
+        "conflict",
+        "invalid_request",
+        # Plan 22-05 (S74): the Token and cost limits card's refusals.
+        "value_out_of_range",
+        "cost_limit_needs_prices",
+        "max_tokens_above_run_cap",
+        # Plan 22-06 (S72): the LLM endpoint card's typed refusals and job codes.
+        # ``invalid_url``/``model_required`` are the immediate save refusals;
+        # ``invalid_auth``/``cannot_connect``/``model_unusable`` the probe job's
+        # failure codes; ``already_running`` a second save while a job runs.
+        "invalid_url",
+        "model_required",
+        "invalid_auth",
+        "cannot_connect",
+        "model_unusable",
+        "already_running",
+        # Plan 22-08 (S73): the consent grant's one refusal — the saved endpoint
+        # origin or names setting no longer matches what the admin was shown.
+        "endpoint_changed",
+        # Plan 22-09 (S77): the Phase power card's lifted flow codes and its
+        # D-24 power-sensor rule for a typed entity id.
+        "duplicate_phase",
+        "phase_self_reference",
+        "phase_is_source",
+        "not_power_sensor",
+        # Plan 22-10 (S78): the Plug sessions card's lifted flow codes. The plug
+        # codes and ``not_power_sensor`` (above) land on the plug control,
+        # ``target_gone`` on the target select and ``end_date_past`` on the end
+        # input; an end of an unknown or already ended session also answers
+        # ``target_gone`` (owner decision D-25).
+        "plug_self_reference",
+        "plug_is_source",
+        "plug_in_session",
+        "target_gone",
+        "end_date_past",
+    }
+)
+
+# The LLM endpoint save's three string fields (S72, plan 22-06). The bounds are
+# the T-22-17 DoS guard: a URL up to 2048, a model id up to 256 and the key (the
+# wire field is named ``token`` so Home Assistant's websocket debug log redacts
+# it, D-09) up to 4096. The field is named exactly ``token`` (T-22-19).
+LLM_BASE_URL = vol.All(str, vol.Length(min=0, max=2048))
+LLM_MODEL_FIELD = vol.All(str, vol.Length(min=0, max=256))
+LLM_TOKEN_FIELD = vol.All(str, vol.Length(min=0, max=4096))
+
+# The consent grant's echoed endpoint (plan 22-08, S73): the exact
+# ``scheme://host:port`` string the block displayed, bounded as a DoS guard. The
+# names flag is a strict JSON boolean (``vol.Required(...): bool``), never
+# ``cv.boolean``: a string ``"true"`` must be refused by the schema, not coerced.
+CONSENT_ENDPOINT_FIELD = vol.All(str, vol.Length(min=0, max=300))
+# The read-only consent preview's optional base URL (a draft, so it may be long).
+CONSENT_PREVIEW_URL_FIELD = vol.All(str, vol.Length(min=0, max=2048))
+
+# The Phase power card's three id fields (S77, plan 22-09; D-24): each accepts
+# ``null`` (a blank select means "Not mapped") or a bounded string. The 255 bound
+# is the T-22-46 DoS guard; the VALUE rules (the lifted phase rules, then the
+# power-sensor rule) belong to the save, never to the schema.
+PHASE_ID_FIELD = vol.Any(None, vol.All(str, vol.Length(min=0, max=255)))
+
+# The Plug sessions card's fields (S78, plan 22-10). The bounds are the T-22-40
+# DoS guard; the VALUE rules (the lifted flow codes, then D-24's power-sensor rule
+# for a typed plug) belong to the save, never to the schema. ``end`` accepts
+# ``null`` (no planned end) or a bounded naive/ISO string the save reads in the
+# Home Assistant time zone.
+SESSION_PLUG_FIELD = vol.All(str, vol.Length(min=0, max=255))
+SESSION_TARGET_FIELD = vol.All(str, vol.Length(min=0, max=300))
+SESSION_END_FIELD = vol.Any(None, vol.All(str, vol.Length(min=0, max=64)))
+SESSION_ID_FIELD = vol.All(str, vol.Length(min=0, max=64))
+
+
+# The Token and cost limits card's eight numeric fields (S74, Plan 22-05). Each
+# is ``vol.Any(None, int, float)``: a blank optional price or limit arrives as
+# ``null`` and means "unset", while a boolean slips through voluptuous (``bool``
+# is an ``int`` subclass) and is refused by the range guard as ``invalid_request``.
+_BUDGET_NUMBER = vol.Any(None, int, float)
+_BUDGET_FIELDS: dict[Any, Any] = {
+    vol.Required(key): _BUDGET_NUMBER
+    for key in (
+        CONF_MAX_TOKENS,
+        CONF_RUN_INPUT_TOKENS,
+        CONF_RUN_OUTPUT_TOKENS,
+        CONF_MONTH_INPUT_TOKENS,
+        CONF_MONTH_OUTPUT_TOKENS,
+        CONF_PRICE_INPUT,
+        CONF_PRICE_OUTPUT,
+        CONF_MONTH_COST_LIMIT,
+    )
+}
 
 
 def _iso_time(value: Any) -> str:
@@ -667,6 +791,50 @@ async def _run_learning(
         connection.send_result(msg["id"], {"ok": True, **payload})
 
 
+def _settings_refused(code: str, field: str | None) -> dict[str, Any]:
+    """The closed-vocabulary settings refusal answer (D-08).
+
+    Only a code in ``SETTINGS_CODES`` is forwarded; anything else answers
+    ``invalid_request``, so a code the panel cannot localise is never shown. The
+    ``field`` is an option key from the closed field set, or ``None`` for a
+    card-level refusal; a non-string (or empty) value is dropped rather than
+    echoed.
+    """
+    safe_code = code if code in SETTINGS_CODES else "invalid_request"
+    safe_field = field if isinstance(field, str) and field else None
+    return {"ok": False, "refused": {"code": safe_code, "field": safe_field}}
+
+
+async def _run_settings(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+    action: Callable[[Any], Awaitable[Mapping[str, Any] | None]],
+) -> None:
+    """Run one settings action and answer ``{ok, state}`` or ``{ok: false, refused}``.
+
+    The same shape as :func:`_run_learning` with the settings refusal vocabulary:
+    a :class:`settings_actions.SettingsRefusal` becomes ``{ok: false, refused:
+    {code, field}}``, any other ``ValueError``/``KeyError``/``TypeError`` is
+    ``invalid_request`` with a null field, and no loaded entry is
+    ``not_loaded``. Success merges the action's own mapping beside ``ok: true``.
+    Never ``str(exception)`` (T-10-24).
+    """
+    hub = loaded_hub(hass)
+    if hub is None:
+        connection.send_error(msg["id"], "not_loaded", "PowerGuesser is not loaded")
+        return
+    try:
+        result = await action(hub)
+    except settings_actions.SettingsRefusal as err:
+        connection.send_result(msg["id"], _settings_refused(err.code, err.field))
+    except (ValueError, KeyError, TypeError):
+        connection.send_result(msg["id"], _settings_refused("invalid_request", None))
+    else:
+        payload = dict(result) if isinstance(result, Mapping) else {}
+        connection.send_result(msg["id"], {"ok": True, **payload})
+
+
 def _target_payload(target: Any) -> dict[str, Any] | None:
     """A capture open-state target as ``{kind, id, name|null}`` (S7)."""
     if not isinstance(target, Mapping):
@@ -747,7 +915,7 @@ def candidate_row(
     Codes, numbers, booleans and plain names only: the frontend composes every
     sentence. The name is the decision record's name when set, else the
     candidate label unless it is empty or a backend placeholder, else None. The
-    options-flow selector label (``candidate_label``) is never built or
+    selector-style label (``candidate_label``) is never built or
     forwarded, and ``str(exception)`` never reaches a payload. ``records`` is the
     tombstone store read once for a whole list request, so a row does not re-read
     it (review round 4, #2); a single-row caller may omit it.
@@ -1046,10 +1214,9 @@ async def ws_review_confirm(
 ) -> None:
     """Confirm a candidate as a device (D-14, D-03 override, D-10 guard).
 
-    Exists exactly like the options-flow Confirm: it calls the same
-    ``review_actions.async_confirm_candidate`` the flow calls, so the visible
-    list, the decision records and the device records after it are identical to
-    the options-flow path on the same store (SC2). ``override`` is the panel's
+    Calls ``review_actions.async_confirm_candidate``, the one shared rule for
+    confirming, so the visible list, the decision records and the device records
+    after it follow from that rule alone (SC2). ``override`` is the panel's
     ``Confirm anyway``; ``expect`` is the row's token and a mismatch answers
     ``conflict`` and writes nothing.
     """
@@ -1081,8 +1248,8 @@ async def ws_review_rename(
 ) -> None:
     """Rename a candidate (D-14, D-10 guard).
 
-    Calls the same ``review_actions.async_rename_candidate`` the options-flow
-    Rename calls. The name is sent exactly as typed: ``normalise_name`` on the
+    Calls ``review_actions.async_rename_candidate``, the shared rename rule.
+    The name is sent exactly as typed: ``normalise_name`` on the
     server is the only judge of it, and a refused name answers ``name_invalid``.
     """
 
@@ -1108,9 +1275,9 @@ async def ws_review_dismiss(
 ) -> None:
     """Dismiss a candidate (D-14, D-10 guard).
 
-    Calls the same ``review_actions.async_dismiss_candidate`` the options flow
-    calls, so the visible list and the decision records after it are identical to
-    the options-flow path on the same store (SC2). ``expect`` is the row's token
+    Calls ``review_actions.async_dismiss_candidate``, the shared dismiss rule, so
+    the visible list and the decision records after it follow from that rule
+    alone (SC2). ``expect`` is the row's token
     read from ``review/list``; a missing, merged-away or token-mismatched
     candidate answers ``conflict`` and writes nothing (D-10).
     """
@@ -1138,8 +1305,8 @@ async def ws_review_merge(
 ) -> None:
     """Merge source candidates into a candidate target (D-14, D-10 guard).
 
-    Calls the same ``review_actions.async_merge_candidate`` the options flow
-    calls, carrying the target's ``expect`` and a ``source_expects`` map for
+    Calls ``review_actions.async_merge_candidate``, the shared merge rule,
+    carrying the target's ``expect`` and a ``source_expects`` map for
     every source. Before any write, a source that equals the target or a repeated
     source refuses the whole action as ``invalid_request`` (nothing written,
     PANEL-01 adjacency); ``review_actions`` then re-resolves the target and every
@@ -1583,8 +1750,7 @@ async def ws_devices_proposal_accept(
 ) -> None:
     """Accept the pending device proposal over the panel (PROP-01, D-03).
 
-    Calls the shared ``review_actions.async_accept_proposal`` the options flow
-    (Plan 06) also uses. ``expect`` is the proposal's ``proposed_at`` read from
+    Calls the shared ``review_actions.async_accept_proposal``. ``expect`` is the proposal's ``proposed_at`` read from
     ``powerguesser/devices/detail``; a proposal replaced, handled or gone since
     that read answers ``conflict`` and applies nothing (T-13-04). On success the
     new version n+1 is active and the row's ``update_available`` drops.
@@ -1644,8 +1810,8 @@ async def ws_devices_merge_start(
     The panel's device-detail "Add a candidate…" entry point. Before any write:
     a source equal to the target device's signature id, a repeated source, or any
     value starting with ``device_`` refuses the whole action as
-    ``invalid_request`` (the panel offers candidates only; device merges stay
-    options-flow, D-04). ``review_actions.async_merge_device`` then re-reads the
+    ``invalid_request`` (candidates only: a confirmed device cannot be a merge
+    source, Phase 23 D-07). ``review_actions.async_merge_device`` then re-reads the
     target under the lock (a stale ``expect_v`` answers ``conflict``), re-resolves
     every source, token-checks the candidates (a stale token answers ``conflict``)
     and writes the pending-merge marker plus the refit. A program target or a
@@ -1661,7 +1827,7 @@ async def ws_devices_merge_start(
             if source_id == target_sig:
                 raise ValueError("A merge source must not be the target")
             if source_id.startswith("device_"):
-                raise ValueError("Device merges are not available from the panel")
+                raise ValueError("A confirmed device cannot be a merge source")
         if len(set(source_ids)) != len(source_ids):
             raise ValueError("Merge sources must be unique")
         source_expects = {
@@ -1692,8 +1858,7 @@ async def ws_devices_merge_undo(
 ) -> None:
     """Undo the last accepted merge over the panel (MRG-07, D-15, D-16).
 
-    Calls the shared ``review_actions.async_undo_merge`` the options flow also
-    uses, with ``expect_v`` the active version read from
+    Calls the shared ``review_actions.async_undo_merge``, with ``expect_v`` the active version read from
     ``powerguesser/devices/detail``: a device whose active version moved, a
     device with no merge to undo, or a device where a newer version sits on top
     answer ``conflict`` / ``merge_undo_blocked`` and change nothing (T-14-11).
@@ -1702,6 +1867,88 @@ async def ws_devices_merge_undo(
     async def action(hub: Any) -> None:
         await review_actions.async_undo_merge(
             hub, str(msg["uuid"]), expect_v=int(msg["expect_v"])
+        )
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/rollback",
+        vol.Required("uuid"): SIG,
+        vol.Required("target_v"): EXPECT_V,
+        vol.Required("expect_v"): EXPECT_V,
+    }
+)
+async def ws_devices_rollback(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Roll a device back to an earlier stored version over the panel (SET-08, D-02, D-17).
+
+    Calls ``review_actions.async_rollback_version`` — the shared activation
+    path — with ``expect_v`` the active version read from
+    ``powerguesser/devices/detail``: a device whose active version moved, a
+    device that is no longer confirmed, an unknown version, the active version or
+    a rolled-back merge version answers ``conflict`` and changes nothing. A plain
+    ``ValueError`` of the rollback backend (its "unknown / active / rolled-back"
+    refusals) is mapped to ``conflict`` too, never to ``invalid_request``
+    (RESEARCH P8, D-17). The chosen version becomes active, later versions stay
+    stored (D-22), and the entity ids, unique ids and energy total are unchanged.
+    """
+
+    async def action(hub: Any) -> None:
+        try:
+            await review_actions.async_rollback_version(
+                hub,
+                str(msg["uuid"]),
+                int(msg["target_v"]),
+                expect_v=int(msg["expect_v"]),
+            )
+        except review_actions.ProposalStale:
+            raise
+        except ValueError as err:
+            # RESEARCH P8: every unselectable version answers the typed conflict,
+            # never invalid_request. The shared backend's ValueError is the
+            # "unknown version / already active / rolled-back merge" refusal.
+            raise review_actions.ProposalStale(str(err)) from err
+
+    await _run_action(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/devices/rename",
+        vol.Required("uuid"): SIG,
+        vol.Required("name"): str,
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_devices_rename(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Rename a confirmed device over the panel (SET-09, D-03, D-18, D-27).
+
+    Calls ``review_actions.async_rename_device`` — the shared rename path —
+    with ``expect`` the detail's ``name_expect`` token, so a rename from a tab that
+    read the device before another rename (another tab) answers
+    ``conflict`` and writes nothing (D-27). The name is sent exactly as typed;
+    ``normalise_name`` is the only judge and ``InvalidName`` stays ahead of the
+    generic mapping (``name_invalid``). A retired or unconfirmed device answers
+    ``conflict``. Entity ids and energy totals never change (D-18).
+    """
+
+    async def action(hub: Any) -> None:
+        await review_actions.async_rename_device(
+            hass,
+            hub.entry,
+            hub,
+            str(msg["uuid"]),
+            _raw_name(msg["name"]),
+            expect=msg["expect"],
         )
 
     await _run_action(hass, connection, msg, action)
@@ -2615,6 +2862,512 @@ async def ws_validation_run(
     await _run_learning(hass, connection, msg, action)
 
 
+@admin_command({vol.Required("type"): "powerguesser/settings/learning/state"})
+async def ws_settings_learning_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the settings cards' slice of the Training read model (SET-03, D-13).
+
+    The schema accepts no field besides ``type``. A memory-only read: no Store,
+    no executor job and no write, so a card's re-read can never move a stored
+    value or a token. Each card reads and re-bases only its own section.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"state": learning_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/options/save",
+        # Only a JSON boolean each: ``"true"`` and ``1`` are refused by the
+        # schema (invalid_format) before any action runs, never coerced. Home
+        # Assistant's ``cv.boolean`` would accept both, so it is not used here.
+        vol.Required(CONF_SHARE_NAMES): bool,
+        vol.Required(CONF_TRUNCATION_GUARD): bool,
+        vol.Required(CONF_VALIDATE_AFTER_LEARNING): bool,
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_settings_options_save(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Save the Learning options and answer the re-based state (SET-03, SET-07, D-13).
+
+    One guarded write through :func:`settings_actions.async_save_options`: the
+    section token is compared under the review lock and the three booleans merged
+    into the live options. Saving identical values answers ok and writes nothing;
+    a token mismatch answers ``conflict`` and writes nothing (D-14). The answer
+    carries the new read model (including the new ``expect``), so the card re-bases
+    from it rather than from a second read.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_save_options(
+            hub,
+            {
+                CONF_SHARE_NAMES: msg[CONF_SHARE_NAMES],
+                CONF_TRUNCATION_GUARD: msg[CONF_TRUNCATION_GUARD],
+                CONF_VALIDATE_AFTER_LEARNING: msg[CONF_VALIDATE_AFTER_LEARNING],
+            },
+            expect=msg["expect"],
+        )
+        return {"state": learning_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/budget/save",
+        **_BUDGET_FIELDS,
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_settings_budget_save(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Save the Token and cost limits and answer the re-based state (SET-03, S74).
+
+    One guarded write through :func:`settings_actions.async_save_budget`: the
+    numeric range guard runs first, then the cross-field learning rules, then
+    the ``budget`` section is merged into the live options under the review lock. A
+    value outside its range answers ``value_out_of_range`` on that field, a cost
+    limit without both prices answers ``cost_limit_needs_prices`` on the limit, a
+    per-call maximum above the run cap answers ``max_tokens_above_run_cap`` on that
+    field, and a boolean answers ``invalid_request`` — never coerced, nothing
+    written (T-22-14). The answer carries the new read model, so every card
+    re-bases from it rather than from a second read.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_save_budget(
+            hub,
+            {
+                CONF_MAX_TOKENS: msg[CONF_MAX_TOKENS],
+                CONF_RUN_INPUT_TOKENS: msg[CONF_RUN_INPUT_TOKENS],
+                CONF_RUN_OUTPUT_TOKENS: msg[CONF_RUN_OUTPUT_TOKENS],
+                CONF_MONTH_INPUT_TOKENS: msg[CONF_MONTH_INPUT_TOKENS],
+                CONF_MONTH_OUTPUT_TOKENS: msg[CONF_MONTH_OUTPUT_TOKENS],
+                CONF_PRICE_INPUT: msg[CONF_PRICE_INPUT],
+                CONF_PRICE_OUTPUT: msg[CONF_PRICE_OUTPUT],
+                CONF_MONTH_COST_LIMIT: msg[CONF_MONTH_COST_LIMIT],
+            },
+            expect=msg["expect"],
+        )
+        return {"state": learning_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/schedule/save",
+        # Bounded strings: the value rules (the mode set, the weekday set, the time
+        # shape) belong to the save, which answers value_out_of_range on the field,
+        # never the schema's untyped invalid_format. The bounds are the T-22-17
+        # DoS guard.
+        vol.Required(CONF_SCHEDULE): vol.All(str, vol.Length(min=0, max=16)),
+        vol.Required(CONF_SCHEDULE_WEEKDAY): vol.All(str, vol.Length(min=0, max=8)),
+        vol.Required(CONF_SCHEDULE_TIME): vol.All(str, vol.Length(min=0, max=8)),
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_settings_schedule_save(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Save the Schedule and answer the re-based state (SET-03, S75; TRAIN-07).
+
+    One guarded write through :func:`settings_actions.async_save_schedule`: the
+    mode, weekday and time are validated first (a bad value answers
+    ``value_out_of_range`` on its field), then the ``schedule`` section is merged
+    into the live options under the review lock, which re-arms the schedule with no
+    reload (D-07). The answer carries the new read model.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_save_schedule(
+            hub,
+            {
+                CONF_SCHEDULE: msg[CONF_SCHEDULE],
+                CONF_SCHEDULE_WEEKDAY: msg[CONF_SCHEDULE_WEEKDAY],
+                CONF_SCHEDULE_TIME: msg[CONF_SCHEDULE_TIME],
+            },
+            expect=msg["expect"],
+        )
+        return {"state": learning_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/settings/llm/state"})
+async def ws_settings_llm_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the LLM endpoint card's read model (SET-01, D-13).
+
+    The schema accepts no field besides ``type``. A memory-only read: no Store,
+    no executor job and no write, so a card's re-read can never move a stored
+    value or the section token. The key itself is never read here — only the
+    ``llm_api_key_set`` boolean (D-09, T-22-19).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"state": llm_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/llm/save",
+        # The key travels ONLY as ``token`` (Home Assistant's own REDACT_KEYS
+        # redacts the websocket debug log by this name, D-09, T-22-19); the field
+        # it is stored to is llm_api_key, mapped server-side.
+        vol.Required("base_url"): LLM_BASE_URL,
+        vol.Required("model"): LLM_MODEL_FIELD,
+        vol.Optional("token"): LLM_TOKEN_FIELD,
+        vol.Optional("clear_key", default=False): bool,
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_settings_llm_save(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Save and test the LLM endpoint (SET-01, D-15).
+
+    One write through :func:`settings_actions.SettingsManager.async_save_llm`: the
+    ``llm`` section token is compared under the review lock, ``already_running`` is
+    refused while a job runs and the proposed values are probed in a single-flight
+    background job. The answer carries the live read model at once (job
+    ``running``); the card then polls ``settings/llm/state``. An immediate
+    ``invalid_url``/``model_required`` refusal lands on its field, a blank URL with
+    an endpoint saved removes all four keys and probes nothing (D-25). Nothing is
+    ever saved unless the probe passes.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await hub.settings.async_save_llm(
+            {
+                "base_url": msg["base_url"],
+                "model": msg["model"],
+                "token": msg.get("token"),
+                "clear_key": msg.get("clear_key", False),
+            },
+            expect=msg["expect"],
+        )
+        return {"state": llm_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/consent/grant",
+        # The echoed origin and the strict JSON boolean (never a coerced "true").
+        vol.Required("endpoint"): CONSENT_ENDPOINT_FIELD,
+        vol.Required("names"): bool,
+    }
+)
+async def ws_settings_consent_grant(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Grant LLM learning consent for exactly the displayed endpoint and names (SET-06).
+
+    One shared write through :func:`settings_actions.async_grant_consent` (the same
+    function the Repairs consent flow uses, D-16): the echoed origin and names flag
+    are compared with the live saved settings under the review lock, and a drift
+    refuses ``endpoint_changed`` — after re-running
+    ``supervisor._async_check_consent(immediate=True)`` — granting nothing, so the
+    panel can never grant for settings other than the ones it showed (T-22-28). The
+    answer carries the live LLM read model (the block switches to ``granted``).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_grant_consent(
+            hass,
+            hub.entry,
+            endpoint=msg["endpoint"],
+            names=msg["names"],
+        )
+        return {"state": llm_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/llm/consent_preview",
+        # Both fields optional: the card asks with a draft base URL on its change
+        # event, or with the toggled names flag, or with neither (the stored
+        # values). No other field is accepted.
+        vol.Optional("base_url"): CONSENT_PREVIEW_URL_FIELD,
+        vol.Optional("share_names"): bool,
+    }
+)
+async def ws_settings_llm_consent_preview(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer whether a consent-coupled edit would ask for consent again (SET-06, D-16).
+
+    Read-only and memory-only: :func:`settings_actions.consent_preview` compares the
+    given values (or the stored ones) with the live consent record. No request
+    reaches the endpoint, no token is accepted and nothing is written, so the notice
+    a card shows before saving can never probe or block a Save.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {
+            "state": {
+                "needs_consent": settings_actions.consent_preview(
+                    hass,
+                    hub.entry,
+                    base_url=msg.get("base_url"),
+                    share_names=msg.get("share_names"),
+                )
+            }
+        }
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/settings/phases/state"})
+async def ws_settings_phases_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the Phase power card's read model (SET-04, D-13, S77).
+
+    The schema accepts no field besides ``type``. A memory-only read of the saved
+    phase ids, the invert flag, the server-built power-sensor choice list and the
+    ``phases`` section token: no Store, no executor job and no write, so a card's
+    re-read can never move a stored value or the token.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"state": phases_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/phases/save",
+        # Each id accepts null or a bounded string (a blank select is unmapped);
+        # the value rules live in the save, so a bad id answers a typed refusal,
+        # never the schema's untyped invalid_format.
+        vol.Required("l1"): PHASE_ID_FIELD,
+        vol.Required("l2"): PHASE_ID_FIELD,
+        vol.Required("l3"): PHASE_ID_FIELD,
+        # A strict JSON boolean: ``"true"`` and ``1`` are refused by the schema,
+        # never coerced (the admin's explicit checkbox value is what is saved).
+        vol.Required("invert"): bool,
+        vol.Required("expect"): EXPECT,
+    }
+)
+async def ws_settings_phases_save(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Save the phase mapping and answer the re-based state (SET-04, S77).
+
+    One guarded write through :func:`settings_actions.async_save_phases`: the
+    ``phases`` section token is compared under the review lock and the four phase
+    keys are merged into the live options with no reload (the update listener
+    rebuilds the hub's channels live). The refusals keep the shared phase
+    rules' codes and precedence (`duplicate_phase` card-level first, then
+    `phase_self_reference`/`phase_is_source` on their field in the fixed
+    l1/l2/l3 order), then the D-24 `not_power_sensor` rule for a typed id. Nothing
+    is written on any refusal. The answer carries the new read model, so the card
+    re-bases from it rather than from a second read.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_save_phases(
+            hub,
+            {
+                CONF_PHASE_L1: msg["l1"],
+                CONF_PHASE_L2: msg["l2"],
+                CONF_PHASE_L3: msg["l3"],
+                CONF_INVERT_PHASES: msg["invert"],
+            },
+            expect=msg["expect"],
+        )
+        return {"state": phases_settings_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/phases/check",
+        # Optional like the save's ids (a draft mapping the card has not saved
+        # yet); each absent field falls back to the stored value.
+        vol.Optional("l1"): PHASE_ID_FIELD,
+        vol.Optional("l2"): PHASE_ID_FIELD,
+        vol.Optional("l3"): PHASE_ID_FIELD,
+    }
+)
+async def ws_settings_phases_check(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Run the live phase-sum check, read-only (SET-04, S77).
+
+    Answers ``{state: {result, phase_w, grid_w}}`` through
+    :func:`settings_actions.phase_check`, using the given draft ids or the stored
+    ones. It reads the state machine only: it never writes, so it can never block a
+    Save, move a section token or change the invert setting (the card's own rule).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        entry = getattr(hub, "entry", None)
+        mapped = {
+            key: value
+            for key, value in (
+                (CONF_PHASE_L1, msg.get("l1")),
+                (CONF_PHASE_L2, msg.get("l2")),
+                (CONF_PHASE_L3, msg.get("l3")),
+            )
+            if value
+        }
+        if entry is not None:
+            # The message carries the WIRE keys (l1/l2/l3) while `mapped` is keyed
+            # by the OPTION keys (phase_l1/phase_l2/phase_l3): the two key spaces
+            # differ, so a field the card SENT -- `null` included -- is a draft
+            # request to clear it and must never fall back to the stored id (S77).
+            # Only a field the message omits entirely falls back to the stored
+            # value (the schema keeps all three optional).
+            for wire, key in (
+                ("l1", CONF_PHASE_L1),
+                ("l2", CONF_PHASE_L2),
+                ("l3", CONF_PHASE_L3),
+            ):
+                if wire in msg:
+                    continue
+                stored = settings.option(entry, key)
+                if stored:
+                    mapped[key] = str(stored)
+        result, phase_w, grid_w = settings_actions.phase_check(
+            hub.hass, hub, mapped
+        )
+        return {
+            "state": {
+                "result": str(result),
+                "phase_w": phase_w,
+                "grid_w": grid_w,
+            }
+        }
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command({vol.Required("type"): "powerguesser/sessions/state"})
+async def ws_sessions_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the Plug sessions card's read model (SET-05, D-23, S78).
+
+    The schema accepts no field besides ``type``. A memory-only read of the running
+    and earlier sessions, the candidate/device target choices and the capped
+    power-sensor plug list: no Store, no executor job and no write, so a card's
+    re-read can never move a stored session or a choice.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"state": sessions_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/sessions/start",
+        # The plug id, the target value and an optional planned end, each bounded
+        # as a DoS guard; the value rules live in the save, so a bad id answers a
+        # typed refusal, never the schema's untyped invalid_format.
+        vol.Required("plug"): SESSION_PLUG_FIELD,
+        vol.Required("target"): SESSION_TARGET_FIELD,
+        vol.Optional("end"): SESSION_END_FIELD,
+    }
+)
+async def ws_sessions_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a plug session and answer the re-based state (SET-05, S78; D-10, D-23, D-24).
+
+    One guarded call through :func:`settings_actions.async_start_session`: the
+    shared checks run under the review lock (so two tabs cannot both start
+    the same plug, T-22-37), the D-24 power-sensor rule validates the plug, and a
+    refusal keeps the shared rule's code on the card's field (plug / target / end).
+    Nothing is written on a refusal. The answer carries the new read model, so the
+    card re-reads both lists from it rather than from a second read.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_start_session(
+            hub, msg["plug"], msg["target"], msg.get("end")
+        )
+        return {"state": sessions_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/sessions/end",
+        # ``session_id`` (never ``id``: Home Assistant reserves the message's own
+        # ``id`` field, so a payload field named ``id`` would be validated as the
+        # request id).
+        vol.Required("session_id"): SESSION_ID_FIELD,
+    }
+)
+async def ws_sessions_end(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """End a running plug session and answer the re-based state (SET-05, S78; D-11, D-25).
+
+    One guarded call through :func:`settings_actions.async_end_session`: the
+    session is looked up and closed under the review lock, and an unknown or
+    already ended id answers ``target_gone`` (the code the session rules always
+    used, owner decision D-25). There is no expect token (D-23) and nothing is written on a
+    refusal. The answer carries the new read model, so the card re-reads both lists.
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_end_session(hub, msg["session_id"])
+        return {"state": sessions_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
 @callback
 def async_register_commands(hass: HomeAssistant) -> None:
     """Register every ``powerguesser/*`` command.
@@ -2640,6 +3393,8 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_devices_proposal_discard)
     websocket_api.async_register_command(hass, ws_devices_merge_start)
     websocket_api.async_register_command(hass, ws_devices_merge_undo)
+    websocket_api.async_register_command(hass, ws_devices_rollback)
+    websocket_api.async_register_command(hass, ws_devices_rename)
     websocket_api.async_register_command(hass, ws_capture_state)
     websocket_api.async_register_command(hass, ws_capture_start)
     websocket_api.async_register_command(hass, ws_capture_stop)
@@ -2668,6 +3423,20 @@ def async_register_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_learning_history)
     websocket_api.async_register_command(hass, ws_learning_cancel)
     websocket_api.async_register_command(hass, ws_validation_run)
+    websocket_api.async_register_command(hass, ws_settings_learning_state)
+    websocket_api.async_register_command(hass, ws_settings_options_save)
+    websocket_api.async_register_command(hass, ws_settings_budget_save)
+    websocket_api.async_register_command(hass, ws_settings_schedule_save)
+    websocket_api.async_register_command(hass, ws_settings_llm_state)
+    websocket_api.async_register_command(hass, ws_settings_llm_save)
+    websocket_api.async_register_command(hass, ws_settings_consent_grant)
+    websocket_api.async_register_command(hass, ws_settings_llm_consent_preview)
+    websocket_api.async_register_command(hass, ws_settings_phases_state)
+    websocket_api.async_register_command(hass, ws_settings_phases_save)
+    websocket_api.async_register_command(hass, ws_settings_phases_check)
+    websocket_api.async_register_command(hass, ws_sessions_state)
+    websocket_api.async_register_command(hass, ws_sessions_start)
+    websocket_api.async_register_command(hass, ws_sessions_end)
 
 
 async def async_setup_panel(hass: HomeAssistant, entry: Any) -> None:

@@ -223,7 +223,10 @@ export type DialogKind =
   // Phase 20: the Training cancel confirm dialog. The dialog overrides both its
   // cancel and submit labels, so its `${kind}.*` fallbacks are never resolved
   // (like `mrgundo`).
-  | "trcancel";
+  | "trcancel"
+  // Phase 22: the device roll-back confirm dialog. It overrides both its cancel
+  // and its submit label, so its `${kind}.*` fallbacks are never resolved either.
+  | "rbk";
 
 /** The submit label key of a dialog: its `*.cta` text, or `*.pending` while a
  *  request is in flight (UI-SPEC Dialogs, "submit label switches to its
@@ -427,6 +430,11 @@ export function toastKey(action: DialogKind): StringKey {
       // `cancelToastKey` (D-37); this kind never reaches `toastKey`, and the
       // cancelled wording is the closest completion toast.
       return "training.toast.cancelled";
+    case "rbk":
+      // The roll-back dialog's completion toast is raised by the panel with its
+      // `{v}` placeholder; this kind never reaches `toastKey`, and the rolled-back
+      // wording is the closest completion toast.
+      return "dev.toast.rolled_back";
   }
 }
 

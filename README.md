@@ -50,28 +50,34 @@ destination host, whether it is local or remote, the scheme, the model, the toke
 estimates, and whether entity names are included. A transport downgrade (for example HTTPS to
 HTTP) requires fresh consent.
 
-## What is new in 0.7.0 (Panel First)
+## What is new in 0.8.0 (Settings)
 
-0.7.0 builds on 0.6.0 "Share". It installs over 0.4.0 or later, including 0.6.1; restart Home
+0.8.0 builds on 0.7.0 "Panel First". It installs over 0.4.0 or later, including 0.7.0; restart Home
 Assistant after the update and do one hard browser refresh (Ctrl+Shift+R) so the panel picks up the
 new bundle.
 
-- **Training controls in the panel** - the **Training** tab starts a learning run through the same
-  gates as the `powerguesser.learn` service; a refused start names the reason in words with the next
-  action. While a run is going the tab shows its stage, the elapsed time and the tokens used against
-  the run caps (no percentage, no time remaining), **Cancel** ends it cleanly and a second start
-  works without a restart, and the tab lists the last 20 runs with their outcome, tokens and cost,
-  the next scheduled run, and **Run validation**. The run history starts empty on this update.
-- **A resemblance hint on Review** — a switched candidate that is close to a confirmed device shows
-  **Resembles {device}**. **Compare with {device}** and **Merge into {device}…** open the existing
-  compare and merge dialogs with that device preselected; nothing is compared or merged until you
-  press **Show comparison** or **Start merge**, and the hint never merges on its own. It is shown at
-  most once per candidate, never as a percentage, and never for a program candidate, a retired or
-  merge-pending device or a candidate already linked to a device. See
-  [The PowerGuesser panel](docs/PANEL.md).
+- **All settings are in the panel** - a **Settings** area at the bottom of the **Training** tab (**LLM
+  endpoint** with **Save and test** and the consent block, **Token and cost limits**, **Schedule**,
+  **Learning options**) and of the **Devices** tab (**Phase power**, **Plug sessions**). Each card saves
+  on its own and applies at once; the API key is write-only.
+- **The settings moved** - **Configure** now opens one screen that points to the panel and changes
+  nothing. If the panel is missing it says what to do, and the actions `powerguesser.learn` and
+  `powerguesser.backfill_device` keep working without it.
+- **Repairs notices open the right card** - a rejected API key and a reached limit each have a **Learn
+  more** button that lands on the card.
+- **Roll back… and Rename…** for a confirmed device, from the Devices tab.
+- **Two things are gone** - merging one confirmed device into another (delete the duplicate device in
+  Home Assistant instead, which **removes its entities**; it returns to **Review** as a candidate and
+  **Merge into…** adds it to the other device as a proposal), and the capture list, notes and
+  per-device totals of the old Configure screens (the panel shows the newest capture, and
+  `powerguesser.capture_list` returns every stored one with its own result, but no totals). See
+  [The PowerGuesser panel](docs/PANEL.md) and [Configuration](docs/CONFIGURATION.md).
 
 Earlier releases added:
 
+- **0.7.0 Panel First** — the **Training** tab (start, cancel and follow a learning run, the last 20
+  runs, the next scheduled run, **Run validation**) and a **resemblance hint** on Review (**Resembles
+  {device}**, never merges by itself).
 - **0.6.0 Share** — **Back-fill history…** for a confirmed device (preview first, nothing written
   until you press **Write back-filled history**, removable again), a redacted **profile file** built
   on the **Share** tab (schema v1, see [bundle-schema-v1.json](docs/bundle-schema-v1.json)), and its
@@ -136,14 +142,14 @@ PowerGuesser is licensed under the **Apache License, Version 2.0**. See [LICENSE
 2. Add the integration: **Settings → Devices & Services → Add Integration → PowerGuesser**.
    Setup detects your gross power sources and metered devices from the Energy dashboard. The
    sign self-check needs up to about 45 minutes of data before it can flag a problem.
-3. Open the integration's options and enter your LLM endpoint: base URL (ending in `/v1`), API
-   key if the endpoint needs one, and the model id. Saving runs a short capability test that
-   sends only a fixed test prompt — no household data.
+3. Open the PowerGuesser panel in the sidebar, go to its **Training** tab and enter your LLM
+   endpoint on the **LLM endpoint** card: base URL (ending in `/v1`), API key if the endpoint
+   needs one, and the model id. **Save and test** runs a short capability test that sends only a
+   fixed test prompt — no household data.
 4. Confirm the data-sharing notice, then start a learning run with the `powerguesser.learn`
    service. Learning needs at least 7 days of usable history; validated candidates appear after
    about three weeks.
-5. Review candidates under **Review device candidates** — in the options flow, or in the
-   PowerGuesser panel in the sidebar — and confirm the ones you recognise.
+5. Review candidates on the panel's **Review** tab and confirm the ones you recognise.
    Confirming creates a device with power and energy sensors that PowerGuesser estimates
    locally. You can also **teach** a run directly: see [Capturing a device run](docs/CAPTURE.md).
 

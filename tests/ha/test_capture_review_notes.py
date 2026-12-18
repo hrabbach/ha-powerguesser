@@ -2,25 +2,26 @@
 
 A deliberate capture of a dismissed preview's shape stays visible in Review with
 a "similar to a candidate you dismissed" label note and a ``similar_dismissed``
-capture result; orphaned captures surface in Review either as a
-``captures_notice`` placeholder (when candidates remain) or as the
-``orphan_captures`` abort carrying the count, in the locked D-06 wording.
+capture result; orphaned captures surface in Review as ``orphan_count`` of the
+review list and as the ``capture_orphans`` Repairs issue carrying the count, in
+the locked D-06 wording.
 """
 
 import copy
+import itertools
 import json
 from pathlib import Path
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
-from custom_components.powerguesser.const import DOMAIN
+from custom_components.powerguesser import review_actions
+from custom_components.powerguesser.const import DOMAIN, ISSUE_CAPTURE_ORPHANS
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from tests.conftest import (
     async_fill_synth_buffer,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -95,19 +96,38 @@ async def _capture_window(
     )
 
 
-async def _dismiss(hass: HomeAssistant, entry: Any, sig_id: str) -> None:
-    """Dismiss a preview/candidate through the Review flow."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig_id}
+_IDS = itertools.count(1)
+
+
+async def _dismiss(entry: Any, sig_id: str) -> None:
+    """Dismiss a preview/candidate through the shared review backend."""
+    await review_actions.async_dismiss_candidate(entry.runtime_data, sig_id)
+
+
+async def _review_list(ws: Any) -> dict[str, Any]:
+    """The panel's review list: candidates, total and orphan_count."""
+    await ws.send_json({"id": next(_IDS), "type": "powerguesser/review/list"})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]
+
+
+def _orphan_wording() -> str:
+    """The description of the capture_orphans Repairs issue, the D-06 wording."""
+    strings = json.loads(
+        (
+            Path(__file__).resolve().parents[2]
+            / "custom_components"
+            / "powerguesser"
+            / "strings.json"
+        ).read_text(encoding="utf-8")
     )
-    await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "dismiss"}
-    )
+    return strings["issues"]["capture_orphans"]["description"]
 
 
 async def test_capture_of_dismissed_shape_is_visible_with_note(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -130,7 +150,7 @@ async def test_capture_of_dismissed_shape_is_visible_with_note(
         before
     )
 
-    await _dismiss(hass, entry, dismissed_id)
+    await _dismiss(entry, dismissed_id)
     assert hub.learning.review.decisions[dismissed_id]["status"] == "dismissed"
 
     # Capture the same run again as a new device: the preview matches D's boxes.
@@ -144,24 +164,38 @@ async def test_capture_of_dismissed_shape_is_visible_with_note(
     label = hub.learning.candidate_label(visible[0])
     assert label.endswith(" — similar to a candidate you dismissed")
 
+    # The panel's candidate view carries the same note as a flag.
+    ws = await hass_ws_client(hass)
+    await ws.send_json(
+        {
+            "id": next(_IDS),
+            "type": "powerguesser/review/candidate",
+            "signature_id": visible[0]["signature_id"],
+        }
+    )
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    assert answer["result"]["candidate"]["similar_dismissed"] is True
+
 
 async def test_review_shows_orphan_notice(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """The review form's captures_notice carries the D-06 wording for orphans, else ''."""
+    """The review list's orphan_count and the capture_orphans issue carry the D-06 count, else 0."""
     cand = make_switched_candidate("sig-toaster", "Toaster")
     entry, data = await _setup_capture(
         hass, energy_manager, std_prefs, hass_storage, candidates=[cand]
     )
     hub = entry.runtime_data
     on_ms, off_ms = data.kettle_runs[-1]
+    ws = await hass_ws_client(hass)
 
-    review = await async_open_options_step(hass, entry, "review")
-    assert review["type"] is FlowResultType.FORM
-    assert review["description_placeholders"]["captures_notice"] == ""
+    listed = await _review_list(ws)
+    assert listed["orphan_count"] == 0
 
     first = await _capture_window(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
     sig = first["target"]["id"]
@@ -172,51 +206,43 @@ async def test_review_shows_orphan_notice(
         target_type="candidate",
         target="Kettle",
     )
-    await _dismiss(hass, entry, sig)
+    await _dismiss(entry, sig)
     assert len(hub.captures.orphans()) == 2
 
-    review = await async_open_options_step(hass, entry, "review")
-    assert review["type"] is FlowResultType.FORM
-    notice = review["description_placeholders"]["captures_notice"]
-    assert "2 captured run(s)" in notice
-    assert "target no longer exists: reassign or delete" in notice
+    listed = await _review_list(ws)
+    assert listed["orphan_count"] == 2
+    issue = ir.async_get(hass).issues[(DOMAIN, ISSUE_CAPTURE_ORPHANS)]
+    assert issue.translation_placeholders["count"] == "2"
+    assert "target no longer exists: reassign or delete" in _orphan_wording()
 
 
 async def test_review_orphan_only_aborts_with_count(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: Any,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """With no candidates but an orphan capture, Review aborts orphan_captures; else no_candidates."""
+    """With no candidates but an orphan capture the list is empty and counts the orphan; else it counts none."""
     entry, data = await _setup_capture(hass, energy_manager, std_prefs, hass_storage)
     hub = entry.runtime_data
     on_ms, off_ms = data.kettle_runs[-1]
+    ws = await hass_ws_client(hass)
 
-    # No candidates and no captures: still aborts no_candidates.
-    result = await async_open_options_step(hass, entry, "review")
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "no_candidates"
+    # No candidates and no captures: the list is empty and counts no orphan.
+    listed = await _review_list(ws)
+    assert listed["candidates"] == []
+    assert listed["orphan_count"] == 0
 
     first = await _capture_window(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
     sig = first["target"]["id"]
-    await _dismiss(hass, entry, sig)
+    await _dismiss(entry, sig)
     assert hub.learning.visible_candidates() == []
     assert len(hub.captures.orphans()) == 1
 
-    result = await async_open_options_step(hass, entry, "review")
-    assert result["type"] is FlowResultType.ABORT
-    assert result["reason"] == "orphan_captures"
-    assert result["description_placeholders"]["count"] == "1"
-    strings = json.loads(
-        (
-            Path(__file__).resolve().parents[2]
-            / "custom_components"
-            / "powerguesser"
-            / "strings.json"
-        ).read_text(encoding="utf-8")
-    )
-    assert (
-        "target no longer exists: reassign or delete"
-        in strings["options"]["abort"]["orphan_captures"]
-    )
+    listed = await _review_list(ws)
+    assert listed["candidates"] == []
+    assert listed["orphan_count"] == 1
+    issue = ir.async_get(hass).issues[(DOMAIN, ISSUE_CAPTURE_ORPHANS)]
+    assert issue.translation_placeholders["count"] == "1"
+    assert "target no longer exists: reassign or delete" in _orphan_wording()

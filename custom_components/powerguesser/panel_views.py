@@ -14,14 +14,36 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from homeassistant.const import ATTR_FRIENDLY_NAME
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
 
-from . import review_actions
+from . import review_actions, settings, settings_actions
 from .capture import UNNAMED_CAPTURE_NAME
-from .const import CONF_SCHEDULE, DEFAULT_SCHEDULE
+from .consent import consent_valid, format_origin
+from .const import (
+    CONF_INVERT_PHASES,
+    CONF_LLM_API_KEY,
+    CONF_LLM_BASE_URL,
+    CONF_LLM_MODEL,
+    CONF_LLM_PROBE,
+    CONF_PHASE_L1,
+    CONF_PHASE_L2,
+    CONF_PHASE_L3,
+    CONF_SCHEDULE,
+    CONF_SHARE_NAMES,
+    DEFAULT_SCHEDULE,
+    DOMAIN,
+    ISSUE_LEARNING_CONSENT,
+    LEARNING_LIMITS,
+)
 from .engine.capture.earlier_runs import basis_days
 from .engine.learning.evidence import MIN_RHYTHM_RUNS
+from .engine.model import Role
 from .engine.validation.constants import MIN_COVERED_HOLDOUT_DAYS, MIN_USABLE_DAYS
+from .llm_client import endpoint_location, endpoint_origin
+from .review_store import resolve_session_target
 
 # A name is capped before it is sent (Pitfall 13): LLM labels are not normalised.
 NAME_SEND_MAX = 200
@@ -223,6 +245,62 @@ def _merge_undo_view(
     }
 
 
+# The closed set of version ``source`` words the card names (UI-SPEC S79).
+# Anything else (a hand-edited Store, a future source) reads "other".
+_VERSION_SOURCES = ("confirm", "proposal", "capture", "merge", "learning")
+
+
+def _versions_view(rec: Any, active_v: int | None) -> list[dict[str, Any]]:
+    """Every stored parameter version of a device, newest first (S79, D-17, D-22).
+
+    One row per stored version with exactly the six keys ``v``, ``source``,
+    ``accepted_at_ms``, ``active``, ``merge`` and ``undoes_merge``: no artefact,
+    score, parameter or state body is ever sent (T-22-08). ``source`` is mapped
+    through the closed set (:data:`_VERSION_SOURCES`), anything else "other".
+    ``merge`` is None for a non-merge version and ``{"rolled_back": bool}`` for a
+    merge version. ``undoes_merge`` is true for a row whose version lies below an
+    un-rolled merge version (rolling back to it would undo that merge), mirroring
+    ``config_flow._rollback_merge_note``. Owner decision D-22 sends every stored
+    version with no cap and no truncation flag; a version is added only by an
+    accepted change, so the list grows with deliberate admin actions (T-22-45).
+    """
+    if not isinstance(rec, Mapping):
+        return []
+    entries: list[tuple[int, str, int | None, dict[str, Any] | None]] = []
+    merge_versions: list[int] = []
+    for entry in rec.get("versions") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        v = _int_or_none(entry.get("v"))
+        if v is None:
+            continue
+        source = str(entry.get("source") or "")
+        if source not in _VERSION_SOURCES:
+            source = "other"
+        merge = entry.get("merge")
+        if isinstance(merge, Mapping):
+            if merge.get("rolled_back_at") is None:
+                merge_versions.append(v)
+            merge_view: dict[str, Any] | None = {
+                "rolled_back": merge.get("rolled_back_at") is not None
+            }
+        else:
+            merge_view = None
+        entries.append((v, source, _iso_to_ms(entry.get("accepted_at")), merge_view))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [
+        {
+            "v": v,
+            "source": source,
+            "accepted_at_ms": accepted,
+            "active": active_v is not None and v == active_v,
+            "merge": merge_view,
+            "undoes_merge": any(mv > v for mv in merge_versions),
+        }
+        for v, source, accepted, merge_view in entries
+    ]
+
+
 def _merge_candidates(hub: Any, kind: str) -> list[dict[str, Any]]:
     """The S25 "Add a candidate…" list: eligible visible switched candidates (D-09).
 
@@ -320,6 +398,14 @@ def device_detail(hub: Any, uuid: str) -> dict[str, Any]:
             "evidence": str(details.get("drift_evidence") or "insufficient"),
         },
         "proposal": _proposal_view(hub, uuid),
+        # Every stored parameter version, newest first (D-17, D-22, S79): the
+        # Versions card lists them all with no cap and no truncation flag.
+        "versions": _versions_view(rec, active_v),
+        # The token of the device's current name (D-27): the panel sends it back
+        # with a rename, the same function the rename guard compares. None for a
+        # missing, retired or unconfirmed record, so the panel never exposes a
+        # usable token for a device that cannot be renamed.
+        "name_expect": review_actions.device_name_token(hub.entry, rec),
         "active_v": active_v,
         "pending_merge": (
             _pending_merge_view(devices, uuid) if row["merge_pending"] else None
@@ -1067,6 +1153,190 @@ def learning_state_view(hub: Any) -> dict[str, Any]:
     }
 
 
+def learning_settings_view(hub: Any) -> dict[str, Any]:
+    """The settings cards' slice of the Training tab's read model (SET-03, D-13).
+
+    ``values`` carries **all fourteen** learning values (each stored value with its
+    default filled, so a card pre-fills what the settings really are) as one
+    flat mapping the cards slice by their own keys; ``limits`` is the server's own
+    eight numeric ranges (``const.LEARNING_LIMITS``), so a card's hint can never
+    disagree with the range the server enforces; and ``expect`` carries one
+    stale-guard token per section (``options``, ``budget``, ``schedule``) so each
+    card re-bases only its own slice. The keys are the stored option keys; none of
+    them is a secret, so no endpoint URL, model id or API key is read here at all.
+
+    A hub without an entry (not loaded) answers empty mappings rather than
+    raising: the command's own ``not_loaded`` check is the one gate.
+    """
+    entry = getattr(hub, "entry", None)
+    if entry is None:
+        return {"values": {}, "limits": {}, "expect": {}}
+    values: dict[str, Any] = {}
+    expect: dict[str, str] = {}
+    for section in settings.SECTION_NAMES:
+        values.update(settings.section_values(entry, section))
+        expect[section] = settings.section_token(entry, section)
+    return {
+        "values": values,
+        "limits": {key: dict(limit) for key, limit in LEARNING_LIMITS.items()},
+        "expect": expect,
+    }
+
+
+# A hostile or over-long endpoint-authored model name is cut before it is sent
+# (T-22-23): the panel renders it as a text binding, and the server caps it.
+LLM_MODEL_RETURNED_MAX = 256
+
+# The exact key set of the LLM card's read model (SET-02, D-09). Declared once and
+# asserted against the built mapping, so the answer can never grow a key by a dict
+# spread of the config entry — the key itself above all.
+LLM_SETTINGS_VIEW_KEYS: frozenset[str] = frozenset(
+    {"base_url", "model", "llm_api_key_set", "probe", "job", "expect", "consent"}
+)
+
+# The exact key set of the consent block (SET-06, plan 22-08). Pinned like the read
+# model: the block shows the saved endpoint and names setting, a computed estimate
+# and nothing else.
+CONSENT_VIEW_KEYS: frozenset[str] = frozenset(
+    {"state", "endpoint", "location", "transport", "model", "names", "estimate"}
+)
+
+# The block's three states (UI-SPEC S73).
+CONSENT_NO_ENDPOINT = "no_endpoint"
+CONSENT_NEEDED = "needed"
+CONSENT_GRANTED = "granted"
+
+
+def _consent_estimate(
+    hass: Any, endpoint: str, names_flag: bool
+) -> dict[str, Any] | None:
+    """The Repairs notice's size estimate, only for the same endpoint AND names.
+
+    The block never starts a payload preparation (RESEARCH, Discretion resolved):
+    it reuses the figures the open ``learning_consent`` issue already carries, and
+    only when that issue describes the very same origin and names string and both
+    figures are digit strings (``"unknown"`` when the prepare could not compute
+    them). Otherwise the size row is absent.
+    """
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_LEARNING_CONSENT)
+    if issue is None:
+        return None
+    data = issue.data if isinstance(issue.data, Mapping) else {}
+    names_str = "included" if names_flag else "not included"
+    if data.get("endpoint") != endpoint or data.get("names") != names_str:
+        return None
+    raw_bytes = data.get("bytes")
+    raw_tokens = data.get("tokens")
+    if not (isinstance(raw_bytes, str) and isinstance(raw_tokens, str)):
+        return None
+    if not (raw_bytes.isdigit() and raw_tokens.isdigit()):
+        return None
+    return {"bytes": int(raw_bytes), "tokens": int(raw_tokens)}
+
+
+def consent_settings_view(hub: Any) -> dict[str, Any]:
+    """The consent block of the LLM card's read model (SET-06, D-01, D-16).
+
+    Echo-bound by construction: every fact is derived from the SAVED endpoint and
+    the SAVED names option (never a draft), so the block an admin reads is exactly
+    what a grant will send. ``state`` is ``no_endpoint`` when nothing is saved (or
+    the stored URL is unparsable), ``granted`` when ``consent_valid`` holds for the
+    saved origin and names flag, else ``needed``. A hub without an entry or without
+    a supervisor answers the ``no_endpoint`` state rather than raising.
+    """
+    empty = {
+        "state": CONSENT_NO_ENDPOINT,
+        "endpoint": None,
+        "location": None,
+        "transport": None,
+        "model": None,
+        "names": None,
+        "estimate": None,
+    }
+    entry = getattr(hub, "entry", None)
+    supervisor = getattr(hub, "learning", None)
+    hass = getattr(hub, "hass", None)
+    if entry is None or supervisor is None or hass is None:
+        return empty
+    base_url = settings.data_value(entry, CONF_LLM_BASE_URL)
+    if not base_url:
+        return empty
+    try:
+        endpoint = format_origin(*endpoint_origin(str(base_url)))
+    except (ValueError, TypeError):
+        return empty
+    names_flag = bool(settings.option(entry, CONF_SHARE_NAMES, False))
+    granted = consent_valid(supervisor.consent.record, str(base_url), names_flag)
+    location = endpoint_location(str(base_url))
+    return {
+        "state": CONSENT_GRANTED if granted else CONSENT_NEEDED,
+        "endpoint": endpoint,
+        "location": "local" if location.local else "remote",
+        "transport": "https" if location.transport == "https" else "http",
+        "model": str(settings.data_value(entry, CONF_LLM_MODEL, "") or ""),
+        "names": names_flag,
+        "estimate": _consent_estimate(hass, endpoint, names_flag),
+    }
+
+
+def llm_settings_view(hub: Any) -> dict[str, Any]:
+    """The LLM endpoint card's read model (SET-01, D-13, D-15).
+
+    A NEW dict from a fixed key list, so no config-entry key can leak past it:
+    ``base_url``/``model`` (None when unset), ``llm_api_key_set`` (a boolean —
+    never the key, its length or a hash), ``probe`` (an allow-list copy of the
+    stored probe with the timestamp as epoch ms, the endpoint-authored
+    ``model_returned`` cut to :data:`LLM_MODEL_RETURNED_MAX` and the mismatch
+    flag), ``job`` (the manager's four non-secret fields), the ``llm`` section
+    token and the ``consent`` block (SET-06, plan 22-08). A hub without an entry or
+    without the manager answers empty/idle defaults rather than raising.
+    """
+    entry = getattr(hub, "entry", None)
+    idle_job = {
+        "status": "idle",
+        "code": None,
+        "started_ms": None,
+        "finished_ms": None,
+    }
+    if entry is None:
+        return {
+            "base_url": None,
+            "model": None,
+            "llm_api_key_set": False,
+            "probe": None,
+            "job": idle_job,
+            "expect": "",
+            "consent": consent_settings_view(hub),
+        }
+    raw_probe = settings.data_value(entry, CONF_LLM_PROBE)
+    probe: dict[str, Any] | None = None
+    if isinstance(raw_probe, Mapping):
+        returned = raw_probe.get("model_returned")
+        probe = {
+            "probed_at_ms": _iso_to_ms(raw_probe.get("probed_at")),
+            "model_returned": (
+                str(returned)[:LLM_MODEL_RETURNED_MAX]
+                if isinstance(returned, str) and returned
+                else None
+            ),
+            "model_mismatch": bool(raw_probe.get("model_mismatch")),
+        }
+    manager = getattr(hub, "settings", None)
+    job = manager.job_state() if manager is not None else idle_job
+    view = {
+        "base_url": settings.data_value(entry, CONF_LLM_BASE_URL) or None,
+        "model": settings.data_value(entry, CONF_LLM_MODEL) or None,
+        "llm_api_key_set": bool(settings.data_value(entry, CONF_LLM_API_KEY, "")),
+        "probe": probe,
+        "job": job,
+        "expect": settings.section_token(entry, settings.LLM_SECTION),
+        "consent": consent_settings_view(hub),
+    }
+    # By construction (SET-02, D-09): the answer is exactly the declared allow-list.
+    assert view.keys() == LLM_SETTINGS_VIEW_KEYS
+    return view
+
+
 def learning_history_view(hub: Any) -> list[dict[str, Any]]:
     """The finished runs, newest first (TRAIN-06; D-06, D-09).
 
@@ -1079,3 +1349,362 @@ def learning_history_view(hub: Any) -> list[dict[str, Any]]:
     if store is None:
         return []
     return [dict(record) for record in store.finished_runs()]
+
+
+# ---------------------------------------------------------------------------
+# The Phase power card's read model (Plan 22-09; SET-04, D-24, S77)
+# ---------------------------------------------------------------------------
+
+# The choice list cap (D-24, S77): the server sends at most this many power
+# sensors plus a truncation flag, so a hostile-friendly-name list stays bounded
+# (T-22-35). A sensor beyond the cap is still reachable through the card's own
+# "Other sensor" input, so no power sensor is ever unreachable.
+CHOICES_MAX = 300
+
+# The exact key set of the Phase power card's read model (D-13, S77). Pinned like
+# the LLM read model, so the answer cannot grow a key by a dict spread of the
+# config entry.
+PHASES_VIEW_KEYS: frozenset[str] = frozenset(
+    {
+        "l1",
+        "l2",
+        "l3",
+        "invert",
+        "choices",
+        "truncated",
+        "expect",
+        "grid_device_sensors",
+    }
+)
+
+
+def power_sensor_choices(hass: Any) -> tuple[list[dict[str, str]], bool]:
+    """The bounded power-sensor choice list and its truncation flag (D-24, S77).
+
+    Every ``sensor`` entity whose current state passes
+    :func:`settings_actions.is_power_sensor` — the SAME test a typed entity id is
+    validated with on save, so the list and the save can never disagree — as
+    ``{id, label}``, the friendly name or the bare id. Sorted by the casefolded
+    label then the id (a stable, locale-independent order) and cut to
+    :data:`CHOICES_MAX`; the second value is True when rows were dropped. Friendly
+    names are hostile input: they travel as plain strings and the panel renders
+    them as text bindings only (T-22-35).
+    """
+    rows: list[dict[str, str]] = []
+    for state in hass.states.async_all("sensor"):
+        if not settings_actions.is_power_sensor(hass, state.entity_id):
+            continue
+        label = state.attributes.get(ATTR_FRIENDLY_NAME)
+        rows.append(
+            {
+                "id": state.entity_id,
+                "label": str(label) if label else state.entity_id,
+            }
+        )
+    rows.sort(key=lambda row: (row["label"].casefold(), row["id"]))
+    return rows[:CHOICES_MAX], len(rows) > CHOICES_MAX
+
+
+def grid_device_sensors(hub: Any) -> list[dict[str, str]]:
+    """The power sensors on the grid meter's HA device, for the card's hint (D-14).
+
+    The source rule: walk the grid
+    channels in order, and for each of their entities that sits on a device take the
+    sensors of that device that are power sensors by their registered device class,
+    are not PowerGuesser's own and are not the grid entity itself; the first device
+    that has at least one such sensor answers. ``er.async_entries_for_device`` is
+    called with its default, which leaves disabled entities out. Rows are
+    ``{id, label}`` (the friendly name from the state, or the id) sorted by entity
+    id, and an empty list stands for "none found". The hint only informs: it maps
+    nothing and preselects nothing. Friendly names are hostile input and travel as
+    plain strings (T-23-06).
+    """
+    hass = getattr(hub, "hass", None)
+    model = getattr(hub, "model", None)
+    if hass is None or model is None:
+        return []
+    registry = er.async_get(hass)
+    for channel in model.gross_channels:
+        if channel.role != Role.GRID:
+            continue
+        for entity_id in channel.entity_ids:
+            registered = registry.async_get(entity_id)
+            if not registered or not registered.device_id:
+                continue
+            found = sorted(
+                other.entity_id
+                for other in er.async_entries_for_device(registry, registered.device_id)
+                if other.domain == "sensor"
+                and (
+                    other.device_class == "power"
+                    or other.original_device_class == "power"
+                )
+                and other.platform != DOMAIN
+                and other.entity_id != entity_id
+            )
+            if found:
+                rows: list[dict[str, str]] = []
+                for found_id in found:
+                    state = hass.states.get(found_id)
+                    label = state.attributes.get(ATTR_FRIENDLY_NAME) if state else None
+                    rows.append(
+                        {"id": found_id, "label": str(label) if label else found_id}
+                    )
+                return rows
+    return []
+
+
+def phases_settings_view(hub: Any) -> dict[str, Any]:
+    """The Phase power card's read model (SET-04, D-10, D-13, D-24, S77).
+
+    A NEW dict from a fixed key list: the three saved phase ids (None when
+    unmapped), the saved invert flag, the server-built choice list and its
+    truncation flag, the read-only ``grid_device_sensors`` hint rows (D-14, not a
+    setting) and the ``phases`` section token the card sends back with its
+    save (hashed over the raw ids, so a rename rewrite moves it — D-14). A hub
+    without an entry answers nulls and an empty token rather than raising; a hub
+    without a state machine answers an empty choice list.
+    """
+    hass = getattr(hub, "hass", None)
+    entry = getattr(hub, "entry", None)
+    choices: list[dict[str, str]] = []
+    truncated = False
+    if hass is not None:
+        choices, truncated = power_sensor_choices(hass)
+    grid_sensors = grid_device_sensors(hub)
+    if entry is None:
+        return {
+            "l1": None,
+            "l2": None,
+            "l3": None,
+            "invert": False,
+            "choices": choices,
+            "truncated": truncated,
+            "expect": "",
+            "grid_device_sensors": grid_sensors,
+        }
+    view = {
+        "l1": settings.option(entry, CONF_PHASE_L1) or None,
+        "l2": settings.option(entry, CONF_PHASE_L2) or None,
+        "l3": settings.option(entry, CONF_PHASE_L3) or None,
+        "invert": bool(settings.option(entry, CONF_INVERT_PHASES, False)),
+        "choices": choices,
+        "truncated": truncated,
+        "expect": settings.section_token(entry, settings.PHASE_SECTION),
+        "grid_device_sensors": grid_sensors,
+    }
+    assert view.keys() == PHASES_VIEW_KEYS
+    return view
+
+
+# ---------------------------------------------------------------------------
+# The Plug sessions card's read model (Plan 22-10; SET-05, D-23, D-24, S78)
+# ---------------------------------------------------------------------------
+
+# The earlier-sessions cut (S78): the server sends at most this many history rows
+# plus a truncation flag, so a long session list stays bounded. Running sessions
+# are never cut (a session ends by hand or at its planned end).
+SESSIONS_HISTORY_SENT = 20
+
+# The exact key set of the Plug sessions card's read model (S78). Pinned like the
+# LLM and Phase cards, so the answer cannot grow a key by a dict spread.
+SESSIONS_VIEW_KEYS: frozenset[str] = frozenset(
+    {"active", "history", "history_truncated", "targets", "plugs", "plugs_truncated"}
+)
+
+
+def _session_plug_label(hass: Any, plug: str) -> str | None:
+    """A session plug's friendly name, or its bare id (S78 row line 2)."""
+    if not plug:
+        return None
+    if hass is not None:
+        state = hass.states.get(plug)
+        if state is not None:
+            label = state.attributes.get(ATTR_FRIENDLY_NAME)
+            if label:
+                return _plain_name(label)
+    return _plain_name(plug)
+
+
+def _session_target_label(hub: Any, resolved: tuple[str, str]) -> str | None:
+    """The display label of a resolved session target (D-09, D-10).
+
+    The label rule: a visible
+    candidate's or a confirmed device's ``candidate_label``; a candidate no longer
+    visible reads its decision record's name/label, else the id; a device reads its
+    stored name, else the id. Never rewrites the record: the label is derived at
+    read time (SC3).
+    """
+    kind, ident = resolved
+    learning = getattr(hub, "learning", None)
+    if kind == "candidate":
+        if learning is not None:
+            cand = next(
+                (
+                    c
+                    for c in learning.visible_candidates()
+                    if c.get("signature_id") == ident
+                ),
+                None,
+            )
+            if cand is not None:
+                return _plain_name(learning.candidate_label(cand))
+            review = getattr(learning, "review", None)
+            decisions = getattr(review, "decisions", None)
+            dec = decisions.get(ident) if isinstance(decisions, Mapping) else None
+            dec = dec if isinstance(dec, Mapping) else {}
+            name = dec.get("name") or dec.get("label")
+            return _plain_name(name) if name else _plain_name(ident)
+        return _plain_name(ident)
+    devices = getattr(hub, "devices", None)
+    if learning is not None and devices is not None:
+        entry = next(
+            (e for e in devices.confirmed_entries() if e.get("device_uuid") == ident),
+            None,
+        )
+        if entry is not None:
+            return _plain_name(learning.candidate_label(entry))
+    rec = devices.record(ident) if devices is not None else None
+    if isinstance(rec, Mapping):
+        return _plain_name(rec.get("name") or ident)
+    return _plain_name(ident)
+
+
+def _session_targets_view(hub: Any) -> list[dict[str, Any]]:
+    """The target choice list: candidates then devices, sorted by label then value (S78).
+
+    Each row is ``{value, label, kind}``: ``value`` is the ``candidate_<sig>`` /
+    ``device_<uuid>`` the start command resolves, ``label`` the display name
+    (through ``_plain_name``) and ``kind`` ``candidate`` | ``device``, so the card
+    groups them into the two ``optgroup``s. The list is the server's own order:
+    casefolded label then value (a stable, locale-independent sort).
+    """
+    rows: list[dict[str, Any]] = []
+    learning = getattr(hub, "learning", None)
+    if learning is not None:
+        for cand in learning.visible_candidates():
+            sig_id = str(cand.get("signature_id") or "")
+            if not sig_id:
+                continue
+            rows.append(
+                {
+                    "value": f"candidate_{sig_id}",
+                    "label": _plain_name(learning.candidate_label(cand)),
+                    "kind": "candidate",
+                }
+            )
+    devices = getattr(hub, "devices", None)
+    if devices is not None and learning is not None:
+        for entry in devices.confirmed_entries():
+            device_uuid = str(entry.get("device_uuid") or "")
+            if not device_uuid:
+                continue
+            rows.append(
+                {
+                    "value": f"device_{device_uuid}",
+                    "label": _plain_name(learning.candidate_label(entry)),
+                    "kind": "device",
+                }
+            )
+    rows.sort(key=lambda row: ((row["label"] or "").casefold(), row["value"]))
+    return rows
+
+
+def sessions_view(hub: Any) -> dict[str, Any]:
+    """The Plug sessions card's read model (SET-05, D-23, D-24, S78).
+
+    A NEW dict from a fixed key list: ``active`` are the running rows
+    (``id, plug, plug_label, target_label, started_ms, planned_end_ms``),
+    ``history`` the earlier rows
+    (``id, plug_label, target_label, started_ms, ended_ms, end_reason``) — every
+    session not active, newest first by start then session id, cut to
+    :data:`SESSIONS_HISTORY_SENT` with ``history_truncated`` — ``targets`` the
+    candidate/device choice rows sorted by label then value, and ``plugs`` the
+    capped power-sensor list of plan 22-09 with ``plugs_truncated`` (D-24). No
+    expect token: sessions are actions guarded by the review lock and their typed
+    refusals (D-23).
+
+    A session whose target no longer resolves reads a null ``target_label`` (the
+    card prints ``settings.sessions.target_gone``); a stored session whose planned
+    end has passed but whose end callback has not yet run is absent from
+    ``active_sessions(now)`` and appears in history with a null ``ended_ms``
+    (rendered ``common.na``), never crashing the read (review L241@8bd6713e). A hub
+    without a state machine answers an empty plug list; a hub without a review store
+    answers empty lists.
+    """
+    hass = getattr(hub, "hass", None)
+    plugs: list[dict[str, str]] = []
+    plugs_truncated = False
+    if hass is not None:
+        plugs, plugs_truncated = power_sensor_choices(hass)
+    targets = _session_targets_view(hub)
+    review = getattr(getattr(hub, "learning", None), "review", None)
+    if review is None:
+        view = {
+            "active": [],
+            "history": [],
+            "history_truncated": False,
+            "targets": targets,
+            "plugs": plugs,
+            "plugs_truncated": plugs_truncated,
+        }
+        assert view.keys() == SESSIONS_VIEW_KEYS
+        return view
+
+    now = dt_util.utcnow()
+    active_sessions = review.active_sessions(now)
+    active_ids = {s.get("session_id") for s in active_sessions}
+    decisions = getattr(review, "decisions", {})
+    devices = getattr(hub, "devices", None)
+    device_lookup = getattr(devices, "record", None) if devices is not None else None
+
+    def _label(session: Mapping[str, Any]) -> str | None:
+        if not callable(device_lookup):
+            return None
+        resolved = resolve_session_target(session, decisions, device_lookup)
+        return None if resolved is None else _session_target_label(hub, resolved)
+
+    def _start_key(session: Mapping[str, Any]) -> tuple[str, str]:
+        return (str(session.get("start_ts") or ""), str(session.get("session_id") or ""))
+
+    active_rows = [
+        {
+            "id": str(session.get("session_id") or ""),
+            "plug": str(session.get("plug_entity_id") or ""),
+            "plug_label": _session_plug_label(
+                hass, str(session.get("plug_entity_id") or "")
+            ),
+            "target_label": _label(session),
+            "started_ms": _iso_to_ms(session.get("start_ts")),
+            "planned_end_ms": _iso_to_ms(session.get("planned_end_ts")),
+        }
+        for session in sorted(active_sessions, key=_start_key, reverse=True)
+    ]
+    history = [s for s in review.sessions if s.get("session_id") not in active_ids]
+    history.sort(key=_start_key, reverse=True)
+    history_truncated = len(history) > SESSIONS_HISTORY_SENT
+    history_rows = [
+        {
+            "id": str(session.get("session_id") or ""),
+            "plug_label": _session_plug_label(
+                hass, str(session.get("plug_entity_id") or "")
+            ),
+            "target_label": _label(session),
+            "started_ms": _iso_to_ms(session.get("start_ts")),
+            "ended_ms": _iso_to_ms(session.get("end_ts")),
+            "end_reason": (
+                str(session["end_reason"]) if session.get("end_reason") else None
+            ),
+        }
+        for session in history[:SESSIONS_HISTORY_SENT]
+    ]
+    view = {
+        "active": active_rows,
+        "history": history_rows,
+        "history_truncated": history_truncated,
+        "targets": targets,
+        "plugs": plugs,
+        "plugs_truncated": plugs_truncated,
+    }
+    assert view.keys() == SESSIONS_VIEW_KEYS
+    return view

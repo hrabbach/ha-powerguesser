@@ -161,7 +161,7 @@ example a local collection server that accepts the bundle schema in
 
 - The value must be an **https** URL with a host and **no userinfo, query or fragment**. Anything else
   fails closed: `resolve_endpoint` (in `share_upload.py`) returns `None` and no request is ever made.
-- There is **no options-flow field** for it. Set it in the entry's options directly: with
+- There is **no field in the panel** for it. Set it in the entry's options directly: with
   `hass.config_entries.async_update_entry(entry, options={**entry.options, "share_endpoint": url})`
   from a script, or in `.storage/core.config_entries` while Home Assistant is stopped.
 - The consent is bound to the endpoint **origin** (scheme, host and port). A change of the origin pauses
@@ -364,6 +364,6 @@ Past release notes live in `docs/releases/`.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system overview, component diagram, and the
   engine/HA-layer boundary you must respect when writing code.
 - [CONFIGURATION.md](CONFIGURATION.md) — how the integration is configured (config flow,
-  options flow, stores) — useful context for config-flow and learning tests.
+  settings in the panel, stores) — useful context for config-flow and learning tests.
 - [TESTING.md](TESTING.md) — the test suite in more detail.
 - [PANEL.md](PANEL.md) — the review panel the frontend builds.

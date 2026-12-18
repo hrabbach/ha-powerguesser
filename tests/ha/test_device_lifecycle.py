@@ -216,11 +216,12 @@ async def test_delete_returns_candidate_and_reconfirm_restores_identity(
     # Re-confirm: same uuid -> same unique_ids, restored entity_id, energy kept.
     # The kettle was the last visible candidate, so the review step returns to
     # the confirmed device entry (Review contract C2, Plan 04-10).
-    res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
-    assert res["type"] is FlowResultType.FORM
-    assert res["step_id"] == "review"
-    re_opts = res["data_schema"].schema["candidate"].config["options"]
-    assert [o["value"] for o in re_opts] == [f"device_{dev_uuid}"]
+    re_uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
+    assert re_uuid == dev_uuid
+    assert entry.runtime_data.learning.visible_candidates() == []
+    assert [
+        e["option_value"] for e in entry.runtime_data.devices.confirmed_entries()
+    ] == [f"device_{dev_uuid}"]
     new_sub = _sub_for(entry, "Kettle")
     assert new_sub.data["device_uuid"] == dev_uuid
     assert new_sub.unique_id == dev_uuid

@@ -31,19 +31,30 @@ import type {
   DeviceProposal,
   DeviceRow,
   DeviceValidation,
+  DeviceVersion,
   DismissedRun,
   HomeAssistant,
+  LearningLimits,
   LearningMonth,
   LearningRunProgress,
   LearningRunRecord,
+  LearningSettingsState,
   LearningState,
+  LlmSettingsState,
   MergeOutcome,
   MergeTarget,
   MergeUndo,
+  PhaseCheckState,
+  PhaseChoice,
+  PhaseSettingsState,
   PreviewView,
   ReportView,
   ResidualAnswer,
   RunTrace,
+  SessionActiveRow,
+  SessionHistoryRow,
+  SessionTarget,
+  SessionsState,
   ShareBuild,
   ShareRow,
   ShareSection,
@@ -57,7 +68,7 @@ import type {
 import { SHARE_CATEGORIES } from "../src/lib/api.ts";
 import type { StringKey } from "../src/i18n/en.ts";
 import { previewKey } from "../src/lib/capture-view.ts";
-import { formatBytes, formatWhen } from "../src/lib/format.ts";
+import { formatBytes, formatCount, formatWhen } from "../src/lib/format.ts";
 import { t, type Lang } from "../src/lib/i18n.ts";
 import { PRIVACY_FACTS, privacyFact } from "../src/lib/privacy-facts.ts";
 import { exportFileName } from "../src/lib/share-view.ts";
@@ -86,6 +97,10 @@ export interface ClickSpec {
   /** With `inner` on a select: the option value to choose, then a `change`
    *  event, as a pointer choice would fire it. */
   value?: string;
+  /** With `inner`: the text to put into the element, then an `input` and a
+   *  `change` event (plan 22-11), so a settings draft is typed and committed the
+   *  way a person types and leaves the field. */
+  type?: string;
   /** A key to press on the matched element (its inner button, or the element).
    *  `Enter`/`Space` on a `<button>` focus and activate it the way a real press
    *  does (`pg-button` carries no key handler of its own, so only a real
@@ -118,6 +133,15 @@ export interface Scenario {
   /** When true the mount runs offline (`hass.connected` false), so the panel's
    *  write controls are `aria-disabled` and stay focusable (UI-SPEC Banners). */
   offline?: boolean;
+  /** The route Home Assistant hands the panel, set on the panel before it is
+   *  mounted (Phase 23: a deep link opened cold). */
+  route?: unknown;
+  /** The route set on the mounted panel after the steps (a deep link that arrives
+   *  while the panel is open); the frame count at that moment is recorded. */
+  routeAfter?: unknown;
+  /** Record the grid-meter line's box on every animation frame from the mount and a
+   *  mark before the steps, after each press and at the end (Phase 23, D-14: V11). */
+  gridLine?: boolean;
   /** Extra milliseconds to wait after the steps before the probes run. A write
    *  scenario flips a button's fill (outlined to filled) and `pg-button` fades
    *  its background over 120 ms; the contrast probe must not read a frame in the
@@ -1929,6 +1953,67 @@ export const surfaces: Record<string, Surface> = {
       [1280, 900],
     ],
     scenarios: resemblesScenarios(),
+  },
+  // --- Plan 22-11: the Settings surfaces (UI-SPEC S70-S81, matrix 127-147) -----
+  // `settings` opens the Training tab and audits its Settings area (the LLM card
+  // with its consent block, the limits, schedule and options cards);
+  // `settings-devices` opens the Devices tab and audits its Settings area (the
+  // phases card with its live check, the plug-sessions card); `versions` opens a
+  // device detail and audits the Versions card with the roll-back and rename
+  // dialogs. Five widths each, like the training and resembles surfaces: the
+  // 320 px floor, the 360 px phone reference, the 640x450 cell (a 1280x900 window
+  // at 200 % zoom), 768 and 1280 px.
+  settings: {
+    open: [{ tag: "button", key: "tab.training" }],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: settingsScenarios(),
+  },
+  // --- Phase 23 plan 01: the deep-link surface (D-09, D-19) --------------------
+  // No UI-SPEC exists for this phase; the plan's matrix binds. `open` is empty:
+  // each scenario sets the route itself (before the mount, or after its steps) and
+  // the panel opens the Training tab on its own. Five widths, like the settings
+  // surfaces: 4 themes x 2 languages x 5 widths = 40 page loads.
+  "deep-link": {
+    open: [],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: deepLinkScenarios(),
+  },
+  "settings-devices": {
+    open: [{ tag: "button", key: "tab.devices" }],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: settingsDevicesScenarios(),
+  },
+  versions: {
+    open: [
+      { tag: "button", key: "tab.devices" },
+      { tag: "pg-device-row", index: 0 },
+    ],
+    widths: [
+      [320, 640],
+      [360, 740],
+      [640, 450],
+      [768, 900],
+      [1280, 900],
+    ],
+    scenarios: versionsScenarios(),
   },
   // --- Plan 11-04: the Compare surface (UI-SPEC S4, S5) -----------------------
   // The `open` steps select the first candidate and press Compare with…, so the
@@ -5933,6 +6018,1961 @@ function resemblesScenarios(): Scenario[] {
       steps: keyboardCompare,
       settle: DIALOG_SETTLE,
       cells: { "S62.compare.cta": "compare.cta" },
+    },
+  ];
+}
+
+// --- Plan 22-11: the Settings surfaces (UI-SPEC S70-S81, matrix 127-147) -------
+//
+// One registry entry per surface (`settings`, `settings-devices`, `versions`),
+// each with the five widths the UI-SPEC matrix measures on (320 / 360 / 640x450
+// for 200 % zoom / 768 / 1280). The fixture builders below mirror the read models
+// of `lib/api.ts` exactly; a scenario names the state it puts on the page.
+
+/** The LLM card's read model (S72). */
+function llmFixture(over: Partial<LlmSettingsState> = {}): LlmSettingsState {
+  return {
+    base_url: null,
+    model: null,
+    llm_api_key_set: false,
+    probe: null,
+    job: { status: "idle", code: null, started_ms: null, finished_ms: null },
+    expect: "llm-expect-1",
+    consent: {
+      state: "no_endpoint",
+      endpoint: null,
+      location: null,
+      transport: null,
+      model: null,
+      names: null,
+      estimate: null,
+    },
+    ...over,
+  };
+}
+
+/** The eight ranges the budget card's hints carry (S74). */
+function learningLimitsFixture(): LearningLimits {
+  return {
+    max_tokens_per_call: { min: 256, max: 32_000, step: 1 },
+    run_input_tokens: { min: 1_000, max: 6_000_000, step: 1 },
+    run_output_tokens: { min: 256, max: 1_000_000, step: 1 },
+    month_input_tokens: { min: 1_000, max: 60_000_000, step: 1 },
+    month_output_tokens: { min: 1_000, max: 60_000_000, step: 1 },
+    price_input_per_1m: { min: 0, max: 1_000, step: 0.001 },
+    price_output_per_1m: { min: 0, max: 1_000, step: 0.001 },
+    month_cost_limit: { min: 0, max: 100_000, step: 0.01 },
+  };
+}
+
+/** The three learning cards' read model (S74-S76). */
+function learningSettingsFixture(
+  over: Partial<LearningSettingsState> = {},
+): LearningSettingsState {
+  return {
+    values: {
+      share_entity_names: true,
+      truncation_guard: true,
+      validate_after_learning: false,
+      max_tokens_per_call: 8192,
+      run_input_tokens: 256_000,
+      run_output_tokens: 128_000,
+      month_input_tokens: 6_000_000,
+      month_output_tokens: 6_000_000,
+      price_input_per_1m: 0.001,
+      price_output_per_1m: 0.002,
+      month_cost_limit: 12.5,
+      schedule: "weekly",
+      schedule_weekday: "mon",
+      schedule_time: "03:30",
+    },
+    limits: learningLimitsFixture(),
+    expect: { options: "opt-1", budget: "bud-1", schedule: "sch-1" },
+    ...over,
+  };
+}
+
+/** A power-sensor choice list; `long` makes every label 60+ characters. */
+function sensorChoices(count = 4, long = false): PhaseChoice[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `sensor.power_${i}`,
+    label: long ? `Sensor ${i} ${"\u00e4".repeat(60)}` : `Power ${i}`,
+  }));
+}
+
+/** The phases card's read model (S77). */
+function phasesFixture(over: Partial<PhaseSettingsState> = {}): PhaseSettingsState {
+  return {
+    l1: null,
+    l2: null,
+    l3: null,
+    invert: false,
+    choices: sensorChoices(),
+    truncated: false,
+    expect: "ph-1",
+    grid_device_sensors: [
+      { id: "sensor.meter_l1", label: "Meter L1" },
+      { id: "sensor.meter_l2", label: "Meter L2" },
+      { id: "sensor.meter_l3", label: "Meter L3" },
+    ],
+    ...over,
+  };
+}
+
+/** The sessions card's read model (S78). */
+function sessionsFixture(over: Partial<SessionsState> = {}): SessionsState {
+  return {
+    active: [],
+    history: [],
+    history_truncated: false,
+    targets: [
+      { value: "candidate_sig-trace", label: "Kettle", kind: "candidate" },
+      { value: "device_dev-1", label: "Oven", kind: "device" },
+    ],
+    plugs: sensorChoices(),
+    plugs_truncated: false,
+    ...over,
+  };
+}
+
+/** One running session row. */
+function activeSession(over: Partial<SessionActiveRow> = {}): SessionActiveRow {
+  return {
+    id: "sess-1",
+    plug: "sensor.power_0",
+    plug_label: "Plug 0",
+    target_label: "Kettle",
+    started_ms: BASE_MS,
+    planned_end_ms: BASE_MS + 3_600_000,
+    ...over,
+  };
+}
+
+/** One earlier session row. */
+function historySession(over: Partial<SessionHistoryRow> = {}): SessionHistoryRow {
+  return {
+    id: "sess-h1",
+    plug_label: "Plug 0",
+    target_label: "Kettle",
+    started_ms: BASE_MS - 7_200_000,
+    ended_ms: BASE_MS - 3_600_000,
+    end_reason: "user",
+    ...over,
+  };
+}
+
+/** One stored device parameter version (S79). */
+function versionRow(v: number, over: Partial<DeviceVersion> = {}): DeviceVersion {
+  return {
+    v,
+    source: "confirm",
+    accepted_at_ms: Date.UTC(2026, 11, 1, 9, 0) + v * 3_600_000,
+    active: false,
+    merge: null,
+    undoes_merge: false,
+    ...over,
+  };
+}
+
+/** The knobs a settings scenario sets (plan 22-11, tasks 1 and 2). */
+interface SettingsFixtureOpts {
+  /** The Training page's own `learning/state` read. */
+  train?: LearningState;
+  /** The `learning/start` answer (the retargeted-action scenarios need a refusal). */
+  start?: "ok" | "held" | "error" | { code: string; days_remaining?: number };
+  /** The `settings/llm/state` read: a state, a held read or a thrown error. */
+  llm?: Partial<LlmSettingsState> | "held" | "error";
+  /** The `settings/learning/state` read (all three learning cards). */
+  learning?: Partial<LearningSettingsState> | "held" | "error" | "not_loaded";
+  /** The `settings/phases/state` read. */
+  phases?: Partial<PhaseSettingsState> | "held" | "error";
+  /** The `sessions/state` read. */
+  sessions?: Partial<SessionsState> | "held" | "error" | "not_loaded";
+  /** The `devices/detail` read (the versions surface). */
+  detail?: DeviceDetail | "held" | "error";
+  /** The `devices/list` rows. */
+  rows?: DeviceRow[];
+  /** Per-command write answers: `ok` re-bases from the live state, `held`, `error`,
+   *  or a typed refusal `{ code, field? }`. */
+  writes?: Record<string, "ok" | "held" | "error" | { code: string; field?: string }>;
+  /** The `settings/llm/consent_preview` answer. */
+  preview?: { needs_consent: boolean } | "held";
+  /** The `settings/phases/check` answer. */
+  check?: Partial<PhaseCheckState> | "held" | "error";
+}
+
+/** The scenario-driven answers of the three settings surfaces: the Training page's
+ *  own reads, the Devices tab's reads and every settings read and write, all from
+ *  the active scenario. A write's `ok` re-bases from the live read model, so a
+ *  save's own re-read is consistent. */
+function settingsAnswers(
+  opts: SettingsFixtureOpts = {},
+): () => Record<string, unknown> {
+  return () => {
+    const training = trainingAnswers(opts.train ?? trainState(), [], {
+      start: opts.start ?? "ok",
+    })();
+    const devices = devicesAnswers(opts.rows ?? [devRow()])();
+    let llm: LlmSettingsState =
+      opts.llm === undefined || typeof opts.llm === "string"
+        ? llmFixture()
+        : llmFixture(opts.llm);
+    let learning: LearningSettingsState =
+      opts.learning === undefined || typeof opts.learning === "string"
+        ? learningSettingsFixture()
+        : learningSettingsFixture(opts.learning);
+    let phases: PhaseSettingsState =
+      opts.phases === undefined || typeof opts.phases === "string"
+        ? phasesFixture()
+        : phasesFixture(opts.phases);
+    let sessions: SessionsState =
+      opts.sessions === undefined || typeof opts.sessions === "string"
+        ? sessionsFixture()
+        : sessionsFixture(opts.sessions);
+    const writes = opts.writes ?? {};
+    const write = (name: string) => {
+      const answer = writes[name] ?? "ok";
+      if (answer === "held") {
+        return HELD;
+      }
+      if (answer === "error") {
+        throw { code: "unknown", message: "boom" };
+      }
+      if (typeof answer === "object") {
+        // `panel_api._settings_refused` always sends an explicit `field`
+        // (the option key, or `null` when the refusal is card-level). The
+        // card's `settingsRefusalView` treats a PRESENT field as a field error,
+        // so a mock that omits `field` would make a card-level refusal look
+        // like one with no note slot and never render the banner (matrix 133).
+        return {
+          ok: false,
+          refused: { code: answer.code, field: answer.field ?? null },
+        };
+      }
+      if (name.startsWith("settings/llm")) {
+        return { ok: true, state: llm };
+      }
+      if (name.startsWith("settings/phases")) {
+        return { ok: true, state: phases };
+      }
+      if (name.startsWith("sessions/")) {
+        return { ok: true, state: sessions };
+      }
+      return { ok: true, state: learning };
+    };
+    const read = (value: unknown, state: unknown): unknown => {
+      if (value === "held") {
+        return HELD;
+      }
+      if (value === "error") {
+        throw { code: "unknown", message: "boom" };
+      }
+      if (value === "not_loaded") {
+        throw { code: "not_loaded", message: "not loaded" };
+      }
+      return { ok: true, state };
+    };
+    /** A shipped device command's answer: `ok` resolves, a code rejects (S79, S80). */
+    const deviceWrite = (name: string): unknown => {
+      const answer = writes[name];
+      if (answer === undefined || answer === "ok") {
+        return null;
+      }
+      if (answer === "held") {
+        return HELD;
+      }
+      if (answer === "error") {
+        throw { code: "unknown", message: "boom" };
+      }
+      throw { code: answer.code, message: answer.code };
+    };
+    return {
+      ...devices,
+      ...training,
+      "powerguesser/settings/llm/state": () => read(opts.llm, llm),
+      "powerguesser/settings/learning/state": () => read(opts.learning, learning),
+      "powerguesser/settings/phases/state": () => read(opts.phases, phases),
+      "powerguesser/sessions/state": () => read(opts.sessions, sessions),
+      "powerguesser/devices/detail":
+        opts.detail === "held"
+          ? HELD
+          : () => {
+              if (opts.detail === "error") {
+                throw { code: "unknown", message: "boom" };
+              }
+              return opts.detail ?? devDetail((opts.rows ?? [devRow()])[0] ?? devRow());
+            },
+      "powerguesser/settings/llm/save": () => {
+        const answer = write("settings/llm/save");
+        if (typeof answer === "object" && answer !== null && "ok" in answer) {
+          const ok = (answer as { ok: boolean }).ok;
+          if (ok) {
+            // The save's answer carries the job running (S72 step 2).
+            llm = {
+              ...llm,
+              job: { status: "running", code: null, started_ms: BASE_MS, finished_ms: null },
+            };
+            return { ok: true, state: llm };
+          }
+        }
+        return answer;
+      },
+      "powerguesser/settings/options/save": () => write("settings/options/save"),
+      "powerguesser/settings/budget/save": () => write("settings/budget/save"),
+      "powerguesser/settings/schedule/save": () => write("settings/schedule/save"),
+      "powerguesser/settings/phases/save": () => write("settings/phases/save"),
+      "powerguesser/settings/consent/grant": () => {
+        const answer = write("settings/consent/grant");
+        if (typeof answer === "object" && answer !== null && "ok" in answer) {
+          const ok = (answer as { ok: boolean }).ok;
+          if (ok) {
+            llm = {
+              ...llm,
+              consent: { ...llm.consent, state: "granted" },
+            };
+            return { ok: true, state: llm };
+          }
+        }
+        return answer;
+      },
+      "powerguesser/settings/llm/consent_preview":
+        opts.preview === "held"
+          ? HELD
+          : { ok: true, state: opts.preview ?? { needs_consent: false } },
+      "powerguesser/settings/phases/check":
+        opts.check === "held"
+          ? HELD
+          : () => {
+              if (opts.check === "error") {
+                throw { code: "unknown", message: "boom" };
+              }
+              return {
+                ok: true,
+                state: opts.check ?? { result: "skipped", phase_w: null, grid_w: null },
+              };
+            },
+      "powerguesser/sessions/start": () => write("sessions/start"),
+      "powerguesser/sessions/end": () => write("sessions/end"),
+      // The two device commands use the shipped `send_error` codes `conflict` and
+      // `name_invalid` and REJECT rather than answering `{ ok: false }` (S79, S80).
+      "powerguesser/devices/rollback": () => deviceWrite("devices/rollback"),
+      "powerguesser/devices/rename": () => deviceWrite("devices/rename"),
+    };
+  };
+}
+
+/** The Training tab's Settings area: the LLM card with its consent block, the
+ *  limits, schedule and options cards (S70-S76, matrix 127-137, 139, 144-147). */
+function settingsScenarios(): Scenario[] {
+  /** The sentinel a scenario types into the API key field (matrix 132, T-22-42). */
+  const SETTINGS_KEY_SENTINEL = "sentinel-key-9f3a2c";
+  /** A 200-character Base URL and a 100-character model id (the E1 overflow
+   *  backstop of the plan and UI-SPEC). */
+  const SL_URL = `https://${"a".repeat(150)}.example.test:11434/v1`;
+  const SL_MODEL = `${"M".repeat(96)}-instruct`;
+  /** A long endpoint origin for the consent facts (the E2 overflow backstop). */
+  const SL_ORIGIN = `https://${"b".repeat(150)}.example.test:11434`;
+  void SL_MODEL;
+  void SL_ORIGIN;
+  const saveLlm: ClickSpec[] = [{ tag: "pg-button", key: "settings.llm.cta" }];
+  const grant: ClickSpec[] = [{ tag: "pg-button", key: "settings.consent.grant" }];
+  const clearKey: ClickSpec[] = [
+    { tag: "pg-settings-llm-card", inner: "input[data-clear-key]" },
+  ];
+  const typeKey: ClickSpec[] = [
+    {
+      tag: "pg-settings-llm-card",
+      inner: "input[data-key]",
+      type: SETTINGS_KEY_SENTINEL,
+    },
+  ];
+  const typeUrl: ClickSpec[] = [
+    { tag: "pg-settings-llm-card", inner: "input[data-field=base_url]", type: SL_URL },
+  ];
+  const discard: ClickSpec[] = [{ tag: "pg-button", key: "settings.discard" }];
+  const saveBudget: ClickSpec[] = [{ tag: "pg-button", key: "settings.budget.cta" }];
+  const saveSchedule: ClickSpec[] = [
+    { tag: "pg-button", key: "settings.schedule.cta" },
+  ];
+  const saveOptions: ClickSpec[] = [
+    { tag: "pg-button", key: "settings.options.cta" },
+  ];
+  const tickNames: ClickSpec[] = [
+    { tag: "pg-settings-options-card", inner: "input[type=checkbox]" },
+  ];
+
+  /** A saved endpoint with a key and a granted-or-needed consent block. */
+  const savedLlm = (over: Partial<LlmSettingsState> = {}): Partial<LlmSettingsState> => ({
+    base_url: "https://llm.example.test:11434/v1",
+    model: "test-model",
+    llm_api_key_set: true,
+    probe: {
+      probed_at_ms: BASE_MS,
+      model_returned: "test-model",
+      model_mismatch: false,
+    },
+    consent: {
+      state: "needed",
+      endpoint: "https://llm.example.test:11434",
+      location: "remote",
+      transport: "https",
+      model: "test-model",
+      names: true,
+      estimate: null,
+    },
+    ...over,
+  });
+
+  /** A probe failure (S72 step 4): the save answers with the job running and the
+   *  next `settings/llm/state` read reports `failed` with `code`, so the card's
+   *  poller observes the failure exactly as it does for `invalid_auth`. A
+   *  `cannot_connect`/`model_unusable` wired as an immediate SAVE refusal would
+   *  not exercise the probe-failure path the scenario is named for. */
+  const probeFailed = (code: string) => (): Record<string, unknown> => {
+    const base = settingsAnswers({ llm: savedLlm() })();
+    let state: LlmSettingsState = llmFixture({
+      base_url: "https://llm.example.test:11434/v1",
+      model: "test-model",
+    });
+    base["powerguesser/settings/llm/save"] = () => {
+      state = {
+        ...state,
+        job: { status: "running", code: null, started_ms: BASE_MS, finished_ms: null },
+      };
+      return { ok: true, state };
+    };
+    base["powerguesser/settings/llm/state"] = () => {
+      if (state.job.status === "running") {
+        state = {
+          ...state,
+          job: { status: "failed", code, started_ms: BASE_MS, finished_ms: BASE_MS + 1_000 },
+        };
+      }
+      return { ok: true, state };
+    };
+    return base;
+  };
+
+  const scenarios: Scenario[] = [
+    // Task 1's tracer scenario: the Settings area populated, after card 4, with an
+    // endpoint saved and a key set, consent needed and all three learning sections
+    // carrying values. Eleven distinct cells (the floor is nine).
+    {
+      name: "populated",
+      answers: settingsAnswers({
+        llm: savedLlm(),
+        learning: {
+          values: {
+            ...learningSettingsFixture().values,
+            price_input_per_1m: 0.001,
+            price_output_per_1m: 0.002,
+          },
+        },
+      }),
+      cells: {
+        "S70.heading": "settings.heading",
+        "S72.heading": "settings.llm.heading",
+        "S72.key.chip": "settings.llm.key.set",
+        "S72.cta": "settings.llm.cta",
+        "S72.status.endpoint": "settings.llm.row.endpoint",
+        "S73.heading": "settings.consent.heading",
+        "S73.chip": "settings.consent.chip.needed",
+        "S73.grant": "settings.consent.grant",
+        "S74.heading": "settings.budget.heading",
+        "S75.heading": "settings.schedule.heading",
+        "S76.heading": "settings.options.heading",
+      },
+    },
+    // S70: the card's first read is in flight, then the card read fails.
+    {
+      name: "cards-loading",
+      answers: settingsAnswers({ llm: "held", learning: "held" }),
+      cells: { "S70.loading": "common.loading" },
+    },
+    {
+      name: "cards-error",
+      answers: settingsAnswers({ llm: "error", learning: "error" }),
+      cells: { "S70.error": "settings.error.heading" },
+    },
+    {
+      name: "cards-not-loaded",
+      answers: settingsAnswers({ learning: "not_loaded" }),
+      cells: { "S70.not_loaded": "error.not_loaded" },
+    },
+    // S72: the LLM card's states.
+    {
+      name: "llm-no-endpoint",
+      answers: settingsAnswers({ llm: llmFixture() }),
+      cells: {
+        "S72.empty": "settings.llm.none",
+        "S73.empty": "settings.consent.none",
+      },
+    },
+    {
+      name: "llm-key-set",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      cells: {
+        "S72.populated": "settings.llm.key.set",
+        "S72.zero-one-many": "settings.llm.clear_key",
+      },
+    },
+    {
+      name: "llm-no-key",
+      answers: settingsAnswers({
+        llm: savedLlm({ llm_api_key_set: false, probe: null }),
+      }),
+      cells: { "S72.partial": "settings.llm.key.not_set" },
+    },
+    {
+      name: "llm-untested",
+      answers: settingsAnswers({ llm: savedLlm({ probe: null }) }),
+      cells: { "S72.untested": "settings.llm.untested" },
+    },
+    {
+      name: "llm-model-mismatch",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          probe: {
+            probed_at_ms: BASE_MS,
+            model_returned: "router-model",
+            model_mismatch: true,
+          },
+        }),
+      }),
+      // The card composes the sentence with the returned model name substituted
+      // (`{model}` = `probe.model_returned`, a text binding), so the cell carries
+      // that value, not the raw `{model}` placeholder.
+      cells: {
+        "S72.mismatch": {
+          key: "settings.llm.model_mismatch",
+          params: { model: "router-model" },
+        },
+      },
+    },
+    // S72 step 2-3: the probe job runs, and the card polls while it does.
+    {
+      name: "llm-testing",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          job: { status: "running", code: null, started_ms: BASE_MS, finished_ms: null },
+        }),
+      }),
+      cells: {
+        "S72.testing": "settings.llm.testing",
+        "S72.pending": "settings.llm.pending",
+      },
+    },
+    // S72 step 4: a failed probe. The save answers with the job running and the
+    // poll then reports the failure, so the banner names the code and adds
+    // settings.llm.retype_key because a key had been typed (matrix 134).
+    {
+      name: "llm-probe-failed-invalid-auth",
+      answers: () => {
+        const base = settingsAnswers({
+          llm: savedLlm({ llm_api_key_set: false, probe: null }),
+        })();
+        let state = llmFixture({
+          base_url: "https://llm.example.test:11434/v1",
+          model: "test-model",
+        });
+        base["powerguesser/settings/llm/save"] = () => {
+          state = {
+            ...state,
+            job: { status: "running", code: null, started_ms: BASE_MS, finished_ms: null },
+          };
+          return { ok: true, state };
+        };
+        base["powerguesser/settings/llm/state"] = () => {
+          if (state.job.status === "running") {
+            state = {
+              ...state,
+              job: {
+                status: "failed",
+                code: "invalid_auth",
+                started_ms: BASE_MS,
+                finished_ms: BASE_MS + 1_000,
+              },
+            };
+          }
+          return { ok: true, state };
+        };
+        return base;
+      },
+      steps: [...typeKey, ...saveLlm],
+      settle: 3_400,
+      cells: {
+        "S72.refused": "settings.refused.invalid_auth",
+        "S72.retype": "settings.llm.retype_key",
+      },
+    },
+    {
+      name: "llm-probe-failed-cannot-connect",
+      answers: probeFailed("cannot_connect"),
+      steps: saveLlm,
+      settle: 3_400,
+      cells: { "S72.refused": "settings.refused.cannot_connect" },
+    },
+    {
+      name: "llm-probe-failed-model-unusable",
+      answers: probeFailed("model_unusable"),
+      steps: saveLlm,
+      settle: 3_400,
+      cells: { "S72.refused": "settings.refused.model_unusable" },
+    },
+    // S72 step 4a (D-25): the commit step refused conflict while the test ran: the
+    // S71 stale banner with settings.llm.job_conflict, nothing saved.
+    {
+      name: "llm-job-conflict",
+      answers: () => {
+        const base = settingsAnswers({ llm: savedLlm({ llm_api_key_set: false }) })();
+        let state: LlmSettingsState = llmFixture({
+          base_url: "https://llm.example.test:11434/v1",
+          model: "test-model",
+        });
+        base["powerguesser/settings/llm/save"] = () => {
+          state = {
+            ...state,
+            job: { status: "running", code: null, started_ms: BASE_MS, finished_ms: null },
+          };
+          return { ok: true, state };
+        };
+        base["powerguesser/settings/llm/state"] = () => {
+          if (state.job.status === "running") {
+            state = {
+              ...state,
+              job: {
+                status: "failed",
+                code: "conflict",
+                started_ms: BASE_MS,
+                finished_ms: BASE_MS + 1_000,
+              },
+            };
+          }
+          return { ok: true, state };
+        };
+        return base;
+      },
+      steps: saveLlm,
+      settle: 3_400,
+      cells: { "S72.stale": "settings.llm.job_conflict" },
+    },
+    // S72 step 5: the immediate refusals land on their field.
+    {
+      name: "llm-refused-invalid-url",
+      answers: settingsAnswers({
+        writes: { "settings/llm/save": { code: "invalid_url", field: "base_url" } },
+      }),
+      steps: saveLlm,
+      cells: { "S72.refused.field": "settings.refused.invalid_url" },
+    },
+    {
+      name: "llm-refused-model-required",
+      answers: settingsAnswers({
+        writes: { "settings/llm/save": { code: "model_required", field: "model" } },
+      }),
+      steps: saveLlm,
+      cells: { "S72.refused.model": "settings.refused.model_required" },
+    },
+    {
+      name: "llm-refused-already-running",
+      answers: settingsAnswers({
+        writes: { "settings/llm/save": { code: "already_running" } },
+      }),
+      steps: saveLlm,
+      cells: { "S72.refused.running": "settings.refused.already_running" },
+    },
+    {
+      name: "llm-refused-unknown-code",
+      answers: settingsAnswers({
+        writes: { "settings/llm/save": { code: "mystery_code" } },
+      }),
+      steps: saveLlm,
+      cells: {
+        "S72.refused.unknown": {
+          key: "settings.refused.unknown",
+          params: { code: "mystery_code" },
+        },
+      },
+    },
+    // S72: the card is dirty (a key typed), so Discard changes appears and the
+    // grant control carries its visible reason. Then Discard drops the draft.
+    {
+      name: "llm-dirty",
+      answers: settingsAnswers({ llm: savedLlm(), preview: { needs_consent: true } }),
+      steps: typeKey,
+      cells: {
+        "S72.dirty": "settings.discard",
+        "S73.dirty_reason": "settings.consent.dirty_reason",
+      },
+    },
+    {
+      name: "llm-discarded",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      steps: [...typeKey, ...discard],
+      cells: { "S72.discarded": "settings.llm.cta" },
+    },
+    // S72: a blank Base URL with an endpoint saved is the Remove-endpoint state.
+    {
+      name: "llm-remove-endpoint",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      steps: [
+        { tag: "pg-settings-llm-card", inner: "input[data-field=base_url]", type: "" },
+      ],
+      cells: {
+        "S72.remove": "settings.llm.remove_notice",
+        "S72.remove.cta": "settings.llm.cta_remove",
+      },
+    },
+    // S72 long text (E1): a 200-character Base URL and a 100-character model id.
+    {
+      name: "llm-long-text",
+      answers: settingsAnswers({
+        llm: savedLlm({ base_url: SL_URL, model: SL_MODEL }),
+      }),
+      cells: { "S72.long-text": "settings.llm.heading" },
+    },
+    // S73: the consent block's remaining states.
+    {
+      name: "consent-granted",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          consent: {
+            state: "granted",
+            endpoint: "https://llm.example.test:11434",
+            location: "remote",
+            transport: "https",
+            model: "test-model",
+            names: true,
+            estimate: null,
+          },
+        }),
+      }),
+      cells: {
+        "S73.granted.chip": "settings.consent.chip.granted",
+        "S73.granted.body": "settings.consent.granted",
+      },
+    },
+    {
+      name: "consent-needed-with-estimate",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          consent: {
+            state: "needed",
+            endpoint: "https://llm.example.test:11434",
+            location: "remote",
+            transport: "https",
+            model: "test-model",
+            names: true,
+            estimate: { bytes: 4096, tokens: 1024 },
+          },
+        }),
+      }),
+      cells: {
+        "S73.size.row": "settings.consent.row.size",
+        "S73.sent": "settings.consent.sent.1",
+      },
+    },
+    {
+      name: "consent-local-http-no-names",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          consent: {
+            state: "needed",
+            endpoint: "http://llm.local:11434",
+            location: "local",
+            transport: "http",
+            model: "test-model",
+            names: false,
+            estimate: null,
+          },
+        }),
+      }),
+      cells: {
+        "S73.local": "settings.consent.local",
+        "S73.http": "settings.consent.http",
+        "S73.names.out": "settings.consent.names_out",
+      },
+    },
+    // S73: endpoint_changed shows the block's own danger banner.
+    {
+      name: "consent-endpoint-changed",
+      answers: settingsAnswers({
+        llm: savedLlm(),
+        writes: { "settings/consent/grant": { code: "endpoint_changed" } },
+      }),
+      steps: grant,
+      cells: { "S73.refused": "settings.consent.refused.endpoint_changed" },
+    },
+    {
+      name: "consent-granted-ok",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      steps: grant,
+      cells: { "S73.granted.ok": "settings.consent.chip.granted" },
+    },
+    // S73 long text (E2): a 150-character origin never widens the card.
+    {
+      name: "consent-long-origin",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          base_url: SL_ORIGIN + "/v1",
+          consent: {
+            state: "needed",
+            endpoint: SL_ORIGIN,
+            location: "remote",
+            transport: "https",
+            model: "test-model",
+            names: true,
+            estimate: null,
+          },
+        }),
+      }),
+      cells: { "S73.long-text": "settings.consent.heading" },
+    },
+    // S74: blank optional fields, a 10-digit cap and a 4-decimal price.
+    {
+      name: "budget-blank-optionals",
+      answers: settingsAnswers({
+        learning: {
+          values: {
+            ...learningSettingsFixture().values,
+            price_input_per_1m: null,
+            price_output_per_1m: null,
+            month_cost_limit: null,
+          },
+        },
+      }),
+      cells: { "S74.empty": "settings.budget.price.hint" },
+    },
+    {
+      name: "budget-large-numbers",
+      answers: settingsAnswers({
+        learning: {
+          values: {
+            ...learningSettingsFixture().values,
+            max_tokens_per_call: 9_999_999_999,
+            run_output_tokens: 9_999_999_999,
+            price_input_per_1m: 0.0012,
+            price_output_per_1m: 12.3456,
+            month_cost_limit: 9_999_999_999,
+          },
+        },
+      }),
+      cells: { "S74.overflow": "settings.budget.cta" },
+    },
+    {
+      name: "budget-refused-range",
+      answers: settingsAnswers({
+        learning: { values: learningSettingsFixture().values },
+        writes: {
+          "settings/budget/save": { code: "value_out_of_range", field: "run_input_tokens" },
+        },
+      }),
+      steps: saveBudget,
+      // The card renders `settings.err.range` with the refused field's own
+      // {min}/{max} from the server's limits (S74; D-08), not the generic
+      // `settings.refused.value_out_of_range` sentence.
+      cells: {
+        "S74.refused": {
+          key: "settings.err.range",
+          params: {
+            min: (l: Lang) =>
+              formatCount(l, learningLimitsFixture().run_input_tokens.min) ?? "1000",
+            max: (l: Lang) =>
+              formatCount(l, learningLimitsFixture().run_input_tokens.max) ?? "6000000",
+          },
+        },
+      },
+    },
+    {
+      name: "budget-refused-cross-field",
+      answers: settingsAnswers({
+        writes: {
+          "settings/budget/save": {
+            code: "cost_limit_needs_prices",
+            field: "month_cost_limit",
+          },
+        },
+      }),
+      steps: saveBudget,
+      cells: { "S74.refused.cross": "settings.refused.cost_limit_needs_prices" },
+    },
+    {
+      name: "budget-refused-max-above-run-cap",
+      answers: settingsAnswers({
+        writes: {
+          "settings/budget/save": {
+            code: "max_tokens_above_run_cap",
+            field: "max_tokens_per_call",
+          },
+        },
+      }),
+      steps: saveBudget,
+      cells: { "S74.refused.max": "settings.refused.max_tokens_above_run_cap" },
+    },
+    {
+      name: "budget-saved",
+      answers: settingsAnswers({}),
+      steps: saveBudget,
+      cells: { "S74.saved": "settings.budget.cta" },
+    },
+    // S75: the schedule card off and weekly, plus its refusal.
+    {
+      name: "schedule-off",
+      answers: settingsAnswers({
+        learning: {
+          values: { ...learningSettingsFixture().values, schedule: "off" },
+        },
+      }),
+      cells: { "S75.off": "settings.schedule.off" },
+    },
+    {
+      name: "schedule-weekly",
+      answers: settingsAnswers({}),
+      cells: {
+        "S75.weekly": "settings.schedule.weekly",
+        "S75.hint": "settings.schedule.when_hint",
+      },
+    },
+    {
+      name: "schedule-refused-time",
+      answers: settingsAnswers({
+        writes: {
+          "settings/schedule/save": { code: "value_out_of_range", field: "schedule_time" },
+        },
+      }),
+      steps: saveSchedule,
+      // `value_out_of_range` on the time renders `settings.err.time` (S75, D-08).
+      cells: { "S75.refused": "settings.err.time" },
+    },
+    // S76: the options card with the consent-coupled notice, and a save. The
+    // notice only shows when consent is already GRANTED and the preview says the
+    // draft would ask again (S71 rule), so the fixture grants it first.
+    {
+      name: "options-consent-notice",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          consent: {
+            state: "granted",
+            endpoint: "https://llm.example.test:11434",
+            location: "remote",
+            transport: "https",
+            model: "test-model",
+            names: true,
+            estimate: null,
+          },
+        }),
+        preview: { needs_consent: true },
+      }),
+      steps: tickNames,
+      cells: { "S76.notice": "settings.options.consent_again" },
+    },
+    {
+      name: "options-saved",
+      answers: settingsAnswers({}),
+      steps: saveOptions,
+      cells: { "S76.saved": "settings.options.cta" },
+    },
+    // S76: the names row's description is the consent-relevant Body text.
+    {
+      name: "options-names-desc",
+      answers: settingsAnswers({}),
+      cells: {
+        "S76.names.desc": "settings.options.names.desc",
+        "S76.check.desc": "settings.options.guard.desc",
+      },
+    },
+    // S81: the three retargeted Training next actions, each pressing its button so
+    // the scroll and focus target is the live one.
+    {
+      name: "training-refuse-no-endpoint",
+      answers: settingsAnswers({
+        train: trainState(),
+        llm: llmFixture(),
+        start: { code: "no_endpoint" },
+      }),
+      steps: [
+        { tag: "pg-button", key: "training.start.cta" },
+        { tag: "button", key: "training.action.llm" },
+      ],
+      cells: { "S81.no_endpoint": "training.refused.no_endpoint" },
+    },
+    {
+      name: "training-refuse-no-consent",
+      answers: settingsAnswers({
+        train: trainState(),
+        llm: savedLlm(),
+        start: { code: "no_consent" },
+      }),
+      steps: [
+        { tag: "pg-button", key: "training.start.cta" },
+        { tag: "button", key: "training.action.consent" },
+      ],
+      cells: { "S81.no_consent": "training.refused.no_consent" },
+    },
+    {
+      name: "training-refuse-cap-reached",
+      answers: settingsAnswers({
+        train: trainState(),
+        llm: savedLlm(),
+        start: { code: "cap_reached" },
+      }),
+      steps: [
+        { tag: "pg-button", key: "training.start.cta" },
+        { tag: "button", key: "training.action.budget" },
+      ],
+      cells: { "S81.cap": "training.refused.cap_reached" },
+    },
+    // S81 long text (E11): German refusal text and its action label at 320 px.
+    // The start code is `no_consent`, whose action label is `training.action.consent`
+    // ("Review and grant consent"); pressing it is what scrolls to and focuses the
+    // consent block (S81). The step must target that button, not the `no_endpoint`
+    // one (`training.action.llm`), or the click finds nothing and the whole page
+    // run aborts (plan 22-11 Task 3 blocker, 2026-12-17).
+    {
+      name: "training-refuse-long-text",
+      answers: settingsAnswers({
+        train: trainState(),
+        llm: llmFixture(),
+        start: { code: "no_consent" },
+      }),
+      steps: [
+        { tag: "pg-button", key: "training.start.cta" },
+        { tag: "button", key: "training.action.consent" },
+      ],
+      cells: { "S81.long-text": "settings.heading" },
+    },
+    // Matrix 132, T-22-42: the sentinel key never survives a Save and test. After
+    // the press the CTA reads the pending label and the card polls the job, so the
+    // anchor cell is the pending string, not the idle "Save and test".
+    {
+      name: "key-sentinel-after-save",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      steps: [...typeKey, ...saveLlm],
+      cells: { "S72.sentinel": "settings.llm.pending" },
+    },
+    {
+      name: "key-sentinel-after-discard",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      steps: [...typeKey, ...discard],
+      cells: { "S72.sentinel.discard": "settings.llm.cta" },
+    },
+    // Matrix 132: the key field is cleared when the connection drops.
+    {
+      name: "key-sentinel-offline",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      offline: true,
+      cells: { "S72.offline": "settings.llm.cta" },
+    },
+    // Matrix 132: the sentinel is not a property of the unmounted card.
+    {
+      name: "key-sentinel-unmounted",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      steps: [
+        { tag: "button", key: "tab.review" },
+        { tag: "button", key: "tab.training" },
+      ],
+      cells: { "S72.unmounted": "settings.llm.heading" },
+    },
+    // Matrix 144: hostile fixture text renders literally in every new binding.
+    {
+      name: "xss-every-binding",
+      answers: settingsAnswers({
+        llm: savedLlm({
+          base_url: XSS_NAME,
+          model: XSS_NAME,
+          probe: {
+            probed_at_ms: BASE_MS,
+            model_returned: XSS_NAME,
+            model_mismatch: true,
+          },
+          consent: {
+            state: "needed",
+            endpoint: XSS_NAME,
+            location: "remote",
+            transport: "https",
+            model: XSS_NAME,
+            names: true,
+            estimate: null,
+          },
+        }),
+      }),
+      cells: { "S72.xss": "settings.llm.heading" },
+    },
+    // Matrix 147: offline keeps typed values and locks every write control.
+    {
+      name: "offline",
+      answers: settingsAnswers({ llm: savedLlm() }),
+      offline: true,
+      cells: {
+        "S147.offline": "settings.llm.cta",
+        "S147.offline.grant": "settings.consent.grant",
+      },
+    },
+  ];
+  return scenarios;
+}
+
+/** The Devices tab's Settings area: the phases card with its live check and the
+ *  plug-sessions card (S77, S78, matrix 127, 140, 141, 146, 147). */
+function settingsDevicesScenarios(): Scenario[] {
+  const PHASE_OTHER = "\u0000other";
+  const otherSensor: ClickSpec[] = [
+    { tag: "pg-settings-phases-card", inner: "select[data-field=phase_l1]", value: PHASE_OTHER },
+  ];
+  const savePhases: ClickSpec[] = [{ tag: "pg-button", key: "settings.phases.cta" }];
+  // The toolbar's re-read of the tab (plan 23-02, V11: the line must not move).
+  const reReadTab: ClickSpec[] = [{ tag: "pg-button", key: "nav.refresh_tab" }];
+  // Eight meter sensors with unbroken 60-character ids and no friendly name (the
+  // label is the id): the worst case for a line that must wrap inside the card.
+  const longMeterSensors: PhaseChoice[] = Array.from({ length: 8 }, (_, i) => {
+    const id = `sensor.meter_${i}_`.padEnd(60, "x");
+    return { id, label: id };
+  });
+  const gridLineText = (rows: PhaseChoice[]): CellProbe => ({
+    key: "settings.phases.grid_sensors",
+    params: { sensors: rows.map((row) => row.label).join(", ") },
+  });
+  const threeMeterSensors: PhaseChoice[] = [
+    { id: "sensor.meter_l1", label: "Meter L1" },
+    { id: "sensor.meter_l2", label: "Meter L2" },
+    { id: "sensor.meter_l3", label: "Meter L3" },
+  ];
+  const hostileMeterSensors: PhaseChoice[] = [
+    { id: "sensor.meter_x", label: XSS_NAME },
+    { id: "sensor.meter_y", label: "Meter Y" },
+  ];
+  const checkAgain: ClickSpec[] = [
+    { tag: "pg-button", key: "settings.phases.check.again" },
+  ];
+  const endSession: ClickSpec[] = [{ tag: "pg-button", key: "settings.sessions.end" }];
+  const startSession: ClickSpec[] = [{ tag: "pg-button", key: "settings.sessions.cta" }];
+  const pickPlug: ClickSpec[] = [
+    { tag: "pg-settings-sessions-card", inner: "select[data-field=plug]", value: "sensor.power_0" },
+  ];
+  const pickTarget: ClickSpec[] = [
+    {
+      tag: "pg-settings-sessions-card",
+      inner: "select[data-field=target]",
+      value: "candidate_sig-trace",
+    },
+  ];
+  const typePlugId: ClickSpec[] = [
+    { tag: "pg-settings-sessions-card", inner: "input[data-field=plug]", type: "sensor.typed" },
+  ];
+
+  const tenRunning = Array.from({ length: 10 }, (_, i) =>
+    activeSession({
+      id: `sess-${i + 1}`,
+      plug: `sensor.power_${i}`,
+      plug_label: `Plug ${i}`,
+      target_label: i % 3 === 0 ? null : `Kettle ${i}`,
+    }),
+  );
+  const twentyEarlier = Array.from({ length: 20 }, (_, i) =>
+    historySession({
+      id: `hist-${i + 1}`,
+      plug_label: `Plug ${i} sensor.power_${i}`,
+      target_label: i === 4 ? null : `Kettle ${i}`,
+      end_reason: ["user", "end_date", "plug_metered", "mystery"][i % 4],
+    }),
+  );
+
+  return [
+    {
+      name: "populated",
+      answers: settingsAnswers({}),
+      cells: {
+        "S70.heading": "settings.heading",
+        "S77.heading": "settings.phases.heading",
+        "S78.heading": "settings.sessions.heading",
+        "S77.none": "settings.phases.none",
+        "S78.empty.active": "settings.sessions.active.empty",
+        "S78.empty.history": "settings.sessions.history.empty",
+        "S78.lead": "settings.sessions.lead",
+        "S77.lead": "settings.phases.lead",
+        "S78.pick": "settings.sessions.pick",
+        "S78.reason_pick": "settings.sessions.reason_pick",
+        "S77.list_hint": "settings.phases.list_hint",
+      },
+    },
+    {
+      name: "cards-loading",
+      answers: settingsAnswers({ phases: "held", sessions: "held" }),
+      cells: { "S70.loading": "common.loading" },
+    },
+    {
+      name: "cards-error",
+      answers: settingsAnswers({ phases: "error", sessions: "error" }),
+      cells: { "S70.error": "settings.error.heading" },
+    },
+    // S77: one and three mapped phases, a stored id that is not in the list, and a
+    // truncated 300-entry list.
+    {
+      name: "phases-one",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0", invert: true },
+      }),
+      cells: { "S77.one": "settings.phases.invert" },
+    },
+    {
+      name: "phases-three",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0", l2: "sensor.power_1", l3: "sensor.power_2" },
+      }),
+      cells: { "S77.three": "settings.phases.l3" },
+    },
+    {
+      name: "phases-stored-not-in-list",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.gone_away" },
+      }),
+      cells: {
+        "S77.partial": {
+          key: "settings.phases.not_in_list",
+          params: { id: "sensor.gone_away" },
+        },
+      },
+    },
+    {
+      name: "phases-truncated-300",
+      answers: settingsAnswers({
+        phases: { choices: sensorChoices(300, true), truncated: true },
+      }),
+      cells: { "S77.overflow": "settings.choices.truncated" },
+    },
+    // S77: the typed entity ID (D-24) and its refusals.
+    {
+      name: "phases-other-sensor",
+      answers: settingsAnswers({}),
+      steps: otherSensor,
+      cells: {
+        "S77.other": "settings.choices.entity_id",
+        "S77.other.hint": "settings.choices.entity_id.hint",
+      },
+    },
+    {
+      name: "phases-other-sensor-empty-blocks",
+      answers: settingsAnswers({}),
+      steps: [...otherSensor, ...savePhases],
+      cells: { "S77.entity_id.required": "settings.err.entity_id" },
+    },
+    {
+      name: "phases-other-sensor-not-power",
+      answers: settingsAnswers({
+        writes: {
+          "settings/phases/save": { code: "not_power_sensor", field: "phase_l1" },
+        },
+      }),
+      steps: [
+        ...otherSensor,
+        { tag: "pg-settings-phases-card", inner: "input[data-field=phase_l1]", type: "sensor.typed" },
+        ...savePhases,
+      ],
+      cells: { "S77.not_power": "settings.refused.not_power_sensor" },
+    },
+    // S77: the live phase-sum check, each result.
+    {
+      name: "check-ok",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        check: { result: "ok", phase_w: 1500, grid_w: 1500 },
+      }),
+      steps: checkAgain,
+      cells: { "S77.check.ok": "settings.phases.check.title" },
+    },
+    {
+      name: "check-inverted",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        check: { result: "inverted", phase_w: -1500, grid_w: 1500 },
+      }),
+      steps: checkAgain,
+      cells: { "S77.check.inverted": "settings.phases.check.title" },
+    },
+    {
+      name: "check-mismatch",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        check: { result: "mismatch", phase_w: 900, grid_w: 1500 },
+      }),
+      steps: checkAgain,
+      cells: { "S77.check.mismatch": "settings.phases.check.title" },
+    },
+    {
+      name: "check-skipped",
+      answers: settingsAnswers({
+        check: { result: "skipped", phase_w: null, grid_w: null },
+      }),
+      steps: checkAgain,
+      cells: { "S77.check.skipped": "settings.phases.check.title" },
+    },
+    {
+      name: "check-in-flight",
+      answers: settingsAnswers({ phases: { l1: "sensor.power_0" }, check: "held" }),
+      steps: checkAgain,
+      cells: { "S77.check.checking": "settings.phases.check.title" },
+    },
+    {
+      name: "check-error",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        check: "error",
+      }),
+      steps: checkAgain,
+      cells: { "S77.check.error": "settings.phases.check.title" },
+    },
+    // S77: the saved-refusals and the clear notice.
+    {
+      name: "phases-refused-duplicate",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        writes: { "settings/phases/save": { code: "duplicate_phase" } },
+      }),
+      steps: savePhases,
+      cells: { "S77.refused.dup": "settings.refused.duplicate_phase" },
+    },
+    {
+      name: "phases-refused-self-reference",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        writes: { "settings/phases/save": { code: "phase_self_reference", field: "phase_l1" } },
+      }),
+      steps: savePhases,
+      cells: { "S77.refused.self": "settings.refused.phase_self_reference" },
+    },
+    {
+      name: "phases-refused-is-source",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        writes: { "settings/phases/save": { code: "phase_is_source", field: "phase_l1" } },
+      }),
+      steps: savePhases,
+      cells: { "S77.refused.source": "settings.refused.phase_is_source" },
+    },
+    {
+      name: "phases-stale",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0" },
+        writes: { "settings/phases/save": { code: "conflict" } },
+      }),
+      steps: savePhases,
+      cells: { "S77.stale": "settings.stale" },
+    },
+    {
+      name: "phases-clear-notice",
+      answers: settingsAnswers({ phases: { l1: "sensor.power_0" } }),
+      // The notice shows only once the draft maps nothing while a mapping is
+      // saved, so the three selects are cleared after the read (S77).
+      steps: [
+        { tag: "pg-settings-phases-card", inner: "select[data-field=phase_l1]", value: "" },
+        { tag: "pg-settings-phases-card", inner: "select[data-field=phase_l2]", value: "" },
+        { tag: "pg-settings-phases-card", inner: "select[data-field=phase_l3]", value: "" },
+      ],
+      cells: { "S77.clear": "settings.phases.clear_notice" },
+    },
+    // Plan 23-02 (D-14, V8 to V11): the read-only grid-meter line. Three sensors,
+    // none found, eight unbroken 60-character ids, and a hostile friendly name.
+    // The first two save and re-read, so V11 compares the line's box before and
+    // after; every one records the line on each animation frame from the mount.
+    {
+      name: "phases-grid-sensors",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0", grid_device_sensors: threeMeterSensors },
+      }),
+      steps: [...savePhases, ...reReadTab],
+      settle: 300,
+      gridLine: true,
+      cells: { "G14.three": gridLineText(threeMeterSensors) },
+    },
+    {
+      name: "phases-grid-sensors-none",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.power_0", grid_device_sensors: [] },
+      }),
+      steps: [...savePhases, ...reReadTab],
+      settle: 300,
+      gridLine: true,
+      cells: { "G14.none": "settings.phases.grid_sensors_none" },
+    },
+    {
+      name: "phases-grid-sensors-long",
+      answers: settingsAnswers({ phases: { grid_device_sensors: longMeterSensors } }),
+      gridLine: true,
+      cells: { "G14.long": gridLineText(longMeterSensors) },
+    },
+    {
+      name: "phases-grid-sensors-xss",
+      answers: settingsAnswers({ phases: { grid_device_sensors: hostileMeterSensors } }),
+      gridLine: true,
+      cells: { "G14.xss": gridLineText(hostileMeterSensors) },
+    },
+    // S78: one, ten and twenty sessions; every end reason plus an unknown one; a
+    // vanished target; a long plug id.
+    {
+      name: "sessions-one-running",
+      answers: settingsAnswers({ sessions: { active: [activeSession()] } }),
+      cells: { "S78.populated": "settings.sessions.active.heading" },
+    },
+    {
+      name: "sessions-ten-running",
+      answers: settingsAnswers({ sessions: { active: tenRunning } }),
+      cells: { "S78.zero-one-many": "settings.sessions.active.heading" },
+    },
+    {
+      name: "sessions-twenty-history",
+      answers: settingsAnswers({ sessions: { history: twentyEarlier } }),
+      cells: {
+        "S78.history": "settings.sessions.reason.user",
+        "S78.history.other": "settings.sessions.reason.other",
+        "S78.history.range": "settings.sessions.history.heading",
+      },
+    },
+    {
+      name: "sessions-history-truncated",
+      answers: settingsAnswers({
+        sessions: { history: twentyEarlier, history_truncated: true },
+      }),
+      cells: { "S78.truncated": "settings.sessions.truncated" },
+    },
+    {
+      name: "sessions-target-gone",
+      answers: settingsAnswers({
+        sessions: { active: [activeSession({ target_label: null })], history: twentyEarlier },
+      }),
+      cells: { "S78.target_gone": "settings.sessions.target_gone" },
+    },
+    {
+      name: "sessions-long-plug",
+      answers: settingsAnswers({
+        sessions: {
+          active: [
+            activeSession({
+              plug: "sensor." + "p".repeat(60),
+              plug_label: "S" + "t".repeat(60),
+              target_label: "K" + "e".repeat(60),
+            }),
+          ],
+          history: twentyEarlier,
+        },
+      }),
+      cells: { "S78.long-text": "settings.sessions.active.heading" },
+    },
+    // S78: the start form's refusals and the end-gone path (D-24, D-25).
+    {
+      name: "sessions-start-refused-plug-in-session",
+      answers: settingsAnswers({
+        writes: { "sessions/start": { code: "plug_in_session", field: "plug" } },
+      }),
+      steps: [...pickPlug, ...pickTarget, ...startSession],
+      cells: { "S78.refused.plug": "settings.refused.plug_in_session" },
+    },
+    {
+      name: "sessions-start-refused-target-gone",
+      answers: settingsAnswers({
+        writes: { "sessions/start": { code: "target_gone", field: "target" } },
+      }),
+      steps: [...pickPlug, ...pickTarget, ...startSession],
+      cells: { "S78.refused.target": "settings.refused.target_gone" },
+    },
+    {
+      name: "sessions-start-refused-end-past",
+      answers: settingsAnswers({
+        writes: { "sessions/start": { code: "end_date_past", field: "end" } },
+      }),
+      steps: [...pickPlug, ...pickTarget, ...startSession],
+      cells: { "S78.refused.end": "settings.refused.end_date_past" },
+    },
+    {
+      name: "sessions-start-refused-plug-is-source",
+      answers: settingsAnswers({
+        writes: { "sessions/start": { code: "plug_is_source", field: "plug" } },
+      }),
+      steps: [...pickPlug, ...pickTarget, ...startSession],
+      cells: { "S78.refused.source": "settings.refused.plug_is_source" },
+    },
+    {
+      name: "sessions-start-refused-self-reference",
+      answers: settingsAnswers({
+        writes: { "sessions/start": { code: "plug_self_reference", field: "plug" } },
+      }),
+      steps: [...pickPlug, ...pickTarget, ...startSession],
+      cells: { "S78.refused.self": "settings.refused.plug_self_reference" },
+    },
+    {
+      name: "sessions-start-typed-plug-not-power",
+      answers: settingsAnswers({
+        writes: { "sessions/start": { code: "not_power_sensor", field: "plug" } },
+      }),
+      steps: [
+        { tag: "pg-settings-sessions-card", inner: "select[data-field=plug]", value: PHASE_OTHER },
+        ...typePlugId,
+        ...pickTarget,
+        ...startSession,
+      ],
+      cells: { "S78.refused.not_power": "settings.refused.not_power_sensor" },
+    },
+    {
+      name: "sessions-end-target-gone",
+      answers: settingsAnswers({
+        sessions: { active: [activeSession()] },
+        writes: { "sessions/end": { code: "target_gone" } },
+      }),
+      steps: endSession,
+      cells: { "S78.end_gone": "settings.sessions.end_gone" },
+    },
+    {
+      name: "sessions-ended-ok",
+      answers: settingsAnswers({ sessions: { active: [activeSession()] } }),
+      steps: endSession,
+      cells: { "S78.ended": "settings.sessions.start.heading" },
+    },
+    {
+      name: "sessions-started-ok",
+      answers: settingsAnswers({}),
+      steps: [...pickPlug, ...pickTarget, ...startSession],
+      cells: { "S78.started": "settings.sessions.cta" },
+    },
+    {
+      name: "sessions-plugs-truncated",
+      answers: settingsAnswers({
+        sessions: { plugs: sensorChoices(300, true), plugs_truncated: true },
+      }),
+      cells: { "S78.plugs.truncated": "settings.choices.truncated" },
+    },
+    // S70 / matrix 127, 147: the area's list states, the forbidden and not-loaded
+    // reads, and the empty device list that still shows the area.
+    {
+      name: "devices-empty-list",
+      answers: settingsAnswers({ rows: [] }),
+      cells: { "S127.devices.empty": "settings.phases.heading" },
+    },
+    {
+      name: "devices-forbidden",
+      answers: () => {
+        const base = settingsAnswers({})();
+        base["powerguesser/devices/list"] = () => {
+          throw { code: "unauthorized", message: "administrators only" };
+        };
+        return base;
+      },
+      // Per UI-SPEC S70 the Settings area is NOT rendered in the forbidden state;
+      // the tab shows its page-level forbidden block. The absence of the area is
+      // asserted as a reason in `settingsBehaviourReasons` (matrix 147).
+      cells: { "S147.forbidden": "forbidden.heading" },
+    },
+    // Matrix 147: offline locks every write control in the area.
+    {
+      name: "offline",
+      answers: settingsAnswers({ sessions: { active: [activeSession()] } }),
+      offline: true,
+      cells: {
+        "S147.offline": "settings.phases.cta",
+        "S147.offline.sessions": "settings.sessions.cta",
+      },
+    },
+    // Matrix 144: hostile fixture text in the new bindings.
+    {
+      name: "xss-every-binding",
+      answers: settingsAnswers({
+        phases: { l1: "sensor.gone_away", choices: [{ id: XSS_NAME, label: XSS_NAME }] },
+        sessions: {
+          active: [activeSession({ plug_label: XSS_NAME, target_label: XSS_NAME })],
+          history: [historySession({ plug_label: XSS_NAME, target_label: XSS_NAME })],
+          plugs: [{ id: XSS_NAME, label: XSS_NAME }],
+          targets: [{ value: XSS_NAME, label: XSS_NAME, kind: "candidate" }],
+        },
+      }),
+      cells: { "S77.xss": "settings.phases.heading" },
+    },
+  ];
+}
+
+/** A device detail with the Versions card and the two dialogs (S79, S80). */
+function versionsScenarios(): Scenario[] {
+  const threeVersions = [
+    versionRow(3, { active: true }),
+    versionRow(2, { source: "merge", merge: { rolled_back: false }, undoes_merge: true }),
+    versionRow(1, { source: "learning" }),
+  ];
+  // A set that carries the "Merge undone" chip: a merge version already rolled
+  // back. Its Roll back button is aria-disabled, so the dialog scenarios keep the
+  // enabled `threeVersions` above.
+  const threeVersionsUndone = [
+    versionRow(3, { active: true }),
+    versionRow(2, { source: "merge", merge: { rolled_back: true }, undoes_merge: true }),
+    versionRow(1, { source: "learning" }),
+  ];
+  const twentyVersions = Array.from({ length: 20 }, (_, i) =>
+    versionRow(20 - i, {
+      source: ["confirm", "proposal", "capture", "merge", "learning", "other"][i % 6],
+      accepted_at_ms: i === 3 ? null : Date.UTC(2026, 11, 1, 9, 0) + i * 3_600_000,
+      active: i === 0,
+      merge: i % 6 === 3 ? { rolled_back: i > 12 } : null,
+      undoes_merge: i % 6 === 3 && i <= 12,
+    }),
+  );
+  const sixtyVersions = Array.from({ length: 60 }, (_, i) =>
+    versionRow(60 - i, { active: i === 0 }),
+  );
+  const detailWith = (versions: DeviceVersion[], over: Partial<DeviceDetail> = {}) =>
+    devDetail(devRow(), { active_v: 3, versions, name_expect: "name-token-1", ...over });
+
+  const openRollback: ClickSpec[] = [{ tag: "pg-button", key: "dev.versions.rollback" }];
+  const openRollbackSecond: ClickSpec[] = [
+    { tag: "pg-button", key: "dev.versions.rollback", index: 1 },
+  ];
+  // The dialog's "Roll back" submit shares its label with the card rows'
+  // "Roll back…" (a substring match), and the three row buttons precede the
+  // dialog in document order, so the submit is the fourth match.
+  const rollbackSubmit: ClickSpec[] = [
+    { tag: "pg-button", key: "dev.rollback.cta", index: 3 },
+  ];
+  const openRename: ClickSpec[] = [{ tag: "pg-button", key: "dev.rename.open" }];
+  // Two `pg-rename-dialog`s render (the candidate one and
+  // `pg-rename-dialog.device-rename`), each with its own input and "Save name";
+  // the device one is the second in document order, so both steps target it.
+  const renameSubmit: ClickSpec[] = [
+    { tag: "pg-button", key: "rename.cta", index: 1 },
+  ];
+  const typeName: ClickSpec[] = [
+    { tag: "pg-rename-dialog", inner: "input", type: "Kettle 2", index: 1 },
+  ];
+  const renameStaleReload: ClickSpec[] = [
+    { tag: "button", key: "banner.prop_stale_action" },
+  ];
+
+  return [
+    {
+      name: "one-version",
+      answers: settingsAnswers({ detail: detailWith([versionRow(1, { active: true })]) }),
+      cells: {
+        "S79.only_one": "dev.versions.only_one",
+        "S79.heading": "dev.versions.heading",
+        "S80.rename": "dev.rename.open",
+      },
+    },
+    {
+      name: "three-versions",
+      answers: settingsAnswers({ detail: detailWith(threeVersionsUndone) }),
+      cells: {
+        "S79.columns": "dev.versions.col.version",
+        "S79.source.merge": "dev.versions.source.merge",
+        "S79.state.merge_undone": "dev.versions.state.merge_undone",
+      },
+    },
+    {
+      name: "twenty-versions",
+      answers: settingsAnswers({ detail: detailWith(twentyVersions) }),
+      cells: {
+        "S79.many": "dev.versions.state.active",
+        "S79.source.other": "dev.versions.source.other",
+      },
+    },
+    {
+      name: "sixty-versions",
+      answers: settingsAnswers({ detail: detailWith(sixtyVersions) }),
+      cells: { "S79.many.unbounded": "dev.versions.col.accepted" },
+    },
+    {
+      name: "versions-missing-time",
+      answers: settingsAnswers({
+        detail: detailWith([versionRow(1, { active: true, accepted_at_ms: null })]),
+      }),
+      cells: { "S79.partial": "common.na" },
+    },
+    {
+      name: "versions-long-text",
+      answers: settingsAnswers({
+        detail: devDetail(devRow({ name: XSS_NAME }), {
+          active_v: 1,
+          versions: [versionRow(1, { active: true })],
+          name_expect: "name-token-1",
+        }),
+      }),
+      cells: { "S79.long-text": "dev.versions.heading" },
+    },
+    // S80: the header action and the dialog's states.
+    {
+      name: "rename-without-name-expect",
+      answers: settingsAnswers({
+        detail: devDetail(devRow(), { versions: [versionRow(1, { active: true })], name_expect: null }),
+      }),
+      cells: { "S80.disabled": "dev.rename.open" },
+    },
+    {
+      name: "rename-open",
+      answers: settingsAnswers({ detail: detailWith(threeVersions) }),
+      steps: openRename,
+      cells: { "S80.dialog": "dev.rename.title" },
+    },
+    {
+      name: "rename-name-invalid",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: { "devices/rename": { code: "name_invalid" } },
+      }),
+      steps: [...openRename, ...typeName, ...renameSubmit],
+      cells: { "S80.invalid": "name.invalid" },
+    },
+    {
+      name: "rename-conflict-stale",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: { "devices/rename": { code: "conflict" } },
+      }),
+      steps: [...openRename, ...typeName, ...renameSubmit],
+      cells: { "S80.stale": "dev.rename.stale" },
+    },
+    {
+      name: "rename-ok",
+      answers: settingsAnswers({ detail: detailWith(threeVersions) }),
+      steps: [...openRename, ...typeName, ...renameSubmit],
+      cells: { "S80.ok": "dev.rename.open" },
+    },
+    {
+      name: "rename-generic-error",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: { "devices/rename": { code: "mystery" } },
+      }),
+      steps: [...openRename, ...typeName, ...renameSubmit],
+      cells: { "S80.error": "rename.cta" },
+    },
+    // S79: the roll-back dialog and its outcomes.
+    {
+      name: "rollback-open",
+      answers: settingsAnswers({ detail: detailWith(threeVersions) }),
+      steps: openRollbackSecond,
+      cells: {
+        "S79.dialog": { key: "dev.rollback.title", params: { v: 2 } },
+        "S79.dialog.keep": "dev.rollback.keep",
+      },
+    },
+    {
+      name: "rollback-merge-note",
+      answers: settingsAnswers({ detail: detailWith(threeVersions) }),
+      // Index 1 is the merge row (v2, `undoes_merge`); its dialog carries the note.
+      steps: [
+        { tag: "pg-button", key: "dev.versions.rollback", index: 1 },
+      ],
+      cells: { "S79.dialog.merge": "dev.rollback.merge_note" },
+    },
+    {
+      name: "rollback-conflict",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: { "devices/rollback": { code: "conflict" } },
+      }),
+      steps: [...openRollbackSecond, ...rollbackSubmit],
+      cells: { "S79.stale": "dev.versions.stale" },
+    },
+    {
+      name: "rollback-generic-error",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: { "devices/rollback": { code: "mystery" } },
+      }),
+      steps: [...openRollbackSecond, ...rollbackSubmit],
+      cells: { "S79.error": "dev.rollback.cta" },
+    },
+    {
+      name: "rollback-ok",
+      answers: settingsAnswers({ detail: detailWith(threeVersions) }),
+      steps: [...openRollbackSecond, ...rollbackSubmit],
+      cells: { "S79.ok": "dev.versions.heading" },
+    },
+    // The two conflicts from the same open detail view (review concern
+    // L99@8bd6713e): the roll-back conflict's card banner, then the rename
+    // conflict's banner, both with Reload device focused and no overwrite action.
+    {
+      name: "both-conflicts-one-detail",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: {
+          "devices/rollback": { code: "conflict" },
+          "devices/rename": { code: "conflict" },
+        },
+      }),
+      steps: [
+        ...openRollbackSecond,
+        ...rollbackSubmit,
+        ...openRename,
+        ...typeName,
+        ...renameSubmit,
+      ],
+      cells: { "S79.both.conflicts": "dev.rename.stale" },
+    },
+    {
+      name: "stale-reload-keeps-selection",
+      answers: settingsAnswers({
+        detail: detailWith(threeVersions),
+        writes: { "devices/rename": { code: "conflict" } },
+      }),
+      steps: [
+        ...openRename,
+        ...typeName,
+        ...renameSubmit,
+        ...renameStaleReload,
+      ],
+      cells: { "S79.reload": "dev.versions.heading" },
+    },
+    // Matrix 147: offline locks the row buttons and the two dialogs' openers.
+    {
+      name: "offline",
+      answers: settingsAnswers({ detail: detailWith(threeVersions) }),
+      offline: true,
+      cells: { "S147.offline": "dev.versions.rollback" },
+    },
+  ];
+}
+
+// --- Phase 23 plan 01: the deep-link scenarios (D-09, D-19) --------------------
+// The route a Repairs notice link produces: HA's `ha-panel-custom` hands the panel
+// `{ prefix, path }`. A scenario sets it before the mount (a cold link) or on the
+// mounted panel after its steps (a link while the panel is open); `deepLinkReasons`
+// in audit.ts reads the per-frame record and the final DOM.
+function deepLinkScenarios(): Scenario[] {
+  const route = (path: string) => ({ prefix: "/powerguesser", path });
+  const llmRoute = route("/training/llm");
+  const budgetRoute = route("/training/budget");
+  const openDevices: ClickSpec[] = [{ tag: "button", key: "tab.devices" }];
+  const openCandidate: ClickSpec[] = [{ tag: "pg-candidate-row", index: 0 }];
+  const saved: Partial<LlmSettingsState> = {
+    base_url: "https://llm.example.test:11434/v1",
+    model: "test-model",
+    llm_api_key_set: true,
+    probe: { probed_at_ms: BASE_MS, model_returned: "test-model", model_mismatch: false },
+    consent: {
+      state: "needed",
+      endpoint: "https://llm.example.test:11434",
+      location: "remote",
+      transport: "https",
+      model: "test-model",
+      names: true,
+      estimate: null,
+    },
+  };
+  /** The Review list the from-detail scenarios open a candidate from, with every
+   *  settings read of the Training and Devices tabs. */
+  const answers =
+    (opts: SettingsFixtureOpts = {}): (() => Record<string, unknown>) =>
+    () => ({ ...standard(25, "ok")(), ...settingsAnswers(opts)() });
+  /** The same answers with one read delayed: the tab's state after 400 ms, the card's
+   *  after 800 ms, so the route, the tab's state and the card's state arrive in
+   *  that order after the first paint. */
+  const slow = (): Record<string, unknown> => {
+    const base = answers({ llm: saved })();
+    const later = (type: string, ms: number): void => {
+      const original = base[type] as () => unknown;
+      base[type] = () => new Promise((resolve) => window.setTimeout(() => resolve(original()), ms));
+    };
+    later("powerguesser/learning/state", 400);
+    later("powerguesser/settings/llm/state", 800);
+    return base;
+  };
+  return [
+    {
+      name: "deep-llm-cold",
+      route: llmRoute,
+      answers: answers({ llm: saved }),
+      settle: 400,
+      cells: {
+        "D1.llm.heading": "settings.llm.heading",
+        "D1.llm.base_url": "settings.llm.base_url",
+        "D6.tab.training": "tab.training",
+      },
+    },
+    {
+      name: "deep-llm-no-endpoint",
+      route: llmRoute,
+      answers: answers({ llm: {} }),
+      settle: 400,
+      cells: { "D1.llm.heading": "settings.llm.heading", "D7.llm.none": "settings.llm.none" },
+    },
+    {
+      name: "deep-llm-slow-state",
+      route: llmRoute,
+      answers: slow,
+      settle: 1500,
+      cells: { "D1.llm.heading": "settings.llm.heading", "D1.llm.base_url": "settings.llm.base_url" },
+    },
+    {
+      name: "deep-budget-cold",
+      route: budgetRoute,
+      answers: answers({ llm: saved }),
+      settle: 400,
+      cells: {
+        "D2.budget.heading": "settings.budget.heading",
+        "D8.budget.max_call": "settings.budget.max_call",
+      },
+    },
+    {
+      name: "deep-llm-while-open",
+      steps: openDevices,
+      routeAfter: llmRoute,
+      answers: answers({ llm: saved }),
+      settle: 500,
+      cells: { "D1.llm.base_url": "settings.llm.base_url", "D6.tab.training": "tab.training" },
+    },
+    {
+      name: "deep-budget-while-open",
+      steps: openDevices,
+      routeAfter: budgetRoute,
+      answers: answers({ llm: saved }),
+      settle: 500,
+      cells: { "D2.budget.heading": "settings.budget.heading" },
+    },
+    {
+      name: "deep-llm-card-error",
+      route: llmRoute,
+      answers: answers({ llm: "error" }),
+      settle: 400,
+      cells: { "D3.error.heading": "settings.error.heading", "D3.error.retry": "error.retry" },
+    },
+    {
+      name: "deep-budget-card-error",
+      route: budgetRoute,
+      answers: answers({ llm: saved, learning: "error" }),
+      settle: 400,
+      cells: { "D3.error.heading": "settings.error.heading", "D3.error.retry": "error.retry" },
+    },
+    {
+      // Devices chosen by hand after the link, then a NEW route object with the same
+      // path: the handled path is not applied again, the tab stays.
+      name: "deep-hand-tab",
+      route: llmRoute,
+      steps: openDevices,
+      routeAfter: { prefix: "/powerguesser", path: "/training/llm" },
+      answers: answers({ llm: saved }),
+      settle: 800,
+      cells: { "D4.tab.devices": "tab.devices" },
+    },
+    {
+      name: "deep-unknown",
+      route: route("/nonsense"),
+      answers: answers({ llm: saved }),
+      settle: 400,
+      cells: { "D5.tab.review": "tab.review" },
+    },
+    {
+      // A Review candidate open (the single-pane detail pushed a history entry),
+      // then the link: the detail closes without popping, no back arrow is left.
+      name: "deep-llm-from-detail",
+      steps: openCandidate,
+      routeAfter: llmRoute,
+      answers: answers({ llm: saved }),
+      settle: 500,
+      cells: { "D1.llm.heading": "settings.llm.heading" },
+    },
+    {
+      // The same, then a bare path: the Review list shows (single pane) or the
+      // selected candidate stays (two panes).
+      name: "deep-unknown-from-detail",
+      steps: openCandidate,
+      routeAfter: route(""),
+      answers: answers({ llm: saved }),
+      settle: 500,
+      cells: { "D5.tab.review": "tab.review" },
     },
   ];
 }

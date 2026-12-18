@@ -21,6 +21,7 @@ from homeassistant.core import HomeAssistant
 from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from tests.conftest import (
+    async_mark_retired,
     async_confirm_candidate,
     async_fill_synth_buffer,
     async_set_power,
@@ -75,7 +76,7 @@ async def _start_marker_merge(
     sup: Any, uuid: str, target_sig: str, source_sigs: list[str], monkeypatch: Any
 ) -> None:
     monkeypatch.setattr(type(sup), "async_request_refit", AsyncMock())
-    await sup._async_merge_confirmed_devices(uuid, target_sig, [], source_sigs)
+    await sup._async_merge_candidates_into_device(uuid, target_sig, source_sigs)
 
 
 def _gated_verdict() -> dict[str, Any]:
@@ -208,8 +209,8 @@ async def test_undo_keeps_an_alias_added_after_the_merge(
     """A device retired into the target after the merge keeps its alias on undo.
 
     Review consensus L671@3fab1ca: the undo removes only the provenance source
-    ids, so an alias a later D-04 retire appended survives on the device and in
-    the target's Review aliases.
+    ids, so an alias a later retire (0.7.0's device-to-device merge) appended
+    survives on the device and in the target's Review aliases.
     """
     entry = await _setup_confirmed_kettle(
         hass, energy_manager, std_prefs, hass_storage,
@@ -225,9 +226,18 @@ async def test_undo_keeps_an_alias_added_after_the_merge(
     await hass.async_block_till_done()
 
     uuid, merge_v = await _accept_a_merge(hass, entry, monkeypatch, ["sig-cand-a"])
-    # D-04: retire the confirmed toaster into the target (no new version), the
-    # same path the options flow device menu uses (retire + Review alias write).
-    await sup._async_merge_confirmed_devices(uuid, "sig-kettle-2k", ["sig-toaster"], [])
+    # A confirmed toaster that 0.7.0 retired into the target after the merge
+    # (no new version): its alias is on the device and in the Review decision.
+    toaster = devices.device_for_signature("sig-toaster")
+    toaster_fp = sup._device_fingerprint(devices.record(toaster))
+    target_fp = sup._device_fingerprint(devices.record(uuid))
+    await async_mark_retired(entry.runtime_data, toaster, uuid)
+    await sup.review.async_merge(
+        "sig-kettle-2k",
+        target_fp,
+        [("sig-toaster", toaster_fp)],
+        label=str(devices.record(uuid).get("name")),
+    )
     await hass.async_block_till_done()
     assert "sig-toaster" in devices.record(uuid)["aliases"]
     assert "sig-toaster" in sup.review.decisions["sig-kettle-2k"]["aliases"]

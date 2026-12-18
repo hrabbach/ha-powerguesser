@@ -58,6 +58,8 @@ import {
   stopCapture,
   undoMerge,
   writeBackfill,
+  renameDevice,
+  rollbackDevice,
   SHARE_CATEGORIES,
   type BackfillJob,
   type BackfillPreview,
@@ -117,6 +119,11 @@ import {
 } from "./lib/capture-view.ts";
 import { refusalKey, shouldPollBackfill } from "./lib/backfill-view.ts";
 import {
+  renameSubmitOutcome,
+  rollbackSubmitOutcome,
+  type SubmitResult,
+} from "./lib/devices-view.ts";
+import {
   actionOutcome,
   actionsDisabled,
   afterAction,
@@ -159,6 +166,7 @@ import "./components/pg-confirm-dialog.ts";
 import "./components/pg-merge-dialog.ts";
 import "./components/pg-merge-device-dialog.ts";
 import "./components/pg-merge-undo-dialog.ts";
+import "./components/pg-rollback-dialog.ts";
 import "./components/pg-backfill-dialog.ts";
 import "./components/pg-backfill-remove-dialog.ts";
 import "./components/pg-dismiss-dialog.ts";
@@ -175,10 +183,12 @@ import type { PgCandidateDetail } from "./components/pg-candidate-detail.ts";
 import type { PgCandidateList } from "./components/pg-candidate-list.ts";
 import type { PgDeviceList } from "./components/pg-device-list.ts";
 import type { PgDeviceDetail } from "./components/pg-device-detail.ts";
+import type { PgRenameDialog } from "./components/pg-rename-dialog.ts";
 import type { ProposalPending } from "./components/pg-proposal-card.ts";
 import type { PgCompareDialog } from "./components/pg-compare-dialog.ts";
 import type { PgShareTab, ShareLoadState } from "./components/pg-share-tab.ts";
 import type { PgTrainingTab } from "./components/pg-training-tab.ts";
+import { nextRoute } from "./lib/panel-route.ts";
 
 // A bundle cannot contain its own hash (RESEARCH Pitfall 2): read the hash of
 // the bytes actually executing from the `?v=` of the module URL (A-02).
@@ -196,17 +206,11 @@ interface OccurrenceDismissDetail {
   origin: string;
 }
 
-// The in-Home-Assistant navigation targets a Training-tab action can ask for
-// (S54, S59, D-24, D-30). The paths are assembled at runtime from segments: a
-// contiguous quoted absolute path (a leading /config) in the committed bundle
-// trips the export leak scan's absolute-path rule (ci/export_github.sh), and
-// esbuild constant-folds adjacent string concatenation, so an array + join is
-// used.
-const HA_CONFIG_BASE = "/config";
-const HA_NAV_PATHS: Readonly<Record<string, string>> = {
-  "ha-configure": [HA_CONFIG_BASE, "integrations", "integration", "powerguesser"].join("/"),
-  "ha-repairs": [HA_CONFIG_BASE, "repairs"].join("/"),
-};
+// The in-Home-Assistant navigation target a Training-tab action can ask for
+// (S54, S59, D-24, D-30, S81). Plan 22-08 removed the last one: every refusal's
+// next action now lands on a panel card or the consent block, so no table of
+// absolute HA paths (and no `history.pushState`) remains here. The committed
+// bundle therefore carries no contiguous absolute path at all.
 
 // The marker put on the pushed history entry for the narrow detail view
 // (UI-SPEC Layout, single pane): a popstate with this state returns to the list.
@@ -412,9 +416,13 @@ export class PowerguesserPanel extends LitElement {
   // `_selected === id` guard passes for both, so only the latest may commit
   // `_detail` and clear `_detailLoading`/`_detailError`.
   private _detailRequestSeq = 0;
-  // The active tab (D-14): component state only, no URL, hash or route, so the
-  // `{ pg: detail }` entry stays the only pushed history entry.
+  // The active tab (D-14) is component state. A known sub-path of the panel's URL
+  // (`lib/panel-route.ts`, D-09) selects a tab once, when Home Assistant hands the
+  // route over; a tab chosen by hand never writes the URL, so the `{ pg: detail }`
+  // entry stays the only pushed history entry.
   private _tab: TabId = "review";
+  // The last route path `_applyRoute` handled (normalised); a path is applied once.
+  private _routeHandled: string | null = null;
   // The Devices tab's selection: the narrow detail view opens the SAME pushed
   // entry the Review detail uses (D-14).
   private _devSelected: string | null = null;
@@ -455,6 +463,27 @@ export class PowerguesserPanel extends LitElement {
   private _undoBlocked = false;
   private _undoUuid: string | null = null;
   private _undoExpectV: number | null = null;
+
+  // The S79 roll-back dialog (SET-08, D-17): the open flag, the target version
+  // and its `undoes_merge` (the merge-note paragraph), the in-flight lock, the
+  // typed error, the stale-banner flag and the device uuid + active-version
+  // guard captured when the dialog opened.
+  private _rbkOpen = false;
+  private _rbkTargetV: number | null = null;
+  private _rbkUndoesMerge = false;
+  private _rbkPending = false;
+  private _rbkError: string | null = null;
+  private _rbkStale = false;
+  private _rbkUuid: string | null = null;
+  private _rbkExpectV: number | null = null;
+  // The S80 device rename (SET-09, D-18, D-27): the in-flight lock, the typed
+  // error, the stale-banner flag and the device uuid + name token captured when
+  // the dialog opened (the token is the detail's `name_expect`).
+  private _devRenamePending = false;
+  private _devRenameError: string | null = null;
+  private _devRenameConflict = false;
+  private _devRenameUuid: string | null = null;
+  private _devRenameExpect: string | null = null;
   // The back-fill surface (Phase 15; D-08, D-11, BKF-01..05): the selected
   // device's read state and its latest-read sequence guard, the 10 s poll while
   // a job runs, the in-flight action, the dialogs' typed error, the refusal
@@ -779,6 +808,11 @@ export class PowerguesserPanel extends LitElement {
         }
       }
       this._wasConnected = connected;
+    }
+    // Applied here, before the render, so a cold deep link never paints Review
+    // first. Only once `hass` is set: `render()` returns nothing before that.
+    if (this.hass) {
+      this._applyRoute();
     }
   }
 
@@ -2052,6 +2086,21 @@ export class PowerguesserPanel extends LitElement {
     this._undoBlocked = false;
     this._undoUuid = null;
     this._undoExpectV = null;
+    // The S79 roll-back and S80 rename transients of the previous device: a
+    // banner or a stale flag never carries over to another device.
+    this._rbkOpen = false;
+    this._rbkTargetV = null;
+    this._rbkUndoesMerge = false;
+    this._rbkPending = false;
+    this._rbkError = null;
+    this._rbkStale = false;
+    this._rbkUuid = null;
+    this._rbkExpectV = null;
+    this._devRenamePending = false;
+    this._devRenameError = null;
+    this._devRenameConflict = false;
+    this._devRenameUuid = null;
+    this._devRenameExpect = null;
     this._occPendingStart = null;
     this._occPendingRestore = null;
     this._occConflict = false;
@@ -2183,10 +2232,14 @@ export class PowerguesserPanel extends LitElement {
     }
     if (this._tab === "devices") {
       // Refresh is per tab (UI-SPEC Refresh): reload the list, the report and,
-      // when a device detail is open, re-read it in place under aria-busy.
+      // when a device detail is open, re-read it in place under aria-busy. It also
+      // fans a re-read out to the two Devices-tab settings cards (S70; 22-UI-REVIEW
+      // Top 3 #3), so the Phase power and Plug sessions cards never go stale on a
+      // toolbar Refresh (the training branch below does the same for its cards).
       this._devDetailRequestedFor = null;
       void this._loadDevices();
       void this._loadReport();
+      this._devicesTabEl()?.refresh();
       return;
     }
     if (this._tab === "capture") {
@@ -2219,13 +2272,51 @@ export class PowerguesserPanel extends LitElement {
     this._detailEl()?.refreshTraces();
   };
 
+  /** Apply the route Home Assistant handed over (D-09), once per path.
+   *
+   *  A known sub-path selects the Training tab and, after it rendered, moves the
+   *  focus to the linked card; an unknown, empty or missing one opens Review. The
+   *  path only selects and focuses: nothing is started, granted or saved by it.
+   *  The handled path is stored first, so the route is never applied again.
+   *
+   *  Home Assistant's own navigation has already put a new history entry on top, so
+   *  an open narrow detail is closed WITHOUT popping: the pushed flag is cleared
+   *  first, which makes `_leaveNarrowDetail` take its clear-only path (going back
+   *  would return to the linked URL and apply it again). `_onTab` is not left to do
+   *  it: it leaves the detail only while the flag is set, and it returns early when
+   *  the tab is already active, as with a bare link opened from a Review detail. The
+   *  old detail entry stays in the browser history. The two-pane layout keeps its
+   *  selection, because the list is on the page anyway. */
+  private _applyRoute(): void {
+    const step = nextRoute(this._routeHandled, this.route);
+    if (!step.apply) {
+      return;
+    }
+    this._routeHandled = step.handled;
+    if (!this._wide) {
+      this._pushedHistory = false;
+      if (this._comparing) {
+        this._closeCompare();
+      }
+      this._leaveNarrowDetail();
+    }
+    this._onTab(new CustomEvent("pg-tab", { detail: step.target?.tab ?? "review" }));
+    const focus = step.target?.focus;
+    if (focus !== undefined) {
+      void this.updateComplete.then(() => {
+        this._trainingEl()?.focusSettingsTarget(focus);
+      });
+    }
+  }
+
   /** Switch tabs (D-14).
    *
    *  A tab switch while the narrow detail view is open behaves like Back first:
    *  the pushed `{ pg: "detail" }` entry is popped (exactly the existing back
    *  path) and then the tab changes. Switching from a tab with no detail open
-   *  pushes nothing. The active tab lives in component state only: no URL, hash
-   *  or route. Each tab keeps its own state while another is shown. */
+   *  pushes nothing. The active tab is component state; a tab chosen by hand
+   *  never writes the URL (a known route sub-path selects one, see
+   *  `_applyRoute`). Each tab keeps its own state while another is shown. */
   private _onTab = (event: Event): void => {
     const id = (event as CustomEvent<string>).detail;
     if (
@@ -2721,6 +2812,269 @@ export class PowerguesserPanel extends LitElement {
     const button = banner?.shadowRoot?.querySelector(".action") as
       | HTMLElement
       | null;
+    button?.focus();
+  }
+
+  // --- Device versions: roll back (S79; SET-08, D-17, D-22) ------------------
+
+  /** The Versions card's `Roll back…` fires this. The device, the target version,
+   *  its `undoes_merge` and the active-version guard are captured now, so a
+   *  reload while the dialog is open cannot silently change the write. */
+  private _onRollbackOpen = (event: Event): void => {
+    const detail = this._devDetail;
+    if (
+      detail === null ||
+      typeof detail.active_v !== "number" ||
+      this.hass.connected !== true
+    ) {
+      return;
+    }
+    const { v, undoes_merge } = (
+      event as CustomEvent<{ v: number; undoes_merge: boolean }>
+    ).detail;
+    this._rbkUuid = detail.device.uuid;
+    this._rbkExpectV = detail.active_v;
+    this._rbkTargetV = typeof v === "number" ? v : null;
+    this._rbkUndoesMerge = undoes_merge === true;
+    this._rbkPending = false;
+    this._rbkError = null;
+    this._rbkStale = false;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._rollbackDialogEl()?.open());
+  };
+
+  private _onRollbackCancel = (): void => {
+    this._rbkPending = false;
+    this._rbkError = null;
+    this.requestUpdate();
+  };
+
+  /** The S79 roll-back dialog element. */
+  private _rollbackDialogEl(): PgDialog | null {
+    return this.renderRoot.querySelector("pg-rollback-dialog") as PgDialog | null;
+  }
+
+  /** Confirm Roll back (S79): send the captured target/expect, close the dialog
+   *  and show `dev.toast.rolled_back`, then re-read the list and the open detail
+   *  so the Active row and chips move on that read; focus lands on the Versions
+   *  card heading. A `conflict` closes with the card banner `dev.versions.stale`
+   *  focused; any other code keeps the dialog open with `error.generic` and its
+   *  `{code}` (S79 states, E9 error). */
+  private _onRollbackSubmit = async (): Promise<void> => {
+    if (this._rbkPending) {
+      return;
+    }
+    const uuid = this._rbkUuid;
+    const targetV = this._rbkTargetV;
+    const expectV = this._rbkExpectV;
+    const dialog = this._rollbackDialogEl();
+    if (uuid === null || targetV === null || expectV === null) {
+      this._rbkStale = true;
+      this._rbkError = null;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    this._rbkPending = true;
+    this._rbkError = null;
+    this._rbkStale = false;
+    this.requestUpdate();
+    let result: SubmitResult;
+    try {
+      await rollbackDevice(this.hass, uuid, targetV, expectV);
+      result = { ok: true };
+    } catch (err) {
+      result = { ok: false, code: rawCode(err) };
+    }
+    if (this._devSelected !== uuid) {
+      return;
+    }
+    const outcome = rollbackSubmitOutcome(result);
+    this._rbkPending = false;
+    if (outcome.toastKey !== null) {
+      this._showToastText(t(this._lang, outcome.toastKey, { v: targetV }));
+    }
+    this._rbkError =
+      outcome.alertKey !== null
+        ? t(this._lang, outcome.alertKey, { code: outcome.code ?? "unknown" })
+        : null;
+    this._rbkStale = outcome.focus === "versions-stale";
+    this.requestUpdate();
+    if (!outcome.closeDialog) {
+      return;
+    }
+    void this.updateComplete.then(async () => {
+      dialog?.close();
+      if (outcome.focus === "versions-stale") {
+        this._focusRollbackBanner();
+        return;
+      }
+      this._devDetailRequestedFor = null;
+      await this._loadDevices();
+      void this.updateComplete.then(() => this._focusVersionsHeading());
+    });
+  };
+
+  /** The S79 card banner action: re-read the list and the open detail; keep the
+   *  selection while the uuid is still listed, else return to the list. */
+  private _onRollbackReload = (): void => {
+    this._rbkStale = false;
+    this._rbkError = null;
+    this._devDetailRequestedFor = null;
+    void this._loadDevices().then(() => {
+      void this.updateComplete.then(() => {
+        if (this._devSelected !== null) {
+          this._focusVersionsHeading();
+        } else {
+          this._focusDeviceList();
+        }
+      });
+    });
+  };
+
+  /** Focus the Versions card's stale banner action (S79 conflict). */
+  private _focusRollbackBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.dev-versions-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as HTMLElement | null;
+    button?.focus();
+  }
+
+  /** Focus the Versions card heading (S79 success). */
+  private _focusVersionsHeading(): void {
+    this._deviceDetailEl()?.focusVersionsHeading();
+  }
+
+  // --- Device rename (S80; SET-09, D-18, D-27) -------------------------------
+
+  /** The detail's `Rename…` button fires this. The device's uuid and its
+   *  `name_expect` token are captured now (the token the write sends), so the
+   *  dialog itself never sees it (D-27). */
+  private _onDeviceRenameOpen = (): void => {
+    const detail = this._devDetail;
+    const expect = detail?.name_expect ?? null;
+    if (detail === null || expect === null || this.hass.connected !== true) {
+      return;
+    }
+    this._devRenameUuid = detail.device.uuid;
+    this._devRenameExpect = expect;
+    this._devRenamePending = false;
+    this._devRenameError = null;
+    this._devRenameConflict = false;
+    this.requestUpdate();
+    void this.updateComplete.then(() => this._deviceRenameDialogEl()?.open());
+  };
+
+  private _onDeviceRenameCancel = (): void => {
+    this._devRenamePending = false;
+    this._devRenameError = null;
+    this.requestUpdate();
+  };
+
+  /** The S80 device rename dialog element (the second pg-rename-dialog). */
+  private _deviceRenameDialogEl(): PgRenameDialog | null {
+    return this.renderRoot.querySelector(
+      "pg-rename-dialog.device-rename",
+    ) as PgRenameDialog | null;
+  }
+
+  /** Confirm Save name (S80): send the name exactly as typed with the captured
+   *  `expect` token. `ok` closes, re-reads and returns focus to `Rename…`;
+   *  `name_invalid` shows on the field; `conflict` closes with the
+   *  `dev.rename.stale` banner focused; any other code keeps the dialog open with
+   *  `error.generic` and its `{code}` (S80 states, E10 error). */
+  private _onDeviceRenameSubmit = async (event: Event): Promise<void> => {
+    if (this._devRenamePending) {
+      return;
+    }
+    const uuid = this._devRenameUuid;
+    const expect = this._devRenameExpect;
+    const dialog = this._deviceRenameDialogEl();
+    if (uuid === null || expect === null) {
+      this._devRenameConflict = true;
+      this._devRenameError = null;
+      this.requestUpdate();
+      void this.updateComplete.then(() => dialog?.close());
+      return;
+    }
+    const name = String(
+      (event as CustomEvent<{ name: string }>).detail?.name ?? "",
+    );
+    this._devRenamePending = true;
+    this._devRenameError = null;
+    this._devRenameConflict = false;
+    this.requestUpdate();
+    let result: SubmitResult;
+    try {
+      await renameDevice(this.hass, uuid, name, expect);
+      result = { ok: true };
+    } catch (err) {
+      result = { ok: false, code: rawCode(err) };
+    }
+    if (this._devSelected !== uuid) {
+      return;
+    }
+    const outcome = renameSubmitOutcome(result);
+    this._devRenamePending = false;
+    if (outcome.fieldError) {
+      (dialog as unknown as { showNameInvalid?: () => void } | null)?.showNameInvalid?.();
+      this.requestUpdate();
+      return;
+    }
+    if (outcome.banner) {
+      this._devRenameConflict = true;
+      this._devRenameError = null;
+      this.requestUpdate();
+      void this.updateComplete.then(() => {
+        dialog?.close();
+        this._focusRenameBanner();
+      });
+      return;
+    }
+    if (outcome.alertKey !== null) {
+      this._devRenameError = t(this._lang, outcome.alertKey, {
+        code: outcome.code ?? "unknown",
+      });
+      this.requestUpdate();
+      return;
+    }
+    if (outcome.toastKey !== null) {
+      this._showToastText(t(this._lang, outcome.toastKey));
+    }
+    this._devDetailRequestedFor = null;
+    void this.updateComplete.then(async () => {
+      dialog?.close();
+      await this._loadDevices();
+      void this.updateComplete.then(() => this._focusRenameOpen());
+    });
+  };
+
+  /** The S80 stale-rename banner action (D-27): re-read the list and the open
+   *  detail; keep the selection while the uuid is still listed, else return to
+   *  the list. There is no overwrite action (D-14). */
+  private _onDeviceRenameReload = (): void => {
+    this._devRenameConflict = false;
+    this._devRenameError = null;
+    this._devDetailRequestedFor = null;
+    void this._loadDevices().then(() => {
+      void this.updateComplete.then(() => {
+        if (this._devSelected !== null) {
+          this._focusRenameOpen();
+        } else {
+          this._focusDeviceList();
+        }
+      });
+    });
+  };
+
+  /** Focus the `Rename…` header button (S80 success). */
+  private _focusRenameOpen(): void {
+    this._deviceDetailEl()?.focusRenameOpen();
+  }
+
+  /** Focus the stale-rename banner's action (S80 conflict). */
+  private _focusRenameBanner(): void {
+    const banner = this.renderRoot.querySelector("pg-banner.dev-rename-stale");
+    const button = banner?.shadowRoot?.querySelector(".action") as HTMLElement | null;
     button?.focus();
   }
 
@@ -4777,7 +5131,7 @@ export class PowerguesserPanel extends LitElement {
       ) as PgDialog | null;
     }
     if (this._dialog === "rename") {
-      return this.renderRoot.querySelector("pg-rename-dialog");
+      return this.renderRoot.querySelector("pg-rename-dialog:not(.device-rename)");
     }
     if (this._dialog === "confirm") {
       return this.renderRoot.querySelector("pg-confirm-dialog");
@@ -5432,6 +5786,30 @@ export class PowerguesserPanel extends LitElement {
     ></pg-banner>`;
   }
 
+  /** The S79 stale-versions banner: a rollback answered `conflict`, so nothing was
+   *  rolled back; one text action reloads the device (D-17). */
+  private _renderVersionsStale(lang: Lang) {
+    return html`<pg-banner
+      class="dev-versions-stale"
+      variant="danger"
+      .text=${t(lang, "dev.versions.stale")}
+      .actionLabel=${t(lang, "banner.prop_stale_action")}
+      @pg-action=${this._onRollbackReload}
+    ></pg-banner>`;
+  }
+
+  /** The S80 stale-rename banner: a rename answered `conflict`, so the device was
+   *  not renamed; one text action reloads the device, no overwrite (D-14, D-27). */
+  private _renderRenameStale(lang: Lang) {
+    return html`<pg-banner
+      class="dev-rename-stale"
+      variant="danger"
+      .text=${t(lang, "dev.rename.stale")}
+      .actionLabel=${t(lang, "banner.prop_stale_action")}
+      @pg-action=${this._onDeviceRenameReload}
+    ></pg-banner>`;
+  }
+
   private _renderBanners(lang: Lang) {
     const training = this._tab === "training";
     const kinds = bannerStack({
@@ -5451,6 +5829,10 @@ export class PowerguesserPanel extends LitElement {
     const reviewMergeStale = !training && this._reviewMergeConflict;
     const undoStale = !training && this._undoStale;
     const undoBlocked = !training && this._undoBlocked;
+    // The device-version and rename stale banners (S79/S80, D-17, D-27) live on
+    // the Devices tab only, like the S23 proposal stale banner.
+    const versionsStale = !training && this._rbkStale;
+    const renameStale = !training && this._devRenameConflict;
     // The back-fill banners live on the Devices tab only (D-08): the refusal
     // banner above the device detail and the two stale banners.
     const bkfRefused = this._tab === "devices" && this._bkfRefusal !== null;
@@ -5470,6 +5852,8 @@ export class PowerguesserPanel extends LitElement {
       !reviewMergeStale &&
       !undoStale &&
       !undoBlocked &&
+      !versionsStale &&
+      !renameStale &&
       !bkfRefused &&
       !bkfStale &&
       !bkfRemoveStale &&
@@ -5487,6 +5871,8 @@ export class PowerguesserPanel extends LitElement {
       ${reviewMergeStale ? this._renderReviewMergeStale(lang) : nothing}
       ${undoStale ? this._renderMergeUndoStale(lang) : nothing}
       ${undoBlocked ? this._renderMergeUndoBlocked(lang) : nothing}
+      ${versionsStale ? this._renderVersionsStale(lang) : nothing}
+      ${renameStale ? this._renderRenameStale(lang) : nothing}
       ${bkfRefused ? this._renderBkfRefused(lang) : nothing}
       ${bkfStale ? this._renderBkfStale(lang) : nothing}
       ${bkfRemoveStale ? this._renderBkfRemoveStale(lang) : nothing}
@@ -5745,6 +6131,7 @@ export class PowerguesserPanel extends LitElement {
         .offline=${this.hass.connected !== true}
         @pg-training-toast=${this._onTrainingToast}
         @pg-training-navigate=${this._onTrainingNavigate}
+        @pg-settings-toast=${this._onSettingsToast}
       ></pg-training-tab>
     </div>`;
   }
@@ -5765,33 +6152,30 @@ export class PowerguesserPanel extends LitElement {
     this._showToastText(t(this._lang, event.detail.key, event.detail.params));
   };
 
-  /** A navigation from a Training-tab action (S54, S57, S59, D-24, D-30).
+  /** A settings card's toast (S70, S71): the card sends `{ key, params? }` and
+   *  the root composes the one text toast, exactly as the Training tab does.
+   *  Every settings card is a child of the tab, so the one hook covers them all. */
+  private _onSettingsToast = (
+    event: CustomEvent<{
+      key: StringKey;
+      params?: Record<string, string | number>;
+    }>,
+  ): void => {
+    this._showToastText(t(this._lang, event.detail.key, event.detail.params));
+  };
+
+  /** A navigation from a Training-tab action (S54, S57, S59, D-24, D-30, S81).
    *
-   *  `devices-report` stays inside the panel: the Devices tab is selected and the
-   *  report heading is focused (`_openDevicesReport`). The two in-HA targets
-   *  (`ha-configure`, `ha-repairs`) are looked up in `HA_NAV_PATHS`, whose paths
-   *  are assembled at runtime so the committed bundle carries no contiguous
-   *  absolute path (ci/export_github.sh leak scan); the push and the router event
-   *  sit in a try/catch like `_pushDetailHistory`, so a sandbox or file:// page
-   *  never throws from a button (review OpenCode LOW L177@45c1e89). */
+   *  Only `devices-report` reaches the root: the Devices tab is selected and the
+   *  report heading is focused (`_openDevicesReport`). Plan 22-08 retargeted the
+   *  last in-HA action (`no_consent`) to the panel's own consent block, so no
+   *  refusal navigates away from the panel any more and this handler holds no path
+   *  table and no `history.pushState`. The `settings-*` targets never reach here:
+   *  the Training tab handles them itself (S81). */
   private _onTrainingNavigate = (event: Event): void => {
     const target = (event as CustomEvent<string>).detail;
     if (target === "devices-report") {
       this._openDevicesReport();
-      return;
-    }
-    const path = HA_NAV_PATHS[target] ?? null;
-    if (path === null) {
-      return;
-    }
-    try {
-      history.pushState(null, "", path);
-      window.dispatchEvent(
-        new CustomEvent("location-changed", { detail: { replace: false } }),
-      );
-    } catch {
-      // A sandbox or file:// push failure leaves the panel in place: the button
-      // is a no-op rather than a thrown error (no panel state is promised).
     }
   };
 
@@ -5811,10 +6195,12 @@ export class PowerguesserPanel extends LitElement {
   }
 
   /** The mounted pg-devices-tab, for the report-heading focus after the
-   *  devices-report navigation. */
-  private _devicesTabEl(): { focusReportHeading(): void } | null {
+   *  devices-report navigation and for the toolbar Refresh's settings-card re-read
+   *  (S59, S70). */
+  private _devicesTabEl(): { focusReportHeading(): void; refresh(): void } | null {
     return this.renderRoot.querySelector("pg-devices-tab") as unknown as {
       focusReportHeading(): void;
+      refresh(): void;
     } | null;
   }
 
@@ -5827,6 +6213,7 @@ export class PowerguesserPanel extends LitElement {
     >
       <pg-devices-tab
         .lang=${lang}
+        .hass=${this.hass}
         .tz=${this.hass.config.time_zone}
         .wide=${this._wide}
         .rows=${session.devices.rows}
@@ -5864,6 +6251,8 @@ export class PowerguesserPanel extends LitElement {
         @pg-proposal-discard=${this._onProposalDiscard}
         @pg-merge-open=${this._onMergeDeviceOpen}
         @pg-merge-undo-open=${this._onMergeUndoOpen}
+        @pg-rollback-open=${this._onRollbackOpen}
+        @pg-device-rename-open=${this._onDeviceRenameOpen}
         @pg-backfill-open=${this._onBackfillOpen}
         @pg-backfill-cancel=${this._onBackfillCancel}
         @pg-backfill-review=${this._onBackfillReview}
@@ -5873,6 +6262,7 @@ export class PowerguesserPanel extends LitElement {
         @pg-change=${this._onCompareChange}
         @pg-close=${this._onCloseCompare}
         @pg-reread=${this._onCompareReread}
+        @pg-settings-toast=${this._onSettingsToast}
       ></pg-devices-tab>
     </div>`;
   }
@@ -5937,6 +6327,17 @@ export class PowerguesserPanel extends LitElement {
         @pg-submit=${this._onDialogSubmit}
         @pg-cancel=${this._onDialogCancel}
       ></pg-rename-dialog>
+      <pg-rename-dialog
+        class="device-rename"
+        .lang=${lang}
+        .dialogKind=${"rename"}
+        .heading=${t(lang, "dev.rename.title")}
+        .initialName=${this._devDetail?.device.name ?? ""}
+        .pending=${this._devRenamePending}
+        .errorText=${this._devRenameError}
+        @pg-submit=${this._onDeviceRenameSubmit}
+        @pg-cancel=${this._onDeviceRenameCancel}
+      ></pg-rename-dialog>
       <pg-confirm-dialog
         .lang=${lang}
         .dialogKind=${"confirm"}
@@ -5998,6 +6399,17 @@ export class PowerguesserPanel extends LitElement {
         @pg-submit=${this._onMergeUndoSubmit}
         @pg-cancel=${this._onMergeUndoCancel}
       ></pg-merge-undo-dialog>
+      <pg-rollback-dialog
+        .lang=${lang}
+        .dialogKind=${"rbk"}
+        .heading=${t(lang, "dev.rollback.title", { v: this._rbkTargetV ?? 0 })}
+        .targetV=${this._rbkTargetV}
+        .undoesMerge=${this._rbkUndoesMerge}
+        .pending=${this._rbkPending}
+        .errorText=${this._rbkError}
+        @pg-submit=${this._onRollbackSubmit}
+        @pg-cancel=${this._onRollbackCancel}
+      ></pg-rollback-dialog>
       <pg-backfill-dialog
         .lang=${lang}
         .tz=${this.hass.config.time_zone}

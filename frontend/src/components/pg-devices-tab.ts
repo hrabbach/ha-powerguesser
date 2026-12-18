@@ -17,6 +17,7 @@ import {
   type CompareView,
   type DeviceDetail,
   type DeviceRow,
+  type HomeAssistant,
   type MergeUndo,
   type ReportView,
 } from "../lib/api.ts";
@@ -24,10 +25,13 @@ import "./pg-button.ts";
 import "./pg-compare.ts";
 import "./pg-device-detail.ts";
 import "./pg-device-list.ts";
+import "./pg-settings-phases-card.ts";
+import "./pg-settings-sessions-card.ts";
 import "./pg-validation-report.ts";
 
 export class PgDevicesTab extends LitElement {
   static properties = {
+    hass: { attribute: false },
     lang: { type: String },
     // The HA time zone from `hass.config.time_zone` (UI-SPEC Data rules).
     tz: { type: String },
@@ -61,6 +65,7 @@ export class PgDevicesTab extends LitElement {
     pendingRestoreId: { type: String },
   };
 
+  declare hass: HomeAssistant;
   declare lang: Lang;
   declare tz: string;
   declare wide: boolean;
@@ -103,6 +108,21 @@ export class PgDevicesTab extends LitElement {
 
       .tab-body {
         margin-top: 32px;
+      }
+
+      /* The Settings area (S77, S70): 32 px below the block above it, whose own
+         16 px gap puts the h2 16 px above the first card. UI-SPEC "Layout and
+         Placement" and matrix 127 pin the 32 px for BOTH tabs; the Training tab
+         gets it from the page gap, this tab from this margin. */
+      .settings-area {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        margin-top: 32px;
+      }
+
+      .settings-heading {
+        margin: 0;
       }
 
       .list-pane {
@@ -207,6 +227,34 @@ export class PgDevicesTab extends LitElement {
     });
   }
 
+  /** Re-read both Devices-tab settings cards in place (S70 "Refresh and sibling
+   *  rule"; 22-UI-REVIEW Top 3 #3). The toolbar Refresh used to reload only the
+   *  list, the report and the detail, so `settings/phases/state` and
+   *  `sessions/state` were never requested on this tab and both cards went stale;
+   *  this mirrors `pg-training-tab.refresh()`. Each card applies the pristine
+   *  rule itself (`rebaseOnRead`): a pristine card re-bases from the read, a dirty
+   *  one keeps its draft and its held `expect` token. */
+  refresh(): void {
+    this._refreshSettingsCards();
+  }
+
+  /** A Devices-tab settings card saved its section (S70): fan a re-read out to
+   *  every mounted card, exactly as the Training tab does. */
+  private _onSettingsSaved = (): void => {
+    this._refreshSettingsCards();
+  };
+
+  /** Every mounted Devices-tab settings card re-reads its own state. */
+  private _refreshSettingsCards(): void {
+    this.renderRoot
+      .querySelectorAll<HTMLElement & { refresh: () => Promise<void> }>(
+        "pg-settings-phases-card, pg-settings-sessions-card",
+      )
+      .forEach((card) => {
+        void card.refresh();
+      });
+  }
+
   private _renderList(lang: Lang, view: ListView<DeviceRow>) {
     return html`<div class="list-pane" aria-busy=${view.busy ? "true" : nothing}>
       ${view.busy
@@ -291,6 +339,9 @@ export class PgDevicesTab extends LitElement {
         .offline=${this.offline}
         .pendingMerge=${this.detail.pending_merge}
         .mergeUndo=${this.detail.merge_undo}
+        .versions=${this.detail.versions ?? []}
+        .activeV=${this.detail.active_v}
+        .nameExpect=${this.detail.name_expect ?? null}
         .backfill=${this.detail.backfill ?? { record: null, running: false }}
         .backfillState=${this.backfillState}
         .backfillPending=${this.backfillPending}
@@ -358,6 +409,33 @@ export class PgDevicesTab extends LitElement {
     ></pg-compare>`;
   }
 
+  /** The Devices-tab Settings area (S77, D-11, plan 22-09): the h2 and the Phase
+   *  power card, rendered BELOW the list/detail `.tab-body`.
+   *
+   *  It renders only when the list view is neither forbidden nor not loaded AND
+   *  (the layout is two-pane OR nothing is selected and no comparison is open),
+   *  so the area never leaks below a single-pane device detail or comparison page
+   *  (D-11, addresses review concern L532@8bd6713e). The card reads its own state
+   *  on connect and its own save re-reads the panel through `pg-settings-saved`. */
+  private _renderSettingsArea(lang: Lang) {
+    return html`<section class="settings-area">
+      <h2 class="settings-heading pg-display">${t(lang, "settings.heading")}</h2>
+      <pg-settings-phases-card
+        .hass=${this.hass}
+        .lang=${lang}
+        .offline=${this.offline === true}
+        @pg-settings-saved=${this._onSettingsSaved}
+      ></pg-settings-phases-card>
+      <pg-settings-sessions-card
+        .hass=${this.hass}
+        .lang=${lang}
+        .tz=${this.tz}
+        .offline=${this.offline === true}
+        @pg-settings-saved=${this._onSettingsSaved}
+      ></pg-settings-sessions-card>
+    </section>`;
+  }
+
   protected render() {
     const lang = this.lang ?? "en";
     const view = listView<DeviceRow>({
@@ -386,6 +464,10 @@ export class PgDevicesTab extends LitElement {
         body = this._renderPopulated(lang, view);
         break;
     }
+    const settingsVisible =
+      view.kind !== "forbidden" &&
+      view.kind !== "not_loaded" &&
+      (this.wide || (this.selected === null && this.compare === null));
     return html`
       <pg-validation-report
         .lang=${lang}
@@ -398,6 +480,7 @@ export class PgDevicesTab extends LitElement {
       <div class="tab-body ${view.kind === "populated" && this.wide ? "two-pane" : ""}">
         ${body}
       </div>
+      ${settingsVisible ? this._renderSettingsArea(lang) : nothing}
     `;
   }
 }

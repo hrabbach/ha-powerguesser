@@ -7,8 +7,8 @@ pass. You tell PowerGuesser "the kettle just ran" (live) or "the shower ran from
 
 One capture gives you three things:
 
-- an immediate **preview candidate** in the **Review** tab (or in the options flow under
-  **Review candidates**) that you can confirm, rename, merge or dismiss like any other candidate;
+- an immediate **preview candidate** in the **Review** tab that you can confirm, rename, merge or
+  dismiss like any other candidate;
 - one **numeric example** added to the next learning run, so the next run knows about that load;
 - for a **confirmed device**, the run becomes a labelled example for a **device update
   proposal** — but only after the run's no-regression gate passes and only once you accept it.
@@ -28,7 +28,7 @@ already sends (see [What is sent to the LLM](#what-is-sent-to-the-llm)).
   active version have claimed this run?"). The check is **evidence only** — it never decides
   whether an update is proposed.
 
-## The five ways to capture
+## The four ways to capture
 
 ### 1. From the panel, live
 
@@ -60,22 +60,7 @@ Four hub entities and one sensor drive a capture without a service call. Set the
 
 The select and label restore their value after a Home Assistant restart.
 
-### 4. From the options flow
-
-*Settings → Devices & services → PowerGuesser → Configure → **Capture a device run*** opens a
-Capture menu with four entries:
-
-- **Start a live capture** — a short form (a new-device name, or an existing candidate or
-  confirmed device).
-- **Stop the live capture** — offered only while a live capture is recording.
-- **Capture a past run** — a start and an end time (in the Home Assistant time zone) that snap to
-  the run's real edges.
-- **Recent captures** — the newest ten captures with their result, the most similar entry, the
-  earlier-runs count, the model's verdict and the replay-check evidence flag.
-
-No menu step waits: each returns immediately with the result text.
-
-### 5. From the admin capture actions
+### 4. From the admin capture actions
 
 Seven **admin-only** actions cover every surface and are the right tool for automations:
 `capture_window`, `capture_start`, `capture_stop`, `capture_cancel`, `capture_list`,
@@ -142,9 +127,18 @@ Alongside the verdict the capture carries two or three read-only **insights**:
 The insights are **advisory only**. They never block a confirmation, and they are not an accuracy
 figure.
 
+The **Capture** tab shows the newest capture with its result and these insights. Every stored
+capture, oldest first, is returned by the `powerguesser.capture_list` action (or the one named by
+`capture_id`). Per capture it carries the verdict, the most similar loads, the near-twin flag and
+the twin under `result.similar`, the matched runs under `earlier_runs`, the model's verdict under
+`llm_verdict`, the replay check (`would_claim`) under `replay` for a capture aimed at a confirmed
+device, and `attached_as`, which reads `not_teaching` when the capture is not used for retraining.
+The names under `similar` are the names at the time of the capture. It returns no count or total
+per device.
+
 A capture aimed at a **new device** appears in Review at once as a preview card reading "from N
 captured examples". Backed by fewer than the minimum number of clean runs it cannot be confirmed
-by default; the confirmation form then offers **Confirm anyway**, which shows a warning, is logged,
+by default; the panel then offers **Confirm anyway**, which shows a warning, is logged,
 and is recorded as an attempted override on the decision.
 
 ## Delete, re-assign and what a restart does

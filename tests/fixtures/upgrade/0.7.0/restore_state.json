@@ -1,0 +1,113 @@
+{
+ "states": [
+  {
+   "entity_registry_id": "9777e0e04e6b77a67606648db06b8d07",
+   "extra_data": null,
+   "last_seen": "2026-11-21T23:00:00+00:00",
+   "state": {
+    "attributes": {
+     "friendly_name": "PowerGuesser Learn devices"
+    },
+    "context": {
+     "id": "01M805D1C0NCJQ9XPG9PX8KXB3",
+     "parent_id": null,
+     "user_id": null
+    },
+    "entity_id": "button.powerguesser_learn_devices",
+    "last_changed": "2026-11-21T23:00:00+00:00",
+    "last_reported": "2026-11-21T23:00:00+00:00",
+    "last_updated": "2026-11-21T23:00:00+00:00",
+    "state": "unknown"
+   }
+  },
+  {
+   "entity_registry_id": "888659dde8a381a4611a3b5c7037405a",
+   "extra_data": null,
+   "last_seen": "2026-11-21T23:00:00+00:00",
+   "state": {
+    "attributes": {
+     "friendly_name": "PowerGuesser Start capture"
+    },
+    "context": {
+     "id": "01M805D1C0GV8NMAPGMVWQGQKH",
+     "parent_id": null,
+     "user_id": null
+    },
+    "entity_id": "button.powerguesser_start_capture",
+    "last_changed": "2026-11-21T23:00:00+00:00",
+    "last_reported": "2026-11-21T23:00:00+00:00",
+    "last_updated": "2026-11-21T23:00:00+00:00",
+    "state": "unknown"
+   }
+  },
+  {
+   "entity_registry_id": "1659ad0499e206b66fd8327431f2f79e",
+   "extra_data": null,
+   "last_seen": "2026-11-21T23:00:00+00:00",
+   "state": {
+    "attributes": {
+     "friendly_name": "PowerGuesser Stop capture"
+    },
+    "context": {
+     "id": "01M805D1C0QFEYZ94M6T14RJCZ",
+     "parent_id": null,
+     "user_id": null
+    },
+    "entity_id": "button.powerguesser_stop_capture",
+    "last_changed": "2026-11-21T23:00:00+00:00",
+    "last_reported": "2026-11-21T23:00:00+00:00",
+    "last_updated": "2026-11-21T23:00:00+00:00",
+    "state": "unknown"
+   }
+  },
+  {
+   "entity_registry_id": "f22a5e687590df7cb6ac3fed696f5d1b",
+   "extra_data": null,
+   "last_seen": "2026-11-21T23:00:00+00:00",
+   "state": {
+    "attributes": {
+     "friendly_name": "PowerGuesser Capture target",
+     "options": [
+      "new_device",
+      "candidate",
+      "device"
+     ]
+    },
+    "context": {
+     "id": "01M805D1C0WDSVRD5BMGM2FF2G",
+     "parent_id": null,
+     "user_id": null
+    },
+    "entity_id": "select.powerguesser_capture_target",
+    "last_changed": "2026-11-21T23:00:00+00:00",
+    "last_reported": "2026-11-21T23:00:00+00:00",
+    "last_updated": "2026-11-21T23:00:00+00:00",
+    "state": "new_device"
+   }
+  },
+  {
+   "entity_registry_id": "287d649aa4aa87df4024f66327eef781",
+   "extra_data": null,
+   "last_seen": "2026-11-21T23:00:00+00:00",
+   "state": {
+    "attributes": {
+     "friendly_name": "PowerGuesser Capture label",
+     "max": 64,
+     "min": 0,
+     "mode": "text",
+     "pattern": null
+    },
+    "context": {
+     "id": "01M805D1C0FN0ZYHDDQW9JFJEJ",
+     "parent_id": null,
+     "user_id": null
+    },
+    "entity_id": "text.powerguesser_capture_label",
+    "last_changed": "2026-11-21T23:00:00+00:00",
+    "last_reported": "2026-11-21T23:00:00+00:00",
+    "last_updated": "2026-11-21T23:00:00+00:00",
+    "state": ""
+   }
+  }
+ ]
+}

@@ -1448,9 +1448,8 @@ async def test_subtract_runs_filters_heat_and_figures_across_readers(
 
     raw, state = review_actions.evidence_view(hub, cand=live_a)
     assert state == "ready"
-    text = review_actions.evidence_text(raw, state)
-    assert "5 runs" in text
-    assert "0.8 runs per day" in text
+    assert raw["n_runs"] == 5
+    assert raw["rhythm"]["runs_per_day"] == 5 / 6
 
 
 async def test_no_tombstone_match_keeps_stored_heat_and_figures(
@@ -1523,3 +1522,242 @@ async def test_stamped_entry_no_double_subtraction_of_heat(
     assert ev["data"]["profile"] == stored["profile"]
     assert "figures_pending" not in ev["data"]
     assert ev["data"]["dismissed"][0]["id"] == tombstone_id
+
+
+# ---------------------------------------------------------------------------
+# Plan 23-03: the run tests of the retired options flow, on the panel's commands
+# ---------------------------------------------------------------------------
+
+
+async def test_runs_are_listed_only_for_ready_evidence_with_a_current_or_dismissed_run(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """The evidence lists a run only for ready evidence with a current or dismissed run (D-13)."""
+    cand = make_switched_candidate("sig-a", "A")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    live = next(c for c in hub.learning.candidates if c["signature_id"] == "sig-a")
+    ws = await hass_ws_client(hass)
+
+    # No evidence yet: pending.
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert evidence["state"] != "ready"
+
+    # Ready evidence with no run and no dismissal.
+    live["evidence"] = _ready_evidence([])
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert (evidence["data"]["occurrences"], evidence["data"].get("dismissed", [])) == ([], [])
+
+    # Ready evidence with a run: listed.
+    live["evidence"] = _ready_evidence([_now_ms()])
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert len(evidence["data"]["occurrences"]) == 1
+
+
+async def test_dismiss_and_restore_a_run_lists_it_again(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """Dismiss removes the run and lists it as a dismissed row; restoring the row lists the run again."""
+    cand = make_switched_candidate("sig-a", "A")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    base = _now_ms()
+    other = base - 3_600_000
+    live = next(c for c in hub.learning.candidates if c["signature_id"] == "sig-a")
+    live["evidence"] = _ready_evidence([base, other])
+    ws = await hass_ws_client(hass)
+
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert set(_starts(evidence)) == {base, other}
+    assert base in _starts(evidence)
+
+    dismissed = await _dismiss(ws, "candidate", "sig-a", base)
+    assert dismissed["success"], dismissed
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert base not in _starts(evidence)
+    assert len(evidence["data"]["dismissed"]) == 1
+    assert len(hub.dismissals.records()) == 1
+
+    # Restore the dismissed row.
+    restored = await _restore(ws, dismissed["result"]["id"])
+    assert restored["success"], restored
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert set(_starts(evidence)) == {base, other}
+    assert hub.dismissals.records() == []
+
+
+async def test_dismissing_the_last_run_keeps_it_restorable_for_a_learned_candidate(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """Dismissing the only learned run still lists the run as a dismissed row, restorable."""
+    cand = make_switched_candidate("sig-a", "A")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    base = _now_ms()
+    live = next(c for c in hub.learning.candidates if c["signature_id"] == "sig-a")
+    live["evidence"] = _ready_evidence([base])
+    ws = await hass_ws_client(hass)
+
+    dismissed = await _dismiss(ws, "candidate", "sig-a", base)
+    assert dismissed["success"], dismissed
+    evidence = await _candidate_evidence(ws, "sig-a")
+    assert evidence["state"] == "ready"
+    assert len(evidence["data"]["dismissed"]) >= 1
+
+
+async def test_run_gone_when_evidence_recomputed_between_read_and_dismiss(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """A run no longer in the recomputed evidence answers conflict and stores nothing."""
+    cand = make_switched_candidate("sig-a", "A")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    base = _now_ms()
+    other = base - 3_600_000
+    live = next(c for c in hub.learning.candidates if c["signature_id"] == "sig-a")
+    live["evidence"] = _ready_evidence([base, other])
+    ws = await hass_ws_client(hass)
+    assert base in _starts(await _candidate_evidence(ws, "sig-a"))
+
+    # The evidence is replaced by a recomputed entry without the picked start.
+    live["evidence"] = _ready_evidence([other, other - 3_600_000])
+
+    refused = await _dismiss(ws, "candidate", "sig-a", base)
+    assert refused["success"] is False, refused
+    assert refused["error"]["code"] == "conflict"
+    assert hub.dismissals.records() == []
+
+
+async def test_candidate_gone_when_target_dismissed_between_read_and_dismiss_run(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """A target dismissed as a whole answers conflict for a run of it and stores nothing (D-13)."""
+    a = make_switched_candidate("sig-a", "A")
+    b = make_switched_candidate("sig-b", "B")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [a, b])
+    hub = entry.runtime_data
+    base = _now_ms()
+    live = next(c for c in hub.learning.candidates if c["signature_id"] == "sig-a")
+    live["evidence"] = _ready_evidence([base])
+    ws = await hass_ws_client(hass)
+    assert base in _starts(await _candidate_evidence(ws, "sig-a"))
+
+    # The candidate is dismissed as a whole.
+    await hub.learning.async_record_decision("dismiss", "sig-a")
+
+    refused = await _dismiss(ws, "candidate", "sig-a", base)
+    assert refused["success"] is False, refused
+    assert refused["error"]["code"] == "conflict"
+    assert hub.dismissals.records() == []
+
+
+async def test_dismissing_the_last_run_of_a_capture_preview_answers_without_error(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """Dismissing the only run of a capture preview succeeds and stores one tombstone (D-23)."""
+    cand = make_switched_candidate("cap-x", "Kettle")
+    cand["origin"] = "capture"
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    base = _now_ms()
+    live = next(c for c in hub.learning.candidates if c["signature_id"] == "cap-x")
+    live["evidence"] = _ready_evidence([base])
+    ws = await hass_ws_client(hass)
+
+    answer = await _dismiss(ws, "candidate", "cap-x", base)
+    assert answer["success"], answer
+    assert len(hub.dismissals.records()) == 1
+
+
+async def test_dismiss_and_restore_a_run_of_a_confirmed_device(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """The device detail lists its runs; dismissing and restoring a run uses the same backend (D-13)."""
+    cand = make_switched_candidate("sig-a", "A")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    base = _now_ms()
+    other = base - 3_600_000
+    await async_confirm_candidate(hass, entry, "sig-a", "A")
+    uuid = hub.devices.device_for_signature("sig-a")
+    hub.learning._device_evidence[uuid] = _ready_evidence([base, other])
+    ws = await hass_ws_client(hass)
+
+    evidence = await _device_evidence(ws, uuid)
+    assert evidence["state"] == "ready"
+    assert set(_starts(evidence)) == {base, other}
+
+    dismissed = await _dismiss(ws, "device", uuid, base)
+    assert dismissed["success"], dismissed
+    evidence = await _device_evidence(ws, uuid)
+    assert base not in _starts(evidence)
+    assert len(evidence["data"]["dismissed"]) == 1
+    assert len(hub.dismissals.records()) == 1
+
+    restored = await _restore(ws, dismissed["result"]["id"])
+    assert restored["success"], restored
+    assert set(_starts(await _device_evidence(ws, uuid))) == {base, other}
+
+
+async def test_restore_with_unready_evidence_answers_success_and_leaves_it_pending(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: Any,
+    std_prefs: dict[str, Any],
+) -> None:
+    """A restore while the device's evidence is unready still succeeds; the evidence stays pending."""
+    cand = make_switched_candidate("sig-a", "A")
+    entry = await _setup(hass, hass_storage, energy_manager, std_prefs, [cand])
+    hub = entry.runtime_data
+    base = _now_ms()
+    other = base - 3_600_000
+    await async_confirm_candidate(hass, entry, "sig-a", "A")
+    uuid = hub.devices.device_for_signature("sig-a")
+    hub.learning._device_evidence[uuid] = _ready_evidence([base, other])
+    ws = await hass_ws_client(hass)
+
+    dismissed = await _dismiss(ws, "device", uuid, base)
+    assert dismissed["success"], dismissed
+
+    # The evidence goes unready between the dismiss and the restore.
+    hub.learning._device_evidence[uuid] = {}
+    restored = await _restore(ws, dismissed["result"]["id"])
+    assert restored["success"], restored
+    assert (await _device_evidence(ws, uuid))["state"] == "pending"

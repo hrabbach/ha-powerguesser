@@ -236,7 +236,7 @@ async def test_dismissed_capture_is_omitted_from_learning_consumers(
     energy_manager: Any,
     std_prefs: dict[str, Any],
 ) -> None:
-    """captured_runs, clean_device_captures, device_capture_counts and capture_anchors drop it."""
+    """captured_runs, example_rows, clean_device_captures and capture_anchors drop it."""
     cand_a = make_switched_candidate("sig-a", "A")
     cand_dev = make_switched_candidate("sig-dev", "Dev")
     entry = await _setup(
@@ -270,7 +270,6 @@ async def test_dismissed_capture_is_omitted_from_learning_consumers(
 
     by_device = hub.captures.clean_device_captures()
     assert {r["capture_id"] for r in by_device.get(uuid, [])} == {"c3"}
-    assert hub.captures.device_capture_counts(uuid)["clean"] == 1
     anchors = hub.captures.capture_anchors()
     assert len([a for a in anchors if a["signature_id"] == "sig-a"]) == 1
 

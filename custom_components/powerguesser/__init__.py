@@ -24,7 +24,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
-from . import panel_api, review_actions, share
+from . import panel_api, review_actions, settings, share
 from .backfill import BackfillConflict, BackfillManager, async_remove_backfill_data
 from .buffer_writer import BufferWriter
 from .capture import CaptureManager, async_remove_capture_data
@@ -61,6 +61,7 @@ from .engine.buffer import BufferDB, remove_buffer_files
 from .hub import PowerGuesserHub
 from .learning import LearningSupervisor, async_remove_learning_data
 from .run_history import RunHistoryStore, async_remove_run_history_data
+from .settings_actions import SettingsManager
 from .share import ShareManager
 from .share_upload import ShareUploadManager, async_remove_share_upload_data
 from .validation import ValidationManager, async_remove_validation_data
@@ -514,15 +515,18 @@ async def async_setup_entry(
     # build, stale state) and unloads before it.
     hub.share_upload = ShareUploadManager(hass, entry, hub)
     await hub.share_upload.async_load()
+    # Phase 22 (Plan 22-06, D-15): the single-flight LLM probe job lives beside
+    # the other managers; its section reads/writes go through settings_actions.
+    hub.settings = SettingsManager(hass, entry, hub)
     entry.runtime_data = hub
 
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_PREFS_UPDATED, hub.async_request_rebuild)
     )
 
-    last_phase_subset = _phase_subset(entry.options)
-    last_options = dict(entry.options)
-    last_data = dict(entry.data)
+    last_phase_subset = _phase_subset(settings.options_view(entry))
+    last_options = dict(settings.options_view(entry))
+    last_data = dict(settings.data_view(entry))
 
     async def _async_options_updated(
         hass: HomeAssistant, updated_entry: PowerGuesserConfigEntry
@@ -533,8 +537,8 @@ async def async_setup_entry(
         # reconcile device entities, then leave learning alone unless the
         # options or data actually changed (RESEARCH Pattern 1, Pitfall 1).
         await updated_entry.runtime_data.devices.async_reconcile()
-        new_options = dict(updated_entry.options)
-        new_data = dict(updated_entry.data)
+        new_options = dict(settings.options_view(updated_entry))
+        new_data = dict(settings.data_view(updated_entry))
         if new_options == last_options and new_data == last_data:
             return
         # Phase 16 D-14: a share-window-only change skips the learning re-evaluation,
@@ -555,7 +559,7 @@ async def async_setup_entry(
         last_data = new_data
         if share_only:
             return
-        new_phase_subset = _phase_subset(updated_entry.options)
+        new_phase_subset = _phase_subset(settings.options_view(updated_entry))
         if new_phase_subset != last_phase_subset:
             last_phase_subset = new_phase_subset
             updated_entry.runtime_data.async_request_rebuild()
@@ -595,6 +599,11 @@ async def async_unload_entry(
         share_manager = getattr(entry.runtime_data, "share", None)
         if share_manager is not None:
             await share_manager.async_unload()
+        # Phase 22 (Plan 22-06, D-15): cancel and await the LLM probe job before
+        # the learning supervisor stops; an unload during a probe writes nothing.
+        settings_manager = getattr(entry.runtime_data, "settings", None)
+        if settings_manager is not None:
+            await settings_manager.async_unload()
         if getattr(entry.runtime_data, "learning", None) is not None:
             await entry.runtime_data.learning.async_stop()
         await entry.runtime_data.async_stop()

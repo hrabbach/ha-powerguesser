@@ -143,6 +143,14 @@ const MERGE_UNDO_DIALOG = readFileSync(
   new URL("../src/components/pg-merge-undo-dialog.ts", import.meta.url),
   "utf8",
 );
+const VERSIONS_CARD = readFileSync(
+  new URL("../src/components/pg-device-versions-card.ts", import.meta.url),
+  "utf8",
+);
+const ROLLBACK_DIALOG = readFileSync(
+  new URL("../src/components/pg-rollback-dialog.ts", import.meta.url),
+  "utf8",
+);
 const PROGRESS = readFileSync(
   new URL("../src/components/pg-progress.ts", import.meta.url),
   "utf8",
@@ -1739,15 +1747,22 @@ test("show() guards its deferred timer against a stale toast (round 3, #9)", () 
   );
 });
 
-test("the German reversible hint does not quote a non-existent menu entry (round 3, #11)", () => {
+test("the reversible hint names the panel's own roll back control, in both languages (D-14, 23-02)", () => {
   assert.ok(
-    !/Frühere Parameterversion wiederherstellen/.test(DE_TABLE),
-    "the hint must not name a German options entry that does not exist (#11)",
+    !/Restore an earlier parameter version|Geräteoptionen|device options/.test(
+      `${DE_TABLE}\n${EN_TABLE}`,
+    ),
+    "no panel string sends a user to the options",
   );
   assert.match(
     DE_TABLE,
-    /Restore an earlier parameter version/,
-    "the hint names the real (English-only) options entry (#11)",
+    /Wiederherstellen mit „Zurückrollen…“ bei den Parameterversionen des Geräts/,
+    "the German hint names the panel's roll back control",
+  );
+  assert.match(
+    EN_TABLE,
+    /Restore it with \\u201cRoll back\\u2026\\u201d in the device's parameter versions/,
+    "the English hint names the panel's roll back control",
   );
 });
 
@@ -3802,7 +3817,12 @@ test("pg-training-tab has no hass-change branch; only offline resumes a read (re
 
 test("pg-training-tab sends Start with the hass only, never a payload or consent (T-20-23, D-12)", () => {
   assert.match(TRAINING_TAB, /startLearning\(this\.hass\)/, "startLearning sends this.hass only");
-  assert.ok(!/consent/iu.test(TRAINING_TAB), "no consent control or value in the tab");
+  // Plan 22-08: the tab routes the no-consent refusal to the in-panel grant block,
+  // so exactly one nav-target literal names it. Strip that literal and the guard
+  // still holds: nothing else in the tab mentions consent, renders a grant control
+  // or carries a consent value (T-20-23).
+  const withoutTarget = TRAINING_TAB.split("settings-consent").join("settings-grant");
+  assert.ok(!/consent/iu.test(withoutTarget), "no consent control or value in the tab");
 });
 
 test("pg-training-cancel-dialog is the S55 confirm with the safe Keep running default (S55, D-30)", () => {
@@ -4552,3 +4572,178 @@ test("the candidate detail moves focus to its heading when a read removes a focu
     "the heading is focusable programmatically (S63)",
   );
 });
+
+// --- Phase 22: device versions, roll back, rename (S79/S80; SET-08/09) ------
+
+test("pg-rollback-dialog is the S79 confirm with the safe Keep current version default (S79)", () => {
+  assert.match(
+    ROLLBACK_DIALOG,
+    /if \(!customElements\.get\("pg-rollback-dialog"\)\)/,
+    "the rollback dialog carries the customElements guard",
+  );
+  assert.match(ROLLBACK_DIALOG, /extends PgDialog/, "the rollback dialog extends PgDialog");
+  assert.match(
+    ROLLBACK_DIALOG,
+    /protected cancelVariant\(\): ButtonVariant \{\s*return "outlined";\s*\}/,
+    "the cancel is outlined (S79 footer)",
+  );
+  assert.match(
+    ROLLBACK_DIALOG,
+    /protected cancelLabelKey\(\): StringKey \{\s*return "dev\.rollback\.keep";\s*\}/,
+    "the cancel is Keep current version (S79 footer)",
+  );
+  assert.match(
+    ROLLBACK_DIALOG,
+    /t\(this\.lang, this\.pending \? "dev\.rollback\.pending" : "dev\.rollback\.cta"\)/,
+    "the submit reads dev.rollback.cta, dev.rollback.pending in flight (S79)",
+  );
+  assert.match(ROLLBACK_DIALOG, /"dev\.rollback\.body"/, "the body names the version (S79)");
+  assert.match(
+    ROLLBACK_DIALOG,
+    /querySelector\(\s*"\.footer pg-button",?\s*\)/,
+    "the initial focus is the footer cancel (the safe default)",
+  );
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      ROLLBACK_DIALOG,
+    ),
+    "the rollback dialog must use Lit text bindings only (T-22-07)",
+  );
+});
+
+test("pg-device-versions-card is the S79 ARIA table that emits pg-rollback-open (S79, D-22)", () => {
+  assert.match(
+    VERSIONS_CARD,
+    /if \(!customElements\.get\("pg-device-versions-card"\)\)/,
+    "the versions card carries the customElements guard",
+  );
+  assert.match(VERSIONS_CARD, /versionsView\(/, "the card reads the pure versionsView (D-22)");
+  assert.match(VERSIONS_CARD, /role="table"/, "the versions list is a semantic table (S79)");
+  assert.match(VERSIONS_CARD, /role="columnheader"/, "the table carries columnheaders (S79)");
+  assert.match(VERSIONS_CARD, /"dev\.versions\.heading"/, "the heading key renders (S79)");
+  assert.match(VERSIONS_CARD, /"dev\.versions\.lead"/, "the lead key renders (S79)");
+  assert.match(VERSIONS_CARD, /"dev\.versions\.rollback"/, "the Roll back… label renders (S79)");
+  assert.match(VERSIONS_CARD, /"dev\.versions\.only_one"/, "the only-one sentence renders (S79)");
+  assert.match(VERSIONS_CARD, /focusHeading/, "the card exposes its heading focus (S79)");
+  assert.match(
+    VERSIONS_CARD,
+    /new CustomEvent\("pg-rollback-open", \{\s*detail: \{ v, undoes_merge: undoesMerge \},/,
+    "the card emits pg-rollback-open with { v, undoes_merge } (S79)",
+  );
+  assert.ok(
+    !/(?<![\w$])(innerHTML|outerHTML|insertAdjacentHTML|unsafeHTML|unsafeSVG)\b/.test(
+      VERSIONS_CARD,
+    ),
+    "the versions card must use Lit text bindings only (T-22-07)",
+  );
+});
+
+test("the device detail mounts the Versions card after Drift (S79)", () => {
+  assert.match(DEVICE_DETAIL, /pg-device-versions-card/, "the detail renders the card (S79)");
+  assert.match(DEVICE_DETAIL, /focusVersionsHeading/, "the detail forwards the heading focus (S79)");
+  const driftAt = DEVICE_DETAIL.indexOf("<pg-drift");
+  const cardAt = DEVICE_DETAIL.indexOf("<pg-device-versions-card");
+  assert.ok(cardAt > driftAt, "the versions card sits after Drift (S79)");
+});
+
+test("the panel rolls a device back through rollbackDevice (S79, SET-08)", () => {
+  assert.match(PANEL_SRC, /_onRollbackOpen/, "the rollback open handler exists (S79)");
+  assert.match(
+    PANEL_SRC,
+    /@pg-rollback-open=\$\{this\._onRollbackOpen\}/,
+    "the panel binds pg-rollback-open (S79)",
+  );
+  assert.match(PANEL_SRC, /rollbackDevice\(this\.hass/, "submit calls rollbackDevice (S79)");
+  assert.match(
+    PANEL_SRC,
+    /rollbackSubmitOutcome\(result\)/,
+    "the rollback submission uses the pure rollbackSubmitOutcome reducer (S79)",
+  );
+  assert.match(PANEL_SRC, /pg-rollback-dialog/, "the panel renders the rollback dialog (S79)");
+});
+
+test("the roll-back dialog shows the merge note only for an undoes_merge row (S79 partial)", () => {
+  assert.match(
+    ROLLBACK_DIALOG,
+    /"dev\.rollback\.merge_note"/,
+    "the merge note key renders (S79)",
+  );
+  assert.match(
+    ROLLBACK_DIALOG,
+    /this\.undoesMerge\s*\?[\s\S]*merge-note/,
+    "the merge note appears only when undoesMerge is true (S79 partial)",
+  );
+});
+
+test("the Versions card names its disabled rows and flags a single version (S79)", () => {
+  assert.match(VERSIONS_CARD, /ariaLabel=\$\{ariaLabel\}/, "each row sets its reason aria-label (S79)");
+  assert.match(VERSIONS_CARD, /row\.ariaKey/, "the aria key comes from the pure view (S79)");
+  assert.match(VERSIONS_CARD, /row\.stateKey/, "the state key comes from the pure view (S79)");
+  assert.match(VERSIONS_CARD, /pg-chip/, "the state chip renders (S79)");
+  // Offline and in-flight both disable every row's button.
+  assert.match(VERSIONS_CARD, /this\.disabled \|\| this\.offline/, "offline/in-flight disables all rows (S79)");
+});
+
+test("the panel shows the S79 stale banner with the reload action (S79, D-17)", () => {
+  assert.match(PANEL_SRC, /"dev\.versions\.stale"/, "the stale-versions banner text renders (S79)");
+  assert.match(PANEL_SRC, /class="dev-versions-stale"/, "the banner carries its own class (S79)");
+  assert.match(
+    PANEL_SRC,
+    /_renderVersionsStale[\s\S]*?"banner\.prop_stale_action"/,
+    "the stale banner uses the shipped Reload device action (S79)",
+  );
+  assert.match(PANEL_SRC, /_focusRollbackBanner/, "the stale banner's action is focused (S79 conflict)");
+});
+
+test("the device detail adds the S80 Rename… header action, disabled without name_expect (S80, D-18, D-27)", () => {
+  assert.match(DEVICE_DETAIL, /data-action="rename-device"/, "the fourth header action exists (S80)");
+  assert.match(DEVICE_DETAIL, /"dev\.rename\.open"/, "the button is Rename… (S80)");
+  assert.match(
+    DEVICE_DETAIL,
+    /this\.disabled \|\| this\.offline \|\| !this\.nameExpect/,
+    "Rename… is disabled while offline, in flight or without name_expect (S80)",
+  );
+  assert.match(DEVICE_DETAIL, /nameExpect: \{ attribute: false \}/, "the detail carries name_expect (D-27)");
+  assert.match(
+    DEVICE_DETAIL,
+    /new CustomEvent\("pg-device-rename-open", \{ bubbles: true, composed: true \}\)/,
+    "the button emits pg-device-rename-open (S80)",
+  );
+  assert.match(DEVICE_DETAIL, /focusRenameOpen/, "the detail exposes the Rename… focus (S80)");
+});
+
+test("the panel renames a device through renameDevice with its own dialog (S80, D-27)", () => {
+  assert.match(PANEL_SRC, /_onDeviceRenameOpen/, "the rename open handler exists (S80)");
+  assert.match(
+    PANEL_SRC,
+    /@pg-device-rename-open=\$\{this\._onDeviceRenameOpen\}/,
+    "the panel binds pg-device-rename-open (S80)",
+  );
+  assert.match(PANEL_SRC, /renameDevice\(this\.hass/, "submit calls renameDevice (SET-09)");
+  assert.match(
+    PANEL_SRC,
+    /renameSubmitOutcome\(result\)/,
+    "the rename submission uses the pure renameSubmitOutcome reducer (S80)",
+  );
+  assert.match(PANEL_SRC, /class="device-rename"/, "the panel renders a second pg-rename-dialog (S80)");
+  assert.match(PANEL_SRC, /"dev\.rename\.title"/, "the device dialog heading is dev.rename.title (S80)");
+  assert.match(PANEL_SRC, /"dev\.rename\.stale"/, "conflict shows the dev.rename.stale banner (D-27)");
+  assert.match(PANEL_SRC, /class="dev-rename-stale"/, "the stale banner carries its own class (S80)");
+  assert.match(PANEL_SRC, /_focusRenameBanner/, "the stale banner's action is focused (S80 conflict)");
+  // The candidate dialog lookup stays class-qualified, so it still finds the
+  // candidate instance beside the device one (review L100@8bd6713e).
+  assert.match(
+    PANEL_SRC,
+    /querySelector\("pg-rename-dialog:not\(\.device-rename\)"\)/,
+    "the candidate rename lookup excludes the device dialog (S80)",
+  );
+  // The two dialogs own their own submit listeners (no shared tag-wide dispatch).
+  assert.match(
+    PANEL_SRC,
+    /class="device-rename"[\s\S]*?@pg-submit=\$\{this\._onDeviceRenameSubmit\}/,
+    "the device dialog binds only its own submit handler (review L100@8bd6713e)",
+  );
+});
+
+
+

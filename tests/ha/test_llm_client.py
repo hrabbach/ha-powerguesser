@@ -17,6 +17,7 @@ from custom_components.powerguesser.llm_client import (
     LlmConnectError,
     LlmHttpError,
     LlmTimeoutError,
+    normalise_base_url,
 )
 from tests.conftest import load_llm_cassette, mock_llm
 
@@ -708,3 +709,17 @@ async def test_empty_key_redacts_nothing(
         await client.async_complete({"model": "m1"})
 
     assert exc_info.value.excerpt == "plain error text"
+
+
+def test_normalise_base_url_rules() -> None:
+    """URL normalisation accepts valid shapes and rejects invalid ones."""
+    # Valid
+    assert normalise_base_url("https://api.example.com") == "https://api.example.com/v1"
+    assert normalise_base_url("http://h:4000/v1/") == "http://h:4000/v1"
+    assert normalise_base_url("https://h/openai") == "https://h/openai/v1"
+    assert normalise_base_url("https://h/V1") == "https://h/v1"
+
+    # Invalid
+    for bad in ["ftp://x", "https://u:p@x", "https://x/v1?a=1", "https://x/v1#f", "not a url"]:
+        with pytest.raises(ValueError, match="invalid_url"):
+            normalise_base_url(bad)

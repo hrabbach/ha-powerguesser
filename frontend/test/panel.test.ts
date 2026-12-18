@@ -556,9 +556,11 @@ test("a dialog submits against the target captured when it opened", () => {
   );
 });
 
-// Phase 11 (D-14): the in-panel tab strip. Compare is a mode, not a tab; there
-// are no routes or deep links; the Phase 10 detail entry stays the only pushed
-// entry, and Devices' narrow detail uses the same one.
+// Phase 11 (D-14): the in-panel tab strip. Compare is a mode, not a tab; a tab
+// chosen by hand never writes the URL (since Phase 23 two published sub-paths of
+// the panel's URL select the Training tab once, see panel-route.test.ts); the
+// Phase 10 detail entry stays the only pushed entry, and Devices' narrow detail
+// uses the same one.
 test("a tab switch while the narrow detail is open runs the Back path first", () => {
   const body = block(PANEL_SRC, "private _onTab = (event: Event): void => {");
   const back = body.indexOf("this._leaveNarrowDetail()");
@@ -576,26 +578,17 @@ test("a tab switch while the narrow detail is open runs the Back path first", ()
   );
 });
 
-test("history.pushState pushes only the detail marker and the Training in-HA route (D-14, D-30)", () => {
+test("history.pushState pushes only the detail marker (D-14, D-30)", () => {
   const matches = PANEL_SRC.match(/history\.pushState\(/g) ?? [];
   assert.equal(
     matches.length,
-    2,
-    "the { pg: detail } marker and the Training navigation are the only pushes",
+    1,
+    "the { pg: detail } marker is the only push (Plan 22-08 removed the Training in-HA route)",
   );
   assert.match(
     block(PANEL_SRC, "private _pushDetailHistory()"),
     /history\.pushState\(DETAIL_HISTORY_STATE, "", location\.href\)/,
     "the detail push still carries the { pg: detail } marker alone (D-14)",
-  );
-  const nav = block(
-    PANEL_SRC,
-    "private _onTrainingNavigate = (event: Event): void => {",
-  );
-  assert.match(
-    nav,
-    /history\.pushState\(null, "", path\)/,
-    "the Training push carries a route and no panel state (D-30)",
   );
 });
 
@@ -1394,24 +1387,20 @@ test("render() dispatches the Training tab with a flat if and mounts pg-training
   );
 });
 
-test("the panel navigates inside Home Assistant in a try/catch, never an anchor (S54, S59, D-30)", () => {
+test("the panel's only Training navigation stays in the panel, never an anchor or a push (S81)", () => {
   const nav = block(
     PANEL_SRC,
     "private _onTrainingNavigate = (event: Event): void => {",
   );
   assert.match(
     nav,
-    /const path = HA_NAV_PATHS\[target\] \?\? null;/,
-    "the two HA targets resolve through the runtime map",
+    /target === "devices-report"/,
+    "the in-panel devices-report target is handled",
   );
-  assert.match(nav, /try \{/, "the push is wrapped (review OpenCode LOW L177@45c1e89)");
-  assert.match(nav, /history\.pushState\(/, "history.pushState");
-  assert.match(
-    nav,
-    /new CustomEvent\("location-changed", \{ detail: \{ replace: false \} \}\)/,
-    "the router is told (S59)",
+  assert.ok(
+    !/history\.pushState|location-changed|HA_NAV_PATHS/.test(nav),
+    "no history push and no HA route table is left (S81: the last in-HA target is gone)",
   );
-  assert.match(nav, /catch/, "a sandbox push failure is caught");
   assert.ok(
     !/window\.open|<a\b|href=/.test(nav),
     "never an anchor or window.open (T-20-21)",
@@ -1422,26 +1411,12 @@ test("the panel navigates inside Home Assistant in a try/catch, never an anchor 
   );
 });
 
-test("the HA nav paths are assembled at runtime so the bundle carries no absolute path (review #10)", () => {
-  // A quoted "/config/..." literal in the bundle trips the export leak scan
-  // (ci/export_github.sh BUNDLE_PATH_PATTERN) and fails every CI job. The paths
-  // must therefore be built from segments: an array + join, because esbuild
-  // constant-folds adjacent string concatenation.
-  const at = PANEL_SRC.indexOf("const HA_NAV_PATHS");
-  assert.ok(at >= 0, "the nav map exists");
-  const end = PANEL_SRC.indexOf("};", at);
-  const map = PANEL_SRC.slice(at, end + 2);
-  assert.match(
-    map,
-    /\[HA_CONFIG_BASE, "integrations", "integration", "powerguesser"\]\.join\("\/"\)/,
-    "the Configure path is joined from segments",
+test("the HA nav path table is removed from the panel (S81)", () => {
+  assert.ok(
+    !PANEL_SRC.includes("HA_NAV_PATHS"),
+    "the in-HA route table is gone: no refusal leaves the panel any more",
   );
-  assert.match(
-    map,
-    /\[HA_CONFIG_BASE, "repairs"\]\.join\("\/"\)/,
-    "the Repairs path is joined from segments",
-  );
-  assert.match(PANEL_SRC, /const HA_CONFIG_BASE = "\/config";/, "the base segment");
+  assert.ok(!PANEL_SRC.includes("HA_CONFIG_BASE"), "the /config base segment is gone");
   assert.ok(
     !/["'`]\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]/.test(PANEL_SRC),
     "the panel source holds no contiguous quoted absolute-path literal",

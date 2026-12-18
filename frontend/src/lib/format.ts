@@ -1,10 +1,9 @@
-// Display formatters that mirror the options flow's Python (review_actions.py).
+// Display formatters: the one place where every figure the panel prints is produced.
 //
-// Every figure the panel prints is produced here, and `test/format.test.ts`
-// pins each formatter against `tests/fixtures/panel/golden.json`, which
-// `tests/ha/test_panel_format_golden.py` generates from the real Python
-// functions. Units W, Wh, kWh, min, h and d are never translated; only the
-// decimal separator follows the language.
+// `test/format.test.ts` pins each formatter against
+// `tests/fixtures/panel/golden.json`, the fixed contract of these formatters.
+// Units W, Wh, kWh, min, h and d are never translated; only the decimal
+// separator follows the language.
 //
 // Pure: no DOM, no Lit. A null or undefined input returns null, so a view can
 // print `common.na` — never 0 (UI-SPEC Data rules).
@@ -109,7 +108,7 @@ export function formatClock(
   return `${hours}:${mins}`;
 }
 
-/** The options-flow When stamp in ``timeZone``: ``%a YYYY-MM-DD HH:MM``.
+/** The When stamp of the review lists in ``timeZone``: ``%a YYYY-MM-DD HH:MM``.
  *
  * Composed from `Intl.DateTimeFormat.formatToParts` with `hourCycle: "h23"`, so
  * it is 24-hour and rendered in the panel's Home Assistant time zone, never the
@@ -215,6 +214,49 @@ export function formatRange(
   return `${fromDate} ${from.hour}:${from.minute} – ${toDate} ${to.hour}:${to.minute}`;
 }
 
+/** A stored number rendered for an editable `<input>` (UI-SPEC S71 "Inputs").
+ *
+ *  The locale's decimal mark with **no grouping** (en `0.001`, de `0,001`), so the
+ *  field shows exactly the stored number and nothing is lost on the round trip.
+ *  Distinct from `formatCount` (which groups) and `formatCost` (2..4 digits, an em
+ *  dash for a missing value): a missing, null or non-finite value renders as the
+ *  blank field the admin sees, never a placeholder or a plausible zero. */
+export function formatInputNumber(
+  lang: Lang,
+  n: number | null | undefined,
+): string {
+  if (n === null || n === undefined || !Number.isFinite(n)) {
+    return "";
+  }
+  return new Intl.NumberFormat(lang, {
+    useGrouping: false,
+    maximumFractionDigits: 20,
+  }).format(Number(n));
+}
+
+/** Parse an editable number field into a number, `null` or `NaN` (UI-SPEC S71).
+ *
+ *  One `.` or `,` is the decimal mark; spaces, no-break spaces and narrow
+ *  no-break spaces are trimmed. Blank (or all-whitespace) text is `null` (the
+ *  server reads it as "unset" for an optional price or limit); text that is not a
+ *  single number is `NaN`, which the card refuses with `settings.err.number`.
+ *
+ *  This is a SYNTAX check only: ranges and every cross-field rule stay the
+ *  server's (D-10). A second decimal mark (`1.2.3`) or any other character is
+ *  `NaN`, never a best-effort number. */
+export function parseInputNumber(text: string): number | null {
+  const trimmed = String(text).replace(/[\s\u00a0\u202f]/g, "");
+  if (trimmed === "") {
+    return null;
+  }
+  const normalized = trimmed.replace(/,/g, ".");
+  if (!/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(normalized)) {
+    return Number.NaN;
+  }
+  const value = Number(normalized);
+  return Number.isFinite(value) ? value : Number.NaN;
+}
+
 /** The non-literal parts of a `formatToParts` result, keyed by type. */
 function byTypeOf(parts: Intl.DateTimeFormatPart[]): Record<string, string> {
   const out: Record<string, string> = {};
@@ -291,7 +333,7 @@ export function formatBytes(
 /** A step as ``+N W`` (whole watts via `pyRound`), or null for a missing step.
  *
  *  The step is never ``n/a`` glued to a unit: a missing value returns null so
- *  the view prints `common.na` alone (the options flow prints a bare ``n/a``). */
+ *  the view prints `common.na` alone (a bare ``n/a`` would read as a value). */
 /** An elapsed time as ``m:ss`` below an hour, ``h:mm:ss`` from it (UI-SPEC S58).
  *
  *  Language-neutral and zero-padded, so a run's elapsed figure reads the same in

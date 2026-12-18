@@ -179,8 +179,8 @@ async def test_merge_alias_strips_evidence_and_origin(
 
     monkeypatch.setattr(LearningSupervisor, "_async_run_stage", _fake_refit)
 
-    # The four-argument form: no device sources, one candidate source (D-01/14-01).
-    await supervisor._async_merge_confirmed_devices(uuid, "sig-kettle", [], ["sig-oven"])
+    # One candidate source (D-01/14-01); a confirmed device is never a source (D-07).
+    await supervisor._async_merge_candidates_into_device(uuid, "sig-kettle", ["sig-oven"])
     if supervisor.run_task is not None:
         await supervisor.run_task
 

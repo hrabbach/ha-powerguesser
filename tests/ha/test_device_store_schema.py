@@ -117,11 +117,12 @@ async def test_device_store_schema(
 
     # Confirm Kettle (the only candidate; the review list then holds only the
     # confirmed device entry as a form, Review contract C2 / Plan 04-10)
-    res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
-    assert res["type"] == "form"
-    uuid = devices.device_for_signature("sig-kettle")
-    opts = res["data_schema"].schema["candidate"].config["options"]
-    assert [o["value"] for o in opts] == [f"device_{uuid}"]
+    uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
+    assert uuid == devices.device_for_signature("sig-kettle")
+    assert entry.runtime_data.learning.visible_candidates() == []
+    assert [e["option_value"] for e in devices.confirmed_entries()] == [
+        f"device_{uuid}"
+    ]
     stored = hass_storage[DEVICES_STORE_KEY]["data"]["devices"][uuid]
     assert set(stored.keys()) == DEVICE_RECORD_KEYS
     assert set(stored["versions"][0].keys()) == VERSION_KEYS

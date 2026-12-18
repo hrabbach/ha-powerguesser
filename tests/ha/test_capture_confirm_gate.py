@@ -1,26 +1,29 @@
 """HA tests for the D-03 confirm gate and its logged, recorded override.
 
 Plan 08-06 Task 1: a capture preview backed by fewer than ``CONFIRM_MIN_RUNS``
-(3) clean captured runs cannot be confirmed by accident. The confirm form shows
-a ``confirm_anyway`` checkbox exactly when the gate applies, an informed
-override is logged at WARNING and recorded on the review decision, and a preview
-with three clean runs (or any learned candidate) confirms exactly as before.
+(3) clean captured runs cannot be confirmed by accident. The panel's row carries
+a ``gate`` exactly when the gate applies (it shows Confirm anyway then), an
+informed override is logged at WARNING and recorded on the review decision, and
+a preview with three clean runs (or any learned candidate) confirms exactly as
+before. The tests confirm through ``review_actions``, the code the panel calls.
 """
 
 import copy
+import itertools
 import logging
 from typing import Any
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 
+import pytest
+
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.const import DOMAIN
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from tests.conftest import (
     async_fill_synth_buffer,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -48,8 +51,15 @@ def _iso_utc(ms: int) -> str:
     return dt_util.utc_from_timestamp(ms / 1000.0).isoformat()
 
 
-def _schema_fields(result: dict[str, Any]) -> list[str]:
-    return [str(key) for key in result["data_schema"].schema]
+_IDS = itertools.count(1)
+
+
+async def _row(ws: Any, sig: str) -> dict[str, Any]:
+    """The candidate's row of the panel's review list (its ``gate`` shows Confirm anyway)."""
+    await ws.send_json({"id": next(_IDS), "type": "powerguesser/review/list"})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return next(r for r in answer["result"]["candidates"] if r["signature_id"] == sig)
 
 
 async def _setup(
@@ -97,25 +107,9 @@ async def _capture(
     )
 
 
-async def _open_confirm_form(hass: HomeAssistant, entry: Any, sig: str) -> dict[str, Any]:
-    """Open Review -> candidate -> confirm and return the confirm form."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig}
-    )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert res_cand["step_id"] == "candidate"
-    res_form = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert res_form["type"] is FlowResultType.FORM
-    assert res_form["step_id"] == "confirm"
-    return res_form
-
-
 async def test_one_run_preview_refused_without_override(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -130,18 +124,17 @@ async def test_one_run_preview_refused_without_override(
     assert sig.startswith("cap_")
     assert hub.learning.visible_candidates()[0]["scores"]["n_examples"] == 1
 
-    form = await _open_confirm_form(hass, entry, sig)
-    assert "confirm_anyway" in _schema_fields(form)
+    # The panel row carries the gate, so Confirm anyway is offered.
+    ws = await hass_ws_client(hass)
+    row = await _row(ws, sig)
+    assert row["gate"] == {"n": 1, "required": 3}
 
-    res = await hass.config_entries.options.async_configure(
-        form["flow_id"], {"name": "Kettle"}
-    )
-    assert res["type"] is FlowResultType.FORM
-    assert res["step_id"] == "confirm"
-    assert res["errors"] == {"base": "preview_needs_runs"}
-    assert "based on 1 captured run" in res["description_placeholders"]["warning"]
-    # The re-rendered form still offers the override.
-    assert "confirm_anyway" in _schema_fields(res)
+    with pytest.raises(review_actions.PreviewNeedsRuns) as refusal:
+        await review_actions.async_confirm_candidate(hub, sig, "Kettle")
+    assert "based on 1 captured run" in str(refusal.value)
+    # The refusal changes nothing: the row still carries the gate.
+    again = await _row(ws, sig)
+    assert again["gate"] == {"n": 1, "required": 3}
 
     # Nothing was confirmed: no device subentry, no device link, no override.
     assert entry.get_subentries_of_type("device") == []
@@ -164,12 +157,10 @@ async def test_override_confirms_logs_and_records(
 
     cap = await _capture(hass, start_ms=on_ms - 45_000, end_ms=off_ms + 50_000)
     sig = cap["target"]["id"]
-    form = await _open_confirm_form(hass, entry, sig)
 
     caplog.set_level(logging.WARNING)
-    await hass.config_entries.options.async_configure(
-        form["flow_id"], {"name": "Kettle", "confirm_anyway": True}
-    )
+    await review_actions.async_confirm_candidate(hub, sig, "Kettle", override=True)
+    await hass.async_block_till_done()
 
     subs = entry.get_subentries_of_type("device")
     assert len(subs) == 1
@@ -199,6 +190,7 @@ async def test_override_confirms_logs_and_records(
 
 async def test_three_runs_confirm_without_field(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -225,10 +217,13 @@ async def test_three_runs_confirm_without_field(
     )
     assert preview["scores"]["n_examples"] == 3
 
-    form = await _open_confirm_form(hass, entry, sig)
-    assert "confirm_anyway" not in _schema_fields(form)
+    # Three runs: the row carries no gate, so no override is offered.
+    ws = await hass_ws_client(hass)
+    row = await _row(ws, sig)
+    assert row["gate"] is None
 
-    await hass.config_entries.options.async_configure(form["flow_id"], {"name": "Kettle"})
+    await review_actions.async_confirm_candidate(hub, sig, "Kettle")
+    await hass.async_block_till_done()
 
     subs = entry.get_subentries_of_type("device")
     assert len(subs) == 1
@@ -250,6 +245,7 @@ async def test_three_runs_confirm_without_field(
 
 async def test_learned_candidate_confirm_unchanged(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -261,10 +257,12 @@ async def test_learned_candidate_confirm_unchanged(
     )
     hub = entry.runtime_data
 
-    form = await _open_confirm_form(hass, entry, "sig-kettle")
-    assert "confirm_anyway" not in _schema_fields(form)
+    ws = await hass_ws_client(hass)
+    row = await _row(ws, "sig-kettle")
+    assert row["gate"] is None
 
-    await hass.config_entries.options.async_configure(form["flow_id"], {"name": "Kettle"})
+    await review_actions.async_confirm_candidate(hub, "sig-kettle", "Kettle")
+    await hass.async_block_till_done()
 
     subs = entry.get_subentries_of_type("device")
     assert len(subs) == 1

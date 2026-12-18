@@ -43,8 +43,8 @@ def _hub(
     ``display_name`` mirrors ``LearningSupervisor._display_name`` (decision name
     from a ``decisions`` dict, else the label, else "Unknown") and ``review``
     carries that same ``decisions`` dict, so ``candidate_token`` reads the same
-    alias/name content the real supervisor would. ``_async_merge_confirmed_devices``
-    (Plan 14-01) is the learning merge helper the guarded device merge calls.
+    alias/name content the real supervisor would. ``_async_merge_candidates_into_device``
+    is the learning merge helper the guarded device merge calls (Plan 14-01, D-07).
     """
     decisions = decisions if decisions is not None else {}
 
@@ -62,7 +62,7 @@ def _hub(
         candidates_created_at="2026-11-01T00:00:00+00:00",
         async_record_decision=record_decision or AsyncMock(),
         display_name=_display_name,
-        _async_merge_confirmed_devices=merge or AsyncMock(),
+        _async_merge_candidates_into_device=merge or AsyncMock(),
         review=review
         or SimpleNamespace(
             async_record_confirm_override=AsyncMock(), decisions=decisions
@@ -158,6 +158,34 @@ async def test_merge_device_unknown_option_raises_invalid_source() -> None:
     with pytest.raises(review_actions.InvalidSource):
         await review_actions.async_merge_device(
             hub, "dev-1", ["device_missing"], expect_v=1, source_expects={}
+        )
+    merge.assert_not_awaited()
+
+
+async def test_merge_device_refuses_a_device_source() -> None:
+    """A ``device_<uuid>`` source is no candidate: InvalidSource, nothing merged (D-07)."""
+    merge = AsyncMock()
+    hub = _hub(
+        visible=[],
+        records={
+            "dev-1": {
+                "signature_id": "sig-target",
+                "status": "confirmed",
+                "active_v": 1,
+                "kind": "switched",
+            },
+            "dev-2": {
+                "signature_id": "sig-other",
+                "status": "confirmed",
+                "active_v": 1,
+                "kind": "switched",
+            },
+        },
+        merge=merge,
+    )
+    with pytest.raises(review_actions.InvalidSource):
+        await review_actions.async_merge_device(
+            hub, "dev-1", ["device_dev-2"], expect_v=1, source_expects={}
         )
     merge.assert_not_awaited()
 

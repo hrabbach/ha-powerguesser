@@ -1,5 +1,13 @@
-"""Tests for confirming a review candidate as a device (REV-02, OUT-01, OUT-02)."""
+"""Tests for confirming a review candidate as a device (REV-02, OUT-01, OUT-02).
 
+Confirm runs on ``review_actions``, the code the panel's confirm command calls;
+what the panel shows (rows, status, confirmable, device list) is read from the
+websocket commands.
+"""
+
+import asyncio
+import itertools
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -13,6 +21,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 import custom_components.powerguesser as pg
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.const import (
     DEVICES_STORE_KEY,
     DOMAIN,
@@ -20,16 +29,35 @@ from custom_components.powerguesser.const import (
     REVIEW_STORE_KEY,
 )
 from custom_components.powerguesser.hub import PowerGuesserHub
-from custom_components.powerguesser.learning import LearningSupervisor
+from custom_components.powerguesser.learning import CandidateGone, LearningSupervisor
 
 from tests.conftest import (
     async_confirm_candidate,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
     seed_candidates,
 )
+
+
+_IDS = itertools.count(1)
+
+
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    await ws.send_json({"id": next(_IDS), **message})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]
+
+
+async def _review_list(ws: Any) -> dict[str, Any]:
+    """The panel's candidate list: rows in server order plus the total."""
+    return await _send(ws, {"type": "powerguesser/review/list"})
+
+
+async def _row(ws: Any, sig: str) -> dict[str, Any]:
+    """One candidate's row from the panel's review list."""
+    return next(r for r in (await _review_list(ws))["candidates"] if r["signature_id"] == sig)
 
 
 @pytest.fixture
@@ -70,14 +98,13 @@ async def test_confirm_creates_device_with_power_and_energy_sensors(
     """Confirming a switched candidate creates one device subentry with W/kWh sensors."""
     entry = await _setup_entry(hass, energy_manager, std_prefs)
 
-    res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
-    assert res["type"] is FlowResultType.FORM
-    assert res["step_id"] == "review"
+    dev_uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
 
     # Exactly one device subentry with exactly the D-03 data contract
     subs = entry.get_subentries_of_type("device")
     assert len(subs) == 1
     sub = subs[0]
+    assert dev_uuid == sub.data["device_uuid"]
     assert set(sub.data.keys()) == {"device_uuid", "name", "signature_id"}
     assert sub.data["name"] == "Kettle"
     assert sub.data["signature_id"] == "sig-kettle"
@@ -152,10 +179,10 @@ async def test_confirm_does_not_reload_or_touch_learning(
             LearningSupervisor, "async_settings_changed"
         ) as mock_settings_changed,
     ):
-        res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
+        dev_uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
         await hass.async_block_till_done()
-        assert res["type"] is FlowResultType.FORM
-        assert res["step_id"] == "review"
+        assert dev_uuid == entry.runtime_data.devices.device_for_signature("sig-kettle")
+        assert dev_uuid is not None
         mock_rebuild.assert_not_called()
         mock_settings_changed.assert_not_called()
 
@@ -209,6 +236,7 @@ async def test_subentry_user_step_aborts_use_review(
 async def test_program_candidate_offers_confirm(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -220,16 +248,13 @@ async def test_program_candidate_offers_confirm(
     seed_candidates(hass_storage, [c_prog])
     entry = await _setup_entry(hass, energy_manager, std_prefs)
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-dishwasher"}
+    ws = await hass_ws_client(hass)
+    answer = await _send(
+        ws, {"type": "powerguesser/review/candidate", "signature_id": "sig-dishwasher"}
     )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert res_cand["menu_options"][0] == "confirm"
-    assert "confirm" in res_cand["menu_options"]
-    # The former "becomes possible once program detection is available" note
-    # is gone with the note placeholder itself.
-    assert "note" not in res_cand["description_placeholders"]
+    row = answer["candidate"]
+    assert row["kind"] == "program"
+    assert row["confirmable"] is True
     assert entry.get_subentries_of_type("device") == []
 
 
@@ -239,11 +264,12 @@ async def test_program_candidate_offers_confirm(
 async def test_preview_confirm_shows_warning_and_marks_preview(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A preview candidate shows the unvalidated warning and records preview true (D-02)."""
+    """A preview candidate reads status preview (the panel shows the unvalidated warning) and records preview true (D-02)."""
     c_preview = make_switched_candidate(
         "sig-toaster",
         "Toaster",
@@ -262,41 +288,27 @@ async def test_preview_confirm_shows_warning_and_marks_preview(
     )
     seed_candidates(hass_storage, [c_preview, c_valid], validated=False)
     entry = await _setup_entry(hass, energy_manager, std_prefs)
+    ws = await hass_ws_client(hass)
+    hub = entry.runtime_data
 
-    # Preview candidate: the confirm form carries the warning text
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-toaster"}
-    )
-    res_form = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert res_form["type"] is FlowResultType.FORM
-    warning = res_form["description_placeholders"]["warning"]
-    assert "Unvalidated" in warning
-    assert "less than 21 days" in warning
-    res_done = await hass.config_entries.options.async_configure(
-        res_form["flow_id"], {"name": "Toaster"}
-    )
-    assert res_done["step_id"] == "review"
+    # Preview candidate: the row says preview and the panel's warning wording is the 21 days text
+    preview_row = await _row(ws, "sig-toaster")
+    assert preview_row["status"] == "preview"
+    en_ts = (
+        Path(__file__).resolve().parents[2] / "frontend" / "src" / "i18n" / "en.ts"
+    ).read_text(encoding="utf-8")
+    assert "Unvalidated: this candidate is based on less than 21 days of data" in en_ts
+    await review_actions.async_confirm_candidate(hub, "sig-toaster", "Toaster")
+    await hass.async_block_till_done()
 
     # Validated candidate: no warning
-    res_review2 = await async_open_options_step(hass, entry, "review")
-    res_cand2 = await hass.config_entries.options.async_configure(
-        res_review2["flow_id"], {"candidate": "sig-kettle"}
-    )
-    res_form2 = await hass.config_entries.options.async_configure(
-        res_cand2["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert res_form2["type"] is FlowResultType.FORM
-    assert res_form2["description_placeholders"]["warning"] == ""
-    res_done2 = await hass.config_entries.options.async_configure(
-        res_form2["flow_id"], {"name": "Kettle"}
-    )
-    # Kettle was the last visible candidate: the review list now holds only the
-    # confirmed device entry (Review contract C2, Plan 04-10), shown as a form.
-    assert res_done2["type"] is FlowResultType.FORM
-    assert res_done2["step_id"] == "review"
+    valid_row = await _row(ws, "sig-kettle")
+    assert valid_row["status"] == "validated"
+    await review_actions.async_confirm_candidate(hub, "sig-kettle", "Kettle")
+    await hass.async_block_till_done()
+
+    # Kettle was the last visible candidate: the review list is empty, the devices list holds both
+    assert (await _review_list(ws))["candidates"] == []
 
     # Device records carry the preview flag accordingly
     devices = entry.runtime_data.devices
@@ -304,9 +316,9 @@ async def test_preview_confirm_shows_warning_and_marks_preview(
     valid_uuid = devices.device_for_signature("sig-kettle")
     assert devices.record(preview_uuid)["preview"] is True
     assert devices.record(valid_uuid)["preview"] is False
-    opts = res_done2["data_schema"].schema["candidate"].config["options"]
-    assert sorted(o["value"] for o in opts) == sorted(
-        [f"device_{valid_uuid}", f"device_{preview_uuid}"]
+    listed = await _send(ws, {"type": "powerguesser/devices/list"})
+    assert sorted(row["uuid"] for row in listed["devices"]) == sorted(
+        [valid_uuid, preview_uuid]
     )
 
 
@@ -339,10 +351,10 @@ async def test_review_record_gets_device_link_and_keeps_it(
     }
     entry = await _setup_entry(hass, energy_manager, std_prefs)
 
-    res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
-    assert res["step_id"] == "review"
+    dev_uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
 
     sub = entry.get_subentries_of_type("device")[0]
+    assert dev_uuid == sub.data["device_uuid"]
     rec = hass_storage[REVIEW_STORE_KEY]["data"]["decisions"]["sig-kettle"]
     assert rec["status"] == "named"
     assert rec["name"] == "Kettle"
@@ -351,16 +363,7 @@ async def test_review_record_gets_device_link_and_keeps_it(
     assert rec["pre_confirm_status"] == "kept"
 
     # Renaming another candidate afterwards leaves the device link intact
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-oven"}
-    )
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": "Backofen"}
-    )
+    await review_actions.async_rename_candidate(entry.runtime_data, "sig-oven", "Backofen")
     rec = hass_storage[REVIEW_STORE_KEY]["data"]["decisions"]["sig-kettle"]
     assert rec["device_uuid"] == sub.data["device_uuid"]
     assert rec["subentry_id"] == sub.subentry_id
@@ -369,6 +372,7 @@ async def test_review_record_gets_device_link_and_keeps_it(
 async def test_confirmed_candidate_leaves_review_list(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
@@ -380,18 +384,17 @@ async def test_confirmed_candidate_leaves_review_list(
     pending_before = learning.coordinator.data["pending_candidates"]
     assert pending_before == 2
 
-    res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
-    assert res["step_id"] == "review"
+    dev_uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
+    assert dev_uuid == entry.runtime_data.devices.device_for_signature("sig-kettle")
+    assert dev_uuid is not None
 
     visible = learning.visible_candidates()
     assert [c["signature_id"] for c in visible] == ["sig-oven"]
     assert learning.coordinator.data["pending_candidates"] == pending_before - 1
 
-    # Reopening the review step offers no option for the confirmed signature
-    # (never assert the total option count: Plan 04-10 adds device entries).
-    res_review = await async_open_options_step(hass, entry, "review")
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    values = [opt["value"] for opt in opts]
+    # The panel's review list offers no row for the confirmed signature
+    ws = await hass_ws_client(hass)
+    values = [row["signature_id"] for row in (await _review_list(ws))["candidates"]]
     assert "sig-kettle" not in values
     assert "sig-oven" in values
 
@@ -408,43 +411,21 @@ async def test_double_confirm_creates_one_subentry(
     hass_storage: dict[str, Any],
     seeded_switched: list[dict[str, Any]],
 ) -> None:
-    """Two option flows confirming the same candidate create one subentry (T-04-08)."""
+    """Two confirms of the same candidate at once create one subentry (T-04-08)."""
     entry = await _setup_entry(hass, energy_manager, std_prefs)
+    hub = entry.runtime_data
 
-    # Flow A opens the confirm form for Kettle
-    res_review_a = await async_open_options_step(hass, entry, "review")
-    res_cand_a = await hass.config_entries.options.async_configure(
-        res_review_a["flow_id"], {"candidate": "sig-kettle"}
+    results = await asyncio.gather(
+        review_actions.async_confirm_candidate(hub, "sig-kettle", "Kettle"),
+        review_actions.async_confirm_candidate(hub, "sig-kettle", "Kettle"),
+        return_exceptions=True,
     )
-    res_form_a = await hass.config_entries.options.async_configure(
-        res_cand_a["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert res_form_a["type"] is FlowResultType.FORM
+    await hass.async_block_till_done()
 
-    # Flow B opens its own confirm form for Kettle before A submits
-    res_review_b = await async_open_options_step(hass, entry, "review")
-    res_cand_b = await hass.config_entries.options.async_configure(
-        res_review_b["flow_id"], {"candidate": "sig-kettle"}
-    )
-    res_form_b = await hass.config_entries.options.async_configure(
-        res_cand_b["flow_id"], {"next_step_id": "confirm"}
-    )
-    assert res_form_b["type"] is FlowResultType.FORM
-
-    # A submits: back at the review list
-    res_a = await hass.config_entries.options.async_configure(
-        res_form_a["flow_id"], {"name": "Kettle"}
-    )
-    assert res_a["type"] is FlowResultType.FORM
-    assert res_a["step_id"] == "review"
-
-    # B submits: candidate_gone, and still exactly one subentry
-    res_b = await hass.config_entries.options.async_configure(
-        res_form_b["flow_id"], {"name": "Kettle"}
-    )
-    assert res_b["type"] is FlowResultType.FORM
-    assert res_b["step_id"] == "review"
-    assert res_b["errors"]["base"] == "candidate_gone"
+    # One confirm wins, the other finds the candidate gone
+    failures = [r for r in results if isinstance(r, BaseException)]
+    assert len(failures) == 1
+    assert isinstance(failures[0], CandidateGone)
 
     subs = entry.get_subentries_of_type("device")
     assert len(subs) == 1
@@ -497,8 +478,8 @@ async def test_confirm_abortflow_backfills_subentry_id(
     mock_uuid = MagicMock()
     mock_uuid.hex = reused_uuid
     with patch.object(devices_mod.uuid, "uuid4", return_value=mock_uuid):
-        res = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
-    assert res["step_id"] == "review"
+        dev_uuid = await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
+    assert dev_uuid == reused_uuid
 
     # No second subentry; record and review link carry the existing subentry id
     subs = entry.get_subentries_of_type("device")
@@ -527,41 +508,21 @@ async def test_confirm_invalid_name_or_gone_creates_nothing(
 ) -> None:
     """An invalid name or a replaced candidate creates no subentry and no record."""
     entry = await _setup_entry(hass, energy_manager, std_prefs)
+    hub = entry.runtime_data
 
     # Whitespace-only name
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-kettle"}
-    )
-    res_form = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "confirm"}
-    )
-    res_bad = await hass.config_entries.options.async_configure(
-        res_form["flow_id"], {"name": "   "}
-    )
-    assert res_bad["type"] is FlowResultType.FORM
-    assert res_bad["errors"]["base"] == "name_invalid"
+    with pytest.raises(review_actions.InvalidName):
+        await review_actions.async_confirm_candidate(hub, "sig-kettle", "   ")
     assert entry.get_subentries_of_type("device") == []
 
-    # Candidate replaced by a learning run between menu and submit
-    res_review2 = await async_open_options_step(hass, entry, "review")
-    res_cand2 = await hass.config_entries.options.async_configure(
-        res_review2["flow_id"], {"candidate": "sig-kettle"}
-    )
-    res_form2 = await hass.config_entries.options.async_configure(
-        res_cand2["flow_id"], {"next_step_id": "confirm"}
-    )
+    # Candidate replaced by a learning run between reading it and confirming it
     entry.runtime_data.learning.candidates = [
         c
         for c in entry.runtime_data.learning.candidates
         if c.get("signature_id") != "sig-kettle"
     ]
-    res_gone = await hass.config_entries.options.async_configure(
-        res_form2["flow_id"], {"name": "Kettle"}
-    )
-    assert res_gone["type"] is FlowResultType.FORM
-    assert res_gone["step_id"] == "review"
-    assert res_gone["errors"]["base"] == "candidate_gone"
+    with pytest.raises(CandidateGone):
+        await review_actions.async_confirm_candidate(hub, "sig-kettle", "Kettle")
 
     # Nothing was created in either case
     assert entry.get_subentries_of_type("device") == []
@@ -594,38 +555,16 @@ async def test_review_decisions_and_learning_create_no_devices(
     entities_before = len(er.async_get(hass).entities)
     devices_before = len(dr.async_get(hass).devices)
 
+    hub = entry.runtime_data
+
     # Name sig-other
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-other"}
-    )
-    res_rename = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "rename"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_rename["flow_id"], {"name": "Other Device"}
-    )
+    await review_actions.async_rename_candidate(hub, "sig-other", "Other Device")
 
     # Merge sig-other into sig-old (sig-old becomes kept)
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-old"}
-    )
-    res_merge = await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "merge"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_merge["flow_id"], {"sources": ["sig-other"]}
-    )
+    await review_actions.async_merge_candidate(hub, "sig-old", ["sig-other"])
 
     # Dismiss sig-old
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-old"}
-    )
-    await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "dismiss"}
-    )
+    await review_actions.async_dismiss_candidate(hub, "sig-old")
 
     decisions = hass_storage[REVIEW_STORE_KEY]["data"]["decisions"]
     assert decisions["sig-other"]["status"] == "merged"
@@ -661,11 +600,12 @@ async def test_review_decisions_and_learning_create_no_devices(
 async def test_program_candidate_menu_matches_switched(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """A program candidate's menu is the switched menu: no note placeholder left (D-05)."""
+    """A program candidate's row offers Confirm exactly like a switched one (D-05)."""
     c_prog = make_switched_candidate(
         "sig-dishwasher", "Dishwasher", kind="program", train_share=0.06
     )
@@ -673,20 +613,13 @@ async def test_program_candidate_menu_matches_switched(
         "sig-kettle", "Kettle", rise_w=2000.0, train_share=0.052, val_share=0.048
     )
     seed_candidates(hass_storage, [c_prog, c_kettle])
-    entry = await _setup_entry(hass, energy_manager, std_prefs)
+    await _setup_entry(hass, energy_manager, std_prefs)
+    ws = await hass_ws_client(hass)
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": "sig-dishwasher"}
-    )
-    assert res_cand["type"] is FlowResultType.MENU
-    assert "note" not in res_cand["description_placeholders"]
+    program_row = await _row(ws, "sig-dishwasher")
+    assert program_row["kind"] == "program"
+    assert program_row["confirmable"] is True
 
-    # Switched candidates keep the same menu with Confirm first.
-    res_review2 = await async_open_options_step(hass, entry, "review")
-    res_cand2 = await hass.config_entries.options.async_configure(
-        res_review2["flow_id"], {"candidate": "sig-kettle"}
-    )
-    assert res_cand2["type"] is FlowResultType.MENU
-    assert res_cand2["menu_options"][0] == "confirm"
-    assert "note" not in res_cand2["description_placeholders"]
+    # Switched candidates are confirmable the same way.
+    switched_row = await _row(ws, "sig-kettle")
+    assert switched_row["confirmable"] is True

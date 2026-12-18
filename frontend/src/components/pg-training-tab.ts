@@ -52,9 +52,17 @@ import { formatCount } from "../lib/format.ts";
 import "./pg-banner.ts";
 import "./pg-button.ts";
 import "./pg-chip.ts";
+import "./pg-settings-budget-card.ts";
+import "./pg-settings-llm-card.ts";
+import "./pg-settings-options-card.ts";
+import "./pg-settings-schedule-card.ts";
 import "./pg-training-cancel-dialog.ts";
 import "./pg-training-history.ts";
 import type { PgTrainingCancelDialog } from "./pg-training-cancel-dialog.ts";
+import type { PgSettingsBudgetCard } from "./pg-settings-budget-card.ts";
+import type { PgSettingsLlmCard } from "./pg-settings-llm-card.ts";
+import type { PgSettingsOptionsCard } from "./pg-settings-options-card.ts";
+import type { PgSettingsScheduleCard } from "./pg-settings-schedule-card.ts";
 import type { StringKey } from "../i18n/en.ts";
 
 /** The page states (S59): the first `learning/state` read decides. */
@@ -64,6 +72,16 @@ export type TrainingLoadState =
   | "error"
   | "not_loaded"
   | "forbidden";
+
+/** The settings card each in-panel navigation target names (S81, Plan 22-05).
+ *
+ *  Plan 22-08 adds a second target that names the LLM card: the endpoint one
+ *  focuses its Base URL field, the grant one its grant control. */
+const SETTINGS_CARD_TAGS: Record<string, string> = {
+  "settings-budget": "pg-settings-budget-card",
+  "settings-llm": "pg-settings-llm-card",
+  "settings-consent": "pg-settings-llm-card",
+};
 
 export class PgTrainingTab extends LitElement {
   static properties = {
@@ -79,6 +97,11 @@ export class PgTrainingTab extends LitElement {
   declare offline: boolean;
 
   private _loadState: TrainingLoadState = "loading";
+  // A settings card a deep link asked to focus before the first read finished
+  // (D-09): kept until the state, history and report have landed, because the cards
+  // above the settings area grow until then and would move the focused field.
+  private _pendingFocus: string | null = null;
+  private _firstReadDone = false;
   private _state: LearningState | null = null;
   // A latest-wins guard over the tab's state reads: a Refresh or the first read
   // that resolves after a newer write (Start, Run validation, Cancel) or poll has
@@ -245,6 +268,18 @@ export class PgTrainingTab extends LitElement {
         height: 96px;
       }
 
+      /* The Settings area (S70): 32 px below card 4 comes from the page gap; the
+         area's own 16 px gap puts the h2 16 px above the first card. */
+      .settings-area {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .settings-heading {
+        margin: 0;
+      }
+
       .visually-hidden {
         position: absolute;
         width: 1px;
@@ -276,6 +311,9 @@ export class PgTrainingTab extends LitElement {
     document.removeEventListener("visibilitychange", this._onVisibilityChange);
     this._poller?.stop();
     this._poller = null;
+    // Dropping is right here, unlike in the cards: nothing was focused yet, so no
+    // focus is lost, and a re-attached tab reads and asks again.
+    this._pendingFocus = null;
   }
 
   /** Observe only the offline flag: a change from offline true to false reads
@@ -388,9 +426,33 @@ export class PgTrainingTab extends LitElement {
     await this._readHistory();
     await this._readReport();
     this.requestUpdate();
+    this._firstReadDone = true;
+    this._flushPendingFocus();
+  }
+
+  /** Focus a settings card a deep link named (D-09).
+   *
+   *  With the populated page shown and the first read complete it focuses at once.
+   *  Otherwise the target is kept and runs once at the end of that first read; a
+   *  failed first read drops it (the error page has its own retry). */
+  focusSettingsTarget(target: string): void {
+    if (this._loadState === "ready" && this._firstReadDone) {
+      this._focusSettings(target);
+      return;
+    }
+    this._pendingFocus = target;
+  }
+
+  private _flushPendingFocus(): void {
+    const target = this._pendingFocus;
+    this._pendingFocus = null;
+    if (target !== null && this._loadState === "ready") {
+      this._focusSettings(target);
+    }
   }
 
   private _readFailed(code: string): void {
+    this._pendingFocus = null;
     if (code === "unauthorized") {
       this._loadState = "forbidden";
       this.requestUpdate();
@@ -438,9 +500,38 @@ export class PgTrainingTab extends LitElement {
     }
   }
 
-  /** Re-read state and history in place under aria-busy (S59 Refresh). */
+  /** Re-read state and history in place under aria-busy (S59 Refresh) and fan
+   *  the same re-read out to every mounted settings card (S70): each card applies
+   *  the pristine rule itself. */
   refresh(): void {
     void this._read({ busy: true });
+    this._refreshSettingsCards();
+  }
+
+  /** A settings card saved its section (S70): re-read the shared read model, so
+   *  card 1's "Next scheduled run" follows a settings save, and fan a re-read out
+   *  to every mounted settings card (a pristine sibling re-bases, a dirty one
+   *  keeps its draft and its held token). */
+  private _onSettingsSaved = (): void => {
+    void this._read({ busy: false });
+    this._refreshSettingsCards();
+  };
+
+  /** Every mounted settings card reads its own state when mounted; a section
+   *  save and the toolbar Refresh re-read them all in place. */
+  private _refreshSettingsCards(): void {
+    this.renderRoot
+      .querySelectorAll<
+        | PgSettingsOptionsCard
+        | PgSettingsBudgetCard
+        | PgSettingsScheduleCard
+        | PgSettingsLlmCard
+      >(
+        "pg-settings-options-card, pg-settings-budget-card, pg-settings-schedule-card, pg-settings-llm-card",
+      )
+      .forEach((card) => {
+        void card.refresh();
+      });
   }
 
   private _onRetry = (): void => {
@@ -867,9 +958,42 @@ export class PgTrainingTab extends LitElement {
     </div>`;
   }
 
+  /** The settings card an in-panel navigation target belongs to (S81, Plan 22-05).
+   *
+   *  The cards are this tab's children, so a `settings-*` refusal's next action
+   *  scrolls to and focuses the card here rather than navigating away. The LLM
+   *  card's endpoint target (`settings-llm`) lands on its Base URL field and its
+   *  grant target (`settings-consent`) on the grant control in the card's block
+   *  (S81, plans 22-06 and 22-08); every other card focuses its heading. */
+  private _focusSettings(target: string): void {
+    const tag = SETTINGS_CARD_TAGS[target];
+    if (tag === undefined) {
+      return;
+    }
+    void this.updateComplete.then(() => {
+      const card = this.renderRoot.querySelector(tag) as
+        | { focusTarget?: (kind: string) => void }
+        | null;
+      if (target === "settings-llm") {
+        card?.focusTarget?.("base_url");
+        return;
+      }
+      if (target === "settings-consent") {
+        card?.focusTarget?.("grant");
+        return;
+      }
+      card?.focusTarget?.("heading");
+    });
+  }
+
   private _onRefusalAction = (): void => {
     const refusal = this._refusal;
     if (refusal === null || refusal.target === null) {
+      return;
+    }
+    if (refusal.target.startsWith("settings-")) {
+      // An in-panel target: the refusal block keeps its place and is not cleared.
+      this._focusSettings(refusal.target);
       return;
     }
     this.dispatchEvent(
@@ -913,8 +1037,46 @@ export class PgTrainingTab extends LitElement {
       ${this._renderLastRunCard(lang)}
       ${this._renderValidationCard(lang, state)}
       ${this._renderHistoryCard(lang)}
+      ${this._renderSettingsArea(lang)}
       ${this._renderCancelDialog(lang)}
     </div>`;
+  }
+
+  /** The Settings area (S70, D-11, D-12): the h2 and the cards, in card order.
+   *
+   *  It renders only inside the populated page, i.e. once the first
+   *  `learning/state` read has landed (S70). The area sits 32 px below card 4
+   *  (the page gap) and its own 16 px gap puts the h2 16 px above the first card.
+   *  Each card reads its own state on connect and its own save fan-out reaches the
+   *  read model through `_onSettingsSaved`. */
+  private _renderSettingsArea(lang: Lang) {
+    return html`<section class="settings-area">
+      <h2 class="settings-heading pg-display">${t(lang, "settings.heading")}</h2>
+      <pg-settings-llm-card
+        .hass=${this.hass}
+        .lang=${lang}
+        .offline=${this.offline === true}
+        @pg-settings-saved=${this._onSettingsSaved}
+      ></pg-settings-llm-card>
+      <pg-settings-budget-card
+        .hass=${this.hass}
+        .lang=${lang}
+        .offline=${this.offline === true}
+        @pg-settings-saved=${this._onSettingsSaved}
+      ></pg-settings-budget-card>
+      <pg-settings-schedule-card
+        .hass=${this.hass}
+        .lang=${lang}
+        .offline=${this.offline === true}
+        @pg-settings-saved=${this._onSettingsSaved}
+      ></pg-settings-schedule-card>
+      <pg-settings-options-card
+        .hass=${this.hass}
+        .lang=${lang}
+        .offline=${this.offline === true}
+        @pg-settings-saved=${this._onSettingsSaved}
+      ></pg-settings-options-card>
+    </section>`;
   }
 
   /** Card 2 (S56): the newest finished run promoted, its empty sentence, or the

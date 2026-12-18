@@ -1,10 +1,10 @@
 <!-- generated-by: gsd-doc-writer -->
 # The PowerGuesser panel
 
-The PowerGuesser panel is a Home Assistant sidebar page for reviewing candidates, capturing device
-runs and inspecting confirmed devices. It shows the same data as the options flow's Review, with
-more of it, and it writes through the same backend — so a change made in the panel is a change made
-in the options flow.
+The PowerGuesser panel is a Home Assistant sidebar page where PowerGuesser is set up and operated:
+reviewing candidates, capturing device runs, inspecting confirmed devices, training and every setting.
+It is the only settings surface — **Configure** on the integration's entry in *Settings → Devices &
+services* only points here and changes nothing (see [Configuration](CONFIGURATION.md#settings)).
 
 The panel is **admin-only**: its websocket commands refuse a non-admin, and a non-admin sees no
 sidebar entry at all.
@@ -34,7 +34,7 @@ unexplained energy they explain. The figures are local consistency checks, not m
 Select a row to see its detail:
 
 - **Evidence** — the recent runs, the rhythm summary, the power and energy profile and any
-  heuristic hints, exactly as the options flow shows them.
+  heuristic hints.
 - **Power traces** — press **Load power traces** to load the raw power around each run, starting at
   the switch-on step, so you can judge whether the runs look alike. The traces appear as **Small
   multiples** (one tile per run) or as an **Overlay**. When more runs are stored than are shown,
@@ -60,7 +60,7 @@ Actions on a candidate:
 | Action | What it does |
 | --- | --- |
 | **Confirm as device** | Creates the device with power and energy sensors that PowerGuesser estimates locally. |
-| **Rename candidate** | Sets the name; the name also shows in the options flow. |
+| **Rename candidate** | Sets the name. |
 | **Merge candidates…** | Combines other candidates into the selected one. |
 | **Dismiss candidate** | Removes it from the list. |
 
@@ -89,7 +89,7 @@ near twin.
 The settled result shows one of the four verdicts (clean, contaminated, ambiguous, no pair found),
 the most similar candidates or devices, a near-twin flag and the earlier-runs count. From there you
 can **Delete capture** or **Reassign capture…**, and **Open Review** jumps to the new preview
-candidate. The full walk-through, including all five capture surfaces and the automation recipes,
+candidate. The full walk-through, including all four capture surfaces and the automation recipes,
 is in [Capturing a device run](CAPTURE.md).
 
 ## Devices
@@ -107,11 +107,14 @@ The **Devices** tab lists your confirmed devices with their validation and drift
   names its reason.
 
 Nothing else on this tab writes a device. While a device has a pending update its detail shows the
-update card (below), and **Accept update**, **Discard update**, **Start merge** and **Undo merge** change a
-device's parameter version. The back-fill controls — **Back-fill history…**, **Write back-filled history**,
-**Run again…**, **Remove back-filled history…** and **Cancel back-fill** — add or remove the device's
-back-filled statistics (see *Back-filling a device's history*, below). Retraining, retiring, rolling back
-and running a validation stay in the options flow (*Configure → Review candidates → the device*).
+update card (below), and **Accept update**, **Discard update**, **Start merge**, **Undo merge**,
+**Roll back…** and **Rename…** change a device. The back-fill controls — **Back-fill history…**,
+**Write back-filled history**, **Run again…**, **Remove back-filled history…** and **Cancel back-fill** —
+add or remove the device's back-filled statistics (see *Back-filling a device's history*, below).
+Folding one confirmed device into another is described under *Merging two confirmed devices*, below.
+
+Below the list and the detail, this tab also carries the Settings area's **Phase power** and **Plug
+sessions** cards (see *Settings*, below).
 
 ### The device update card
 
@@ -133,8 +136,9 @@ The card shows:
 Two controls:
 
 - **Accept update** makes the proposed version the device's active version. Nothing else changes: the
-  entity IDs, the device name and the energy total all stay, and the previous version is kept so it can
-  be restored in the options flow.
+  entity IDs, the device name and the energy total all stay, and the previous version is kept, so you can
+  restore it from the device's **Parameter versions** card (see *Rolling back and renaming a device*,
+  below).
 - **Discard update** drops the proposal and keeps the current active version and everything else. A
   later run can propose again.
 
@@ -179,14 +183,52 @@ current version and returns the candidates to Review.
 **Undo.** After an accepted merge, the device shows a **Last merge** card with **Undo merge…**. Undoing
 restores the parameter version from before the merge, removes the merged names from the device and returns
 the candidates to **Review**; the sensors, entity IDs and energy total stay. If newer versions exist on top
-of the merge, **Undo merge…** is disabled with the sentence that says to roll those back first (the panel
-has no rollback control — use the options flow: *Configure → Review candidates → the device → Restore an
-earlier parameter version*).
+of the merge, **Undo merge…** is disabled with the sentence that says to roll those back first; do that on
+the device's **Parameter versions** card, then undo the merge (see *Rolling back and renaming a device*,
+below).
 
 **When a merge is not applied.** If a check fails — the refit scores worse on the same held-out days, it
 would stop matching too many of the device's current runs, there is too little data to check it, or the
 device changed while the refit ran — the candidate comes back to **Review** with a **Merge not applied**
 chip and a neutral notice giving the reason. Nothing about the device changes.
+
+### Rolling back and renaming a device
+
+The device detail's header carries **Rename…** after **Compare with…**, **Add a candidate…** (not on a
+program device) and **Back-fill history…**. It opens a dialog with the current name preselected; renaming
+changes the device's name and nothing else — the sensors, the entity IDs and the energy total stay. It is
+disabled for a device that carries no name token, which older devices can lack. If the device changed
+while the dialog was open, the panel refuses the rename, shows a banner and asks you to **Reload device**;
+nothing is renamed against a device that has moved on.
+
+Below the **Drift** card the detail shows a **Parameter versions** card: every stored version of the
+device, newest first, each with its **Source** (**Confirmed**, **Update**, **Capture**, **Merge**,
+**Learning run**), when it was accepted and its **State**. The active version reads **Active** and its
+button is disabled with the sentence that names it; a version whose merge was undone reads **Merge undone**
+and cannot be restored. Every other row has **Roll back…**, which opens a dialog naming that version: the
+device keeps its sensors, entity IDs and energy total, and only the detection parameters change. The safe
+choice **Keep current version** has the focus first; **Roll back** confirms. Rolling back past an accepted
+merge also undoes that merge and returns its candidates to **Review**, and the dialog says so. If the
+versions changed elsewhere, the panel refuses the rollback, shows a banner and asks you to **Reload
+device**. **Roll back…** is what the **Undo merge…** sentence points at when newer versions sit on top of
+a merge: roll those back first, then undo the merge.
+
+## Merging two confirmed devices
+
+The panel does not merge one confirmed device into another directly. To fold a duplicate into the device
+you want to keep:
+
+1. Delete the duplicate device in Home Assistant's own settings (*Settings → Devices & services →
+   PowerGuesser*, the duplicate's device, **Delete**). Deleting a device **removes its entities** (its power
+   and energy sensors) and ends their history being written, so do this only for the duplicate.
+2. The duplicate returns to **Review** as a candidate.
+3. Merge that candidate into the device you keep with **Merge into device…** (see *Merging a candidate
+   into a device*, above). The merge is a proposal: you accept it with **Accept update** or discard it, and
+   **Undo merge…** reverts an accepted one.
+
+This works for **switched** devices only. Program devices (a washing machine, a dishwasher, a dryer) cannot
+be merged, so a duplicate program device has no merge path: delete it as in step 1, and dismiss its
+candidate when it returns to **Review**.
 
 ## Back-filling a device's history
 
@@ -263,8 +305,7 @@ PowerGuesser cannot explain, as means of at least 5 minutes with times relative 
 Daily patterns, such as when the house is empty or when the sun rises, can still be read from the values. Tick
 the checkbox on the **Power window** card to include it; the setting is saved at once and sends nothing (an
 upload needs the separate consent described below, and changing this setting pauses an active one). It is
-the same setting as **Profile sharing** in the options flow (see [Configuration](CONFIGURATION.md)), and either
-place shows the value set in the other.
+the `share_power_window` setting described in [Configuration](CONFIGURATION.md#profile-sharing-share_power_window).
 
 **Categories.** Each device and candidate in the file carries one category. The **Categories** card lists them
 with the category PowerGuesser suggested (**Suggested automatically**) or the one you chose (**Set by you**).
@@ -328,8 +369,9 @@ already reached. It never confirms data sharing for you; if sending data has not
 yet, it stops and asks you to confirm the notice first.
 
 - **Start training** — begins a run. When a check is not met, the reason appears under the button
-  with the next step: **Open Configure** to set the endpoint or raise the limits, or **Open
-  Repairs** to confirm the data-sharing notice. Nothing is started until every check passes.
+  with the next step, which scrolls to the matching Settings card below: **Open LLM settings** for a
+  missing endpoint, **Review and grant consent** for a missing consent, or **Open limits** when the
+  monthly token or cost limit is already reached. Nothing is started until every check passes.
 - **The live view.** While a run goes, the card shows the current **stage** (preparing data,
   asking the model, checking results, saving candidates, a final check), the **elapsed** time and
   the **tokens** used this run against the run's limits. It refreshes every 3 seconds **only while
@@ -359,6 +401,91 @@ yet, it stops and asks you to confirm the notice first.
 The tab polls `learning/state` every 3 seconds **only while a job is running and the tab is
 visible**; it reads nothing while it is idle, hidden or offline. Leaving the tab clears its poll
 and returns to a fresh read when you come back.
+
+## Settings
+
+Every integration setting is editable in the panel. Settings are not a sixth tab: they are a
+**Settings** area at the bottom of the **Training** tab (**LLM endpoint** with its consent block,
+**Token and cost limits**, **Schedule**, **Learning options**) and of the **Devices** tab (**Phase
+power**, **Plug sessions**). The area sits below the daily-use content, so starting a run or looking at a
+device stays where it was.
+
+**Direct links.** Two sub-paths of the panel's address open a card with the focus on it, and the notices
+under **Repairs** use them (their **Learn more** button): `/powerguesser/training/llm` opens the Training
+tab with the focus on the **Base URL** field of the **LLM endpoint** card, and `/powerguesser/training/budget`
+opens it on the **Token and cost limits** card. The bare `/powerguesser` and any other sub-path open
+**Review**. Choosing a tab by hand never changes the address, and a link you already followed does not pull
+you back to its tab.
+
+Each card saves on its own with its own button, and **a save applies at once** — no restart, no reload,
+and a save on one card never changes another. Editing a field sends nothing: your values stay a draft
+until you press that card's save button. When a value was changed somewhere else since the card read it —
+in another browser tab, or by the integration — the panel refuses the save and shows
+a banner that another session changed these settings; **Reload section** is the only action there, and
+your typed values stay on screen until you press it. No save can overwrite a value it did not read.
+
+**LLM endpoint.** This card shows the saved endpoint and the last successful test, then the fields **Base
+URL** (ending in `/v1`), **Model** and **API key**, and the button **Save and test**. Saving sends only a
+short, fixed test prompt — no household data — and stores the endpoint only if that test passes. While the
+test runs the button reads **Testing…** and the fields are locked; a failure names its cause on the card
+(the endpoint rejected the key, could not be reached, or did not answer with usable structured output),
+and nothing is saved. The **API key is write-only**: the field is empty every time the card is read, the
+card shows only **Key set** or **No key set**, and the key is never sent back to the browser. Tick
+**Remove the stored API key** to drop it; a key typed in the same save is still used. While the Base URL
+is empty over a saved endpoint the button reads **Remove endpoint** instead: it clears the address, the
+model, the stored key and the consent given for that endpoint, and a neutral notice says so before you
+press.
+
+**Consent to send data.** The same card carries the consent block. Until consent is granted it shows
+exactly what a learning run sends to this endpoint: the endpoint, whether it is on the **local network**
+or **remote**, whether the transport is `https` or unencrypted `http`, the model, whether **device names**
+are included, and the estimated size of the first request. Then the list of what is sent — statistics of
+similar power steps, reference sessions of plug-metered devices, your captures, and refinement scores —
+the line that no raw readings, timestamps or entity IDs are sent, and the note that the provider may keep
+requests under its own terms. **Grant consent** is a write of its own: no save, no training start and no
+other control grants it. Consent is stored for that endpoint origin and that device-names setting, so
+changing either makes the next start ask again, and the block says so.
+
+**Token and cost limits.** Input and output caps per run and per month, the maximum completion tokens per
+call, the optional prices per million tokens and the monthly cost limit, saved with **Save limits**. Each
+field's allowed range is shown as its hint, and a value outside it is refused on the field. Cross-field
+rules are refused too: a monthly cost limit needs both prices, and the per-call maximum cannot exceed the
+output cap per run. A reached limit pauses learning and shows a message under **Repairs**.
+
+**Schedule.** Automatic learning **Off** or **Weekly**, with the weekday and the time in your Home
+Assistant time zone, saved with **Save schedule**. The token and cost limits still apply to a scheduled
+run, and the Training tab shows when the next run will start.
+
+**Learning options.** Include device names in the prompt, the truncation guard, and validate after each
+learning run, saved with **Save options**. Including names is the device-names fact the consent block
+refers to; turning it on or off asks for consent again.
+
+### Phase power and plug sessions (Devices tab)
+
+**Phase power.** If your meter reports active power for single grid phases, map one to three of them
+(**Phase L1 power**, **Phase L2 power**, **Phase L3 power**) to record per-phase data; total power stays
+the basis for gross and remainder power either way. Only power sensors are listed, and the list is cut off
+at 300 entries — a sensor that is not in it is reached through **Other sensor (enter its entity ID)** and
+its entity ID is checked to be a power sensor. Two power sensors cannot be mapped to the same phase,
+PowerGuesser's own sensors are refused, and so is a sensor that is already an Energy dashboard source or
+metered device. **Invert phase sign** is for a meter whose phase sensors report the opposite sign of grid
+power. Below the three selects the card shows one read-only line,
+**Power sensors on your grid meter's device**, naming the power sensors found on the same Home Assistant
+device as the grid meter (or "none found"); it maps nothing and changes nothing you can save. **Save phases** saves the mapping; saving with no phase mapped removes it. **Phase check** (run by
+**Check again**, or when you change a phase) compares the mapped phases' sum with the current grid reading
+and says whether it looks consistent, inverted or simply different — the check is advisory and never
+blocks a save.
+
+**Plug sessions.** A plug session uses the power sensor of a smart plug as a reference measurement for one
+candidate or device. Pick a **Plug power sensor** and what it is **Measured for** (a candidate or a
+confirmed device), optionally a **Planned end**, and press **Start session**. A candidate's session
+reading is subtracted from the remainder while it runs; a confirmed device's own sensors keep running.
+**Running sessions** lists what is open with its start and planned end, and each row has **End session**
+(no confirmation). The plug cannot be one PowerGuesser already owns, one that is already an Energy
+dashboard source or metered device, or one already used by a running session; a planned end must be in the
+future. **Earlier sessions** lists the finished ones with their range and why they ended (**Ended by
+you**, **Planned end reached**, **Plug became a power source**); a session whose target no longer exists
+reads **A target that no longer exists** and can still be ended.
 
 ## Dismissing runs
 
@@ -420,7 +547,8 @@ features.
 ## Troubleshooting
 
 - **No PowerGuesser entry in the sidebar**: you are not an administrator, or Home Assistant has not
-  been restarted since the install or update. Restart, then look again.
+  been restarted since the install or update. Restart, then look again. If **Configure** says the panel
+  is not available right now, see [Without the panel](CONFIGURATION.md#without-the-panel).
 - **The heatmap is unavailable**: it reads "The heatmap is unavailable until the evidence has been
   recomputed." Evidence is recomputed once in the background after an update; the heatmap fills in
   once that pass has run.
@@ -431,6 +559,6 @@ features.
 
 ## Next steps
 
-- [Capturing a device run](CAPTURE.md) — how to teach one run, by panel, dashboard, options flow or automation.
+- [Capturing a device run](CAPTURE.md) — how to teach one run, by panel, dashboard or automation.
 - [Configuration](CONFIGURATION.md) — every option and default, including the capture surfaces.
 - [Getting started](GETTING-STARTED.md) — first install and first learning run.

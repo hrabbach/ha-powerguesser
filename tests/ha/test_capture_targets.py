@@ -15,12 +15,12 @@ import pytest
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components.powerguesser import review_actions
 from custom_components.powerguesser.const import (
     CAPTURES_STORE_KEY,
     DOMAIN,
@@ -30,7 +30,6 @@ from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gat
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -410,15 +409,8 @@ async def test_dismissed_preview_keeps_examples_as_orphans(
     assert second["target"]["id"] == sig
     assert len(hub.learning.visible_candidates()) == 1
 
-    # Dismiss the preview through the Review flow.
-    res_review = await async_open_options_step(hass, entry, "review")
-    res_cand = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": sig}
-    )
-    assert res_cand["type"] is FlowResultType.MENU
-    await hass.config_entries.options.async_configure(
-        res_cand["flow_id"], {"next_step_id": "dismiss"}
-    )
+    # Dismiss the preview through the shared review backend.
+    await review_actions.async_dismiss_candidate(hub, sig)
 
     assert len(_stored_captures(hass_storage)) == 2
     listed = await _capture_list(hass)

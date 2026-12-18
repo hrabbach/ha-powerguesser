@@ -18,6 +18,7 @@ through the same in-process worker fixture every HA stage test uses.
 
 import asyncio
 import copy
+import itertools
 import json
 import logging
 from pathlib import Path
@@ -27,7 +28,6 @@ import pytest
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.util import dt as dt_util
 
 from custom_components.powerguesser.const import (
@@ -45,7 +45,6 @@ from custom_components.powerguesser.capture import CaptureManager
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -248,12 +247,27 @@ def _run_dir(hass: HomeAssistant, sup: Any) -> Path:
     return Path(hass.config.path(BUFFER_DIR, LEARNING_DIR)) / run_id
 
 
-async def _open_device_menu(hass: HomeAssistant, entry: Any, dev_uuid: str) -> Any:
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    return await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
+_IDS = itertools.count(1)
+
+
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    await ws.send_json({"id": next(_IDS), **message})
+    return await ws.receive_json()
+
+
+async def _detail(ws: Any, dev_uuid: str) -> dict[str, Any]:
+    """The panel's device detail (``powerguesser/devices/detail``)."""
+    answer = await _send(ws, {"type": "powerguesser/devices/detail", "uuid": dev_uuid})
+    assert answer["success"], answer
+    return answer["result"]
+
+
+async def _capture_rows(hass: HomeAssistant) -> dict[str, dict[str, Any]]:
+    """The capture_list rows by capture id."""
+    listed = await hass.services.async_call(
+        DOMAIN, "capture_list", {}, blocking=True, return_response=True
     )
+    return {row["capture_id"]: row for row in listed["captures"]}
 
 
 def _gated_artefact(current: dict[str, Any], capture_ids: list[str]) -> dict[str, Any]:
@@ -310,11 +324,6 @@ def _overlaps(row_start: float, row_end: float, windows: list, pad_ms: int) -> b
         if row_start < int(window[1]) + pad_ms and row_end >= int(window[0]) - pad_ms:
             return True
     return False
-
-
-def _plain(text: str) -> str:
-    """Undo the menu's markdown escaping so assertions read the plain sentence."""
-    return text.replace("\\", "")
 
 
 def _device_id(entry: Any, dev_uuid: str) -> str | None:
@@ -800,37 +809,6 @@ async def test_replay_flag_does_not_gate_proposal(
     assert json.dumps(entries, sort_keys=True) == json.dumps(entries2, sort_keys=True)
 
 
-async def test_device_capture_counts_reports_replay(
-    hass: HomeAssistant,
-    energy_manager: EnergyManager,
-    std_prefs: dict[str, Any],
-    hass_storage: dict[str, Any],
-) -> None:
-    """device_capture_counts reports clean, not_clean, replay_checked and
-    replay_claimed over the device's done captures."""
-    entry, dev_uuid = await _setup_device_entry(
-        hass, energy_manager, std_prefs, hass_storage
-    )
-    assert dev_uuid is not None
-    await _seed_captures(
-        hass,
-        entry,
-        hass_storage,
-        [
-            _capture_record("cap-a", dev_uuid, replay={"would_claim": True, "n_episodes": 4, "basis": "x"}),
-            _capture_record("cap-b", dev_uuid, replay={"would_claim": False, "n_episodes": 1, "basis": "x"}),
-            _capture_record("cap-c", dev_uuid, verdict="contaminated", replay=None),
-        ],
-    )
-    counts = entry.runtime_data.captures.device_capture_counts(dev_uuid)
-    assert counts == {
-        "clean": 2,
-        "not_clean": 1,
-        "replay_checked": 2,
-        "replay_claimed": 1,
-    }
-
-
 async def test_stage_failure_does_not_fail_run(
     hass: HomeAssistant,
     energy_manager: EnergyManager,
@@ -1137,21 +1115,21 @@ async def test_round1_insufficient_validation_skips_refinement(
 
 async def test_device_menu_shows_capture_proposal(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """The device menu names the proposal's origin and the gate's scores; the
-    {proposal} text is empty without a proposal."""
+    """The device detail names the proposal's origin and the gate's scores; it has none at first."""
     entry, dev_uuid = await _setup_device_entry(
         hass, energy_manager, std_prefs, hass_storage
     )
     assert dev_uuid is not None
     devices = entry.runtime_data.devices
     v1 = copy.deepcopy(devices.record(dev_uuid)["versions"][0]["artefact"])
+    ws = await hass_ws_client(hass)
 
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert menu["description_placeholders"]["proposal"] == ""
+    assert (await _detail(ws, dev_uuid))["proposal"] is None
 
     await devices.async_set_proposal(
         dev_uuid,
@@ -1164,13 +1142,11 @@ async def test_device_menu_shows_capture_proposal(
         captures_snapshot_at="2026-11-20T00:00:00Z",
     )
     await hass.async_block_till_done()
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    text = _plain(menu["description_placeholders"]["proposal"])
-    assert "from your captures" in text
-    assert "2 captured runs" in text
-    assert "Validation-day score" in text
-    assert "0.0601" in text and "0.0550" in text
-    assert "learning_split_val" in text
+    proposal = (await _detail(ws, dev_uuid))["proposal"]
+    assert proposal["source"] == "capture"
+    assert proposal["capture_ids_n"] == 2
+    assert proposal["proposed_S"] == 0.0601 and proposal["active_S"] == 0.055
+    assert proposal["basis"] == "learning_split_val"
 
     # An LLM proposal reads differently.
     await devices.async_set_proposal(
@@ -1181,8 +1157,8 @@ async def test_device_menu_shows_capture_proposal(
         trained_at="2026-11-21T00:00:00Z",
     )
     await hass.async_block_till_done()
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert "from a learning run" in _plain(menu["description_placeholders"]["proposal"])
+    proposal = (await _detail(ws, dev_uuid))["proposal"]
+    assert proposal["source"] == "learning"
 
 
 async def test_device_menu_names_non_teaching_captures(
@@ -1191,7 +1167,7 @@ async def test_device_menu_names_non_teaching_captures(
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """Two contaminated device captures: the menu says they are not used."""
+    """Two contaminated device captures: capture_list says each one is not teaching."""
     entry, dev_uuid = await _setup_device_entry(
         hass, energy_manager, std_prefs, hass_storage
     )
@@ -1205,22 +1181,21 @@ async def test_device_menu_names_non_teaching_captures(
             _capture_record("cap-c2", dev_uuid, verdict="ambiguous"),
         ],
     )
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    text = _plain(menu["description_placeholders"]["proposal"])
-    assert (
-        "2 captured runs on this device are not used for retraining "
-        "(only clean captures train)" in text
-    )
+    rows = await _capture_rows(hass)
+    assert [rows[cid]["attached_as"] for cid in ("cap-c1", "cap-c2")] == [
+        "not_teaching",
+        "not_teaching",
+    ]
 
 
 async def test_device_menu_shows_replay_flag(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """The replay check is shown as an evidence-only line, with and without a
-    pending proposal, and omitted when no capture carries a replay result."""
+    """The replay check is carried per capture, beside a proposal or none, and absent without one."""
     entry, dev_uuid = await _setup_device_entry(
         hass, energy_manager, std_prefs, hass_storage
     )
@@ -1237,15 +1212,14 @@ async def test_device_menu_shows_replay_flag(
             _capture_record("cap-c", dev_uuid, replay={"would_claim": False, "n_episodes": 2, "basis": "x"}),
         ],
     )
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    text = _plain(menu["description_placeholders"]["proposal"])
-    assert (
-        "Replay check (evidence only): the active version alone would have "
-        "claimed 2 of 3 checked captured runs; it does not decide whether an "
-        "update is proposed." in text
-    )
+    rows = await _capture_rows(hass)
+    assert [rows[cid]["replay"]["would_claim"] for cid in ("cap-a", "cap-b", "cap-c")] == [
+        True,
+        True,
+        False,
+    ]
 
-    # The same line appears beside a pending proposal.
+    # The replay never gates a proposal and the same rows stand beside one.
     await devices.async_set_proposal(
         dev_uuid,
         _gated_artefact(v1, ["cap-a"]),
@@ -1257,29 +1231,30 @@ async def test_device_menu_shows_replay_flag(
         captures_snapshot_at="2026-11-20T00:00:00Z",
     )
     await hass.async_block_till_done()
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert "Replay check (evidence only)" in _plain(
-        menu["description_placeholders"]["proposal"]
-    )
+    ws = await hass_ws_client(hass)
+    assert (await _detail(ws, dev_uuid))["proposal"]["source"] == "capture"
+    rows = await _capture_rows(hass)
+    assert rows["cap-a"]["replay"]["would_claim"] is True
 
-    # A device with no replay result shows no replay line.
+    # A device whose captures carry no replay result shows none.
     await _seed_captures(
         hass,
         entry,
         hass_storage,
         [_capture_record("cap-a", dev_uuid, replay=None)],
     )
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert "Replay check" not in _plain(menu["description_placeholders"]["proposal"])
+    rows = await _capture_rows(hass)
+    assert rows["cap-a"]["replay"] is None
 
 
 async def test_rollback_labels_show_capture_source(
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     hass_storage: dict[str, Any],
 ) -> None:
-    """After accepting a capture proposal the rollback options read the capture
+    """After accepting a capture proposal the device detail reads the capture
     source for version 2."""
     entry, dev_uuid = await _setup_device_entry(
         hass, energy_manager, std_prefs, hass_storage
@@ -1301,15 +1276,12 @@ async def test_rollback_labels_show_capture_source(
     # Roll back to version 1 so version 2 (the capture version) is offered again.
     await devices.async_activate_version(dev_uuid, 1)
 
-    menu = await _open_device_menu(hass, entry, dev_uuid)
-    assert "rollback" in menu["menu_options"]
-    res_rollback = await hass.config_entries.options.async_configure(
-        menu["flow_id"], {"next_step_id": "rollback"}
-    )
-    assert res_rollback["type"] is FlowResultType.FORM
-    options = res_rollback["data_schema"].schema["version"].config["options"]
-    labels = {o["value"]: o["label"] for o in options}
-    assert "capture" in labels["2"]
+    ws = await hass_ws_client(hass)
+    detail = await _detail(ws, dev_uuid)
+    assert [row["v"] for row in detail["versions"]] == [2, 1]
+    row = next(r for r in detail["versions"] if r["v"] == 2)
+    assert row["source"] == "capture"
+    assert row["active"] is False
 
 
 async def test_accepted_capture_version_keeps_holdout_exclusion(

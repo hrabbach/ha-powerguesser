@@ -53,6 +53,7 @@ from .split import (
 )
 from ..detect.online import compile_model
 from ..detect.replay import replay_online, validation_error_pct
+from ..reader import grid_len
 from ..capture.constants import ANCHOR_TOL_STEPS, HOLDOUT_PAD_STEPS
 from ..capture.exclusion import holdout_exclusion_mask
 from ..validation import overlap as overlap_metrics
@@ -3354,8 +3355,12 @@ def shadow_link(job: Mapping) -> dict:
     val_days = [int(d) for d in days_meta.get("val", [])]
     episodes = load_episodes(stage_dir / "episodes.npz")
 
-    # Train-block sample mask over the gridded window.
-    n_samples = int(round((end_ms - start_ms) / step_ms))
+    # Train-block sample mask over the gridded window. The count comes from the
+    # one ceil rule the reader sizes every series with (D-21), never a
+    # round-to-nearest expression: on a window that is no whole number of grid
+    # steps (one 25 h day at a 32 s grid) the two disagreed by one sample and
+    # ``p[allowed]`` below raised IndexError.
+    n_samples = grid_len(start_ms, end_ms, step_ms)
     allowed = np.zeros(n_samples, dtype=bool)
     bounds = np.array(day_bounds_ms, dtype=np.int64)
     for d in train_days:

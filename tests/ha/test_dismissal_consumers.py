@@ -162,9 +162,6 @@ async def _check(
         assert ev["n_runs"] == n
         observed = int(ev["window"]["observed_days"])
         assert ev["rhythm"]["runs_per_week"] == 7.0 * (n / observed)
-    elif name == "evidence_text":
-        ev, state = review_actions.evidence_view(hub, dev_uuid=uuid)
-        assert f"{n} runs" in review_actions.evidence_text(ev, state)
     else:  # pragma: no cover - a typo in the parametric list
         raise AssertionError(name)
 
@@ -181,7 +178,6 @@ CONSUMERS = [
     "evidence_view_device",
     "heatmap",
     "figures",
-    "evidence_text",
 ]
 
 

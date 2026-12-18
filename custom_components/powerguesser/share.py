@@ -38,7 +38,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.util.hass_dict import HassKey
 
-from . import panel_api, review_actions
+from . import panel_api, review_actions, settings
 from .const import BUFFER_DIR, CONF_SHARE_WINDOW, DOMAIN, EXPORT_DIR, EXPORT_LIMIT_BYTES
 from .engine.learning.digest import canonical_json
 
@@ -340,7 +340,7 @@ class ShareManager:
         return {
             # Identity with True: only a real boolean True is consent, never a
             # stored "true" or 1 (SHARE-03).
-            "consent": self.entry.options.get(CONF_SHARE_WINDOW, False) is True,
+            "consent": settings.option(self.entry, CONF_SHARE_WINDOW, False) is True,
             "category": _digest(category_rows),
             "data": _digest(
                 {

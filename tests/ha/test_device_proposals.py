@@ -4,18 +4,19 @@ Plan 04-10 Task 1: a later learning run whose artefact matches a confirmed
 device only proposes an update — the device's parameters never change without
 the user's explicit Accept, which stores the proposal as parameter version
 n+1 under the same device uuid and activates it without a reload. Confirmed
-devices appear in Review as device entries (Review contract C2) with the
-device menu (Accept update, Rename; Task 2 adds Restore).
+devices are rows of the panel's devices list (Review contract C2); their
+detail carries the pending proposal and the stored versions.
 
-Plan 04-10 Task 2: the device menu offers Restore an earlier parameter
-version (only with two or more stored versions), re-activating any stored
-version through the same path as Accept without touching sensors, history,
-energy totals or a pending proposal; renaming a device from Review updates
-the subentry so the reconcile path renames everything; the menu never offers
-Confirm or Dismiss.
+Plan 04-10 Task 2: Restore an earlier parameter version is offered only with
+two or more stored versions, re-activating any stored version through the same
+path as Accept without touching sensors, history, energy totals or a pending
+proposal; renaming a device updates the subentry so the reconcile path renames
+everything. Accept, Restore and Rename run on ``review_actions``, the code the
+panel's commands call.
 """
 
 import copy
+import itertools
 import json
 import math
 import re
@@ -25,10 +26,10 @@ from typing import Any
 import pytest
 
 import custom_components.powerguesser as pg
+from custom_components.powerguesser import review_actions
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -37,7 +38,6 @@ from pytest_homeassistant.common import async_fire_time_changed
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
-    async_open_options_step,
     async_seed_consent,
     async_seed_llm,
     async_set_power,
@@ -46,6 +46,36 @@ from tests.conftest import (
 )
 from tests.fixtures.learning.fake_llm import chat_completion, kettle_proposal
 from tests.fixtures.learning.synth import SynthSpec
+
+_IDS = itertools.count(1)
+
+
+async def _send(ws: Any, message: dict[str, Any]) -> dict[str, Any]:
+    """One admin websocket command; its result."""
+    await ws.send_json({"id": next(_IDS), **message})
+    answer = await ws.receive_json()
+    assert answer["success"], answer
+    return answer["result"]
+
+
+async def _device_rows(ws: Any) -> list[dict[str, Any]]:
+    """The panel's devices list: one row per confirmed device."""
+    return (await _send(ws, {"type": "powerguesser/devices/list"}))["devices"]
+
+
+async def _detail(ws: Any, dev_uuid: str) -> dict[str, Any]:
+    """The panel's device detail: its pending proposal and its stored versions."""
+    return await _send(ws, {"type": "powerguesser/devices/detail", "uuid": dev_uuid})
+
+
+async def _accept(hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str) -> int:
+    """Accept the pending proposal with the proposed_at the panel read."""
+    hub = entry.runtime_data
+    proposed_at = hub.devices.record(dev_uuid)["pending_proposal"]["proposed_at"]
+    new_v = await review_actions.async_accept_proposal(hub, dev_uuid, expect=proposed_at)
+    await hass.async_block_till_done()
+    return new_v
+
 
 _CLUSTER_RE = re.compile(
     r"id=(?P<id>c\d+)\s+kind=(?P<kind>\w+)\s+n=(?P<n>\d+)\s+"
@@ -204,6 +234,7 @@ def _count_setups(monkeypatch: pytest.MonkeyPatch) -> list[None]:
 async def test_learning_run_proposes_and_accept_creates_version(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -251,35 +282,24 @@ async def test_learning_run_proposes_and_accept_creates_version(
     assert [s["name"] for s in proposal["artefact"]["states"]] == ["heat", "tank"]
     assert devices.update_available(dev_uuid) is True
 
-    # The load is not offered as a candidate (C1); Review shows the device entry
-    # with the update note; pending_candidates counts candidates only.
+    # The load is not offered as a candidate (C1); the devices list shows the
+    # device with the update flag; pending_candidates counts candidates only.
     assert sup.visible_candidates() == []
     assert sup.coordinator.data["pending_candidates"] == 0
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    assert [o["value"] for o in opts] == [f"device_{dev_uuid}"]
-    assert opts[0]["label"] == "Kettle — confirmed device — update available"
+    ws = await hass_ws_client(hass)
+    rows = await _device_rows(ws)
+    assert [row["uuid"] for row in rows] == [dev_uuid]
+    assert (rows[0]["name"], rows[0]["update_available"]) == ("Kettle", True)
 
     # The power sensor carries update_available true.
     state = hass.states.get(ids["power_eid"])
     assert state is not None
     assert state.attributes["update_available"] is True
 
-    # --- Accept the update in Review ---
-    res_dev = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
-    )
-    assert res_dev["type"] is FlowResultType.MENU
-    assert res_dev["step_id"] == "device"
-    assert "accept_update" in res_dev["menu_options"]
-    assert "confirm" not in res_dev["menu_options"]
-    assert "dismiss" not in res_dev["menu_options"]
-    res_after = await hass.config_entries.options.async_configure(
-        res_dev["flow_id"], {"next_step_id": "accept_update"}
-    )
-    assert res_after["type"] is FlowResultType.FORM
-    assert res_after["step_id"] == "review"
+    # --- Accept the update ---
+    detail = await _detail(ws, dev_uuid)
+    assert detail["proposal"] is not None
+    await _accept(hass, entry, dev_uuid)
 
     # Version 2 stored under the same uuid, activated, proposal cleared.
     rec = devices.record(dev_uuid)
@@ -295,14 +315,15 @@ async def test_learning_run_proposes_and_accept_creates_version(
     assert len(setup_calls) == 0
     assert hass.states.get(ids["power_eid"]).attributes["update_available"] is False
 
-    # The review label no longer carries the update note.
-    opts = res_after["data_schema"].schema["candidate"].config["options"]
-    assert opts[0]["label"] == "Kettle — confirmed device"
+    # The row no longer carries the update flag.
+    rows = await _device_rows(ws)
+    assert (rows[0]["name"], rows[0]["update_available"]) == ("Kettle", False)
 
 
 async def test_identical_states_make_no_proposal(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -328,10 +349,9 @@ async def test_identical_states_make_no_proposal(
     assert len(rec["versions"]) == 1
     assert devices.update_available(dev_uuid) is False
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    assert opts[0]["label"] == "Kettle — confirmed device"
-    assert "update available" not in opts[0]["label"]
+    rows = await _device_rows(await hass_ws_client(hass))
+    assert (rows[0]["name"], rows[0]["update_available"]) == ("Kettle", False)
+    assert rows[0]["update_available"] is False
     state = hass.states.get(
         er.async_get(hass).async_get_entity_id(
             "sensor", "powerguesser", f"{entry.entry_id}_{dev_uuid}_power"
@@ -396,15 +416,16 @@ async def test_run_never_changes_confirmed_params(
 async def test_confirmed_device_listed_as_device_entry(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
     inprocess_worker: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Review contract C2: the confirmed device is one option with value
-    device_<uuid> and the '— confirmed device' label; its signature id is
-    never an option; pending_candidates counts candidates only."""
+    """Review contract C2: the confirmed device is one row of the devices list
+    under its uuid; its signature id is never a candidate row;
+    pending_candidates counts candidates only."""
     entry = await _setup_learning_env(hass, energy_manager, std_prefs, monkeypatch)
     mock_llm(aioclient_mock, "http://llm.test/v1", _kettle_responder("Kettle"))
     sup = entry.runtime_data.learning
@@ -416,44 +437,18 @@ async def test_confirmed_device_listed_as_device_entry(
     dev_uuid = sub.data["device_uuid"]
 
     assert sup.coordinator.data["pending_candidates"] == 0
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    values = [o["value"] for o in opts]
-    assert values == [f"device_{dev_uuid}"]
+    ws = await hass_ws_client(hass)
+    rows = await _device_rows(ws)
+    values = [row["uuid"] for row in rows]
+    assert values == [dev_uuid]
     assert sig_kettle not in values
-    assert opts[0]["label"].startswith("Kettle — confirmed device")
+    assert rows[0]["name"] == "Kettle"
 
-    # The device entry opens the device menu, never the candidate menu.
-    res_dev = await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
-    )
-    assert res_dev["type"] is FlowResultType.MENU
-    assert res_dev["step_id"] == "device"
-    assert "confirm" not in res_dev["menu_options"]
-    assert "dismiss" not in res_dev["menu_options"]
+    # The candidate list holds no row for the confirmed signature.
+    assert (await _send(ws, {"type": "powerguesser/review/list"}))["candidates"] == []
 
 
 # --- Task 2: rollback and rename from Review (D-25) -------------------------
-
-
-async def _open_device_menu(
-    hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str
-) -> dict[str, Any]:
-    """Open Review and pick the device entry; returns the device menu result."""
-    res_review = await async_open_options_step(hass, entry, "review")
-    assert res_review["type"] is FlowResultType.FORM
-    return await hass.config_entries.options.async_configure(
-        res_review["flow_id"], {"candidate": f"device_{dev_uuid}"}
-    )
-
-
-async def _pick_menu(
-    hass: HomeAssistant, res: dict[str, Any], next_step_id: str
-) -> dict[str, Any]:
-    return await hass.config_entries.options.async_configure(
-        res["flow_id"], {"next_step_id": next_step_id}
-    )
 
 
 async def _aligned_move(freezer: Any, grid_s: int) -> None:
@@ -512,22 +507,18 @@ async def _wh_off(hass: HomeAssistant, freezer: Any, grid_s: int) -> None:
 
 async def _rollback_to(
     hass: HomeAssistant, entry: ConfigEntry, dev_uuid: str, version: int
-) -> dict[str, Any]:
-    """Open the device menu, pick Restore and submit the given version."""
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "rollback" in res_dev["menu_options"]
-    res_rb = await _pick_menu(hass, res_dev, "rollback")
-    assert res_rb["type"] is FlowResultType.FORM
-    assert res_rb["step_id"] == "rollback"
-    return await hass.config_entries.options.async_configure(
-        res_rb["flow_id"], {"version": str(version)}
-    )
+) -> None:
+    """Restore the given stored version, guarded by the active version the panel read."""
+    hub = entry.runtime_data
+    expect_v = int(hub.devices.record(dev_uuid)["active_v"])
+    await review_actions.async_rollback_version(hub, dev_uuid, version, expect_v=expect_v)
+    await hass.async_block_till_done()
 
 
 async def test_rollback_reactivates_earlier_version(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -562,8 +553,7 @@ async def test_rollback_reactivates_earlier_version(
     dev_uuid = sub.data["device_uuid"]
     ids = _device_ids(hass, entry, dev_uuid)
     await _run_learning(sup)
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    await _pick_menu(hass, res_dev, "accept_update")
+    await _accept(hass, entry, dev_uuid)
     rec = devices.record(dev_uuid)
     assert [v["v"] for v in rec["versions"]] == [1, 2]
     assert rec["active_v"] == 2
@@ -575,9 +565,7 @@ async def test_rollback_reactivates_earlier_version(
     setup_calls = _count_setups(monkeypatch)
 
     # --- Roll back to v1 through the device menu ---
-    res_done = await _rollback_to(hass, entry, dev_uuid, 1)
-    assert res_done["type"] is FlowResultType.FORM
-    assert res_done["step_id"] == "review"
+    await _rollback_to(hass, entry, dev_uuid, 1)
     rec = devices.record(dev_uuid)
     assert rec["active_v"] == 1
     assert [v["v"] for v in rec["versions"]] == [1, 2]
@@ -587,12 +575,12 @@ async def test_rollback_reactivates_earlier_version(
     assert _device_ids(hass, entry, dev_uuid) == ids
     assert len(setup_calls) == 0
 
-    # The version selector listed every stored version except the active one.
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    res_rb = await _pick_menu(hass, res_dev, "rollback")
-    opts = res_rb["data_schema"].schema["version"].config["options"]
-    assert [o["value"] for o in opts] == ["2"]
-    assert opts[0]["label"].startswith("v2 — proposal, accepted ")
+    # The panel's version choices are every stored version except the active one.
+    ws = await hass_ws_client(hass)
+    detail = await _detail(ws, dev_uuid)
+    choices = [row for row in detail["versions"] if not row["active"]]
+    assert [str(row["v"]) for row in choices] == ["2"]
+    assert choices[0]["source"] == "proposal"
 
     # --- The detector uses the re-activated boxes from the next edge on ---
     _aligned_move(freezer, grid_s)
@@ -630,6 +618,7 @@ async def test_rollback_reactivates_earlier_version(
 async def test_rollback_hidden_with_single_version(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -648,14 +637,18 @@ async def test_rollback_hidden_with_single_version(
     dev_uuid = sub.data["device_uuid"]
     assert len(entry.runtime_data.devices.record(dev_uuid)["versions"]) == 1
 
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert res_dev["type"] is FlowResultType.MENU
-    assert "rollback" not in res_dev["menu_options"]
+    # The panel offers no version to restore, and the backend refuses the active one.
+    detail = await _detail(await hass_ws_client(hass), dev_uuid)
+    choices = [row["v"] for row in detail["versions"] if not row["active"]]
+    assert choices == []
+    with pytest.raises(ValueError):
+        await _rollback_to(hass, entry, dev_uuid, 1)
 
 
 async def test_rollback_keeps_pending_proposal(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -692,8 +685,7 @@ async def test_rollback_keeps_pending_proposal(
 
     # Accept the first proposal -> v2 active; a third run stores a second proposal.
     await _run_learning(sup)
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    await _pick_menu(hass, res_dev, "accept_update")
+    await _accept(hass, entry, dev_uuid)
     assert devices.record(dev_uuid)["active_v"] == 2
 
     await _run_learning(sup)
@@ -713,9 +705,8 @@ async def test_rollback_keeps_pending_proposal(
     assert json.dumps(rec["pending_proposal"], sort_keys=True) == proposal_blob
     assert devices.update_available(dev_uuid) is True
 
-    res_review = await async_open_options_step(hass, entry, "review")
-    opts = res_review["data_schema"].schema["candidate"].config["options"]
-    assert opts[0]["label"] == "Kettle — confirmed device — update available"
+    rows = await _device_rows(await hass_ws_client(hass))
+    assert (rows[0]["name"], rows[0]["update_available"]) == ("Kettle", True)
     state = hass.states.get(
         er.async_get(hass).async_get_entity_id(
             "sensor", "powerguesser", f"{entry.entry_id}_{dev_uuid}_power"
@@ -724,8 +715,7 @@ async def test_rollback_keeps_pending_proposal(
     assert state.attributes["update_available"] is True
 
     # Accept appends the pending proposal as v3 over the rolled-back state.
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    await _pick_menu(hass, res_dev, "accept_update")
+    await _accept(hass, entry, dev_uuid)
     rec = devices.record(dev_uuid)
     assert [v["v"] for v in rec["versions"]] == [1, 2, 3]
     assert rec["active_v"] == 3
@@ -739,6 +729,7 @@ async def test_rollback_keeps_pending_proposal(
 async def test_rename_confirmed_device_from_review_renames_everything(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
@@ -765,16 +756,17 @@ async def test_rename_confirmed_device_from_review_renames_everything(
     )
     assert device_entry is not None
 
-    # Device menu -> Rename -> submit the new name.
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    res_form = await _pick_menu(hass, res_dev, "rename")
-    assert res_form["type"] is FlowResultType.FORM
-    assert res_form["step_id"] == "rename"
-    res_done = await hass.config_entries.options.async_configure(
-        res_form["flow_id"], {"name": "  Water   boiler "}
+    # Rename with the name token the panel read from the device detail.
+    ws = await hass_ws_client(hass)
+    detail = await _detail(ws, dev_uuid)
+    await review_actions.async_rename_device(
+        hass,
+        entry,
+        entry.runtime_data,
+        dev_uuid,
+        "  Water   boiler ",
+        expect=detail["name_expect"],
     )
-    assert res_done["type"] is FlowResultType.FORM
-    assert res_done["step_id"] == "review"
     await hass.async_block_till_done()
 
     # The subentry title and data name are updated.
@@ -797,21 +789,22 @@ async def test_rename_confirmed_device_from_review_renames_everything(
     assert device_entry.name == "Water boiler"
     assert _device_ids(hass, entry, dev_uuid) == ids
 
-    # The review label shows the new name.
-    opts = res_done["data_schema"].schema["candidate"].config["options"]
-    assert opts[0]["label"] == "Water boiler — confirmed device"
+    # The devices list shows the new name.
+    rows = await _device_rows(ws)
+    assert rows[0]["name"] == "Water boiler"
 
 
-async def test_device_menu_never_offers_confirm_or_dismiss(
+async def test_device_detail_offers_update_and_restore_only_when_applicable(
     recorder_mock: Any,
     hass: HomeAssistant,
+    hass_ws_client: Any,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     aioclient_mock: Any,
     inprocess_worker: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The device menu only ever offers Accept update, Discard update, Restore, Runs and Rename."""
+    """The device detail carries a proposal only while one is pending and a version to restore only with two stored versions."""
     entry = await _setup_learning_env(hass, energy_manager, std_prefs, monkeypatch)
     mock_llm(aioclient_mock, "http://llm.test/v1", _kettle_responder("Kettle"))
     sup = entry.runtime_data.learning
@@ -821,12 +814,10 @@ async def test_device_menu_never_offers_confirm_or_dismiss(
     await async_confirm_candidate(hass, entry, sig_kettle, "Kettle")
     sub = next(s for s in entry.get_subentries_of_type("device") if s.title == "Kettle")
     dev_uuid = sub.data["device_uuid"]
+    ws = await hass_ws_client(hass)
 
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert "confirm" not in res_dev["menu_options"]
-    assert "dismiss" not in res_dev["menu_options"]
-    assert "accept_update" not in res_dev["menu_options"]
-    assert "discard_update" not in res_dev["menu_options"]
+    detail = await _detail(ws, dev_uuid)
+    assert detail["proposal"] is None
 
     devices = entry.runtime_data.devices
     await devices.async_set_proposal(
@@ -836,16 +827,15 @@ async def test_device_menu_never_offers_confirm_or_dismiss(
         proposed_at="2026-11-19T00:00:00Z",
         trained_at="2026-11-19T00:00:00Z",
     )
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    # Plan 13-06 (D-03): Discard joins Accept while a proposal is pending.
-    assert "accept_update" in res_dev["menu_options"]
-    assert "discard_update" in res_dev["menu_options"]
+    detail = await _detail(ws, dev_uuid)
+    # Plan 13-06 (D-03): Accept and Discard are both on offer while a proposal is pending.
+    assert detail["proposal"] is not None
 
     await devices.async_accept_proposal(dev_uuid)
-    res_dev = await _open_device_menu(hass, entry, dev_uuid)
-    assert "rollback" in res_dev["menu_options"]
-    assert "accept_update" not in res_dev["menu_options"]
-    assert "discard_update" not in res_dev["menu_options"]
+    detail = await _detail(ws, dev_uuid)
+    choices = [row["v"] for row in detail["versions"] if not row["active"]]
+    assert choices == [1]
+    assert detail["proposal"] is None
 
 
 # --- D-17: the proposal gate (Plan 05-06) ---

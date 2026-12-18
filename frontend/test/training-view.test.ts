@@ -337,23 +337,46 @@ test("blockedReasonKey is the busy sentence only for a held slot, never while of
 test("refusalView maps each code to its sentence, action key and target", () => {
   const noEndpoint = refusalView("no_endpoint", null, "en");
   assert.equal(noEndpoint.text, t("en", "training.refused.no_endpoint"));
-  assert.equal(noEndpoint.actionLabel, "training.action.configure");
-  assert.equal(noEndpoint.target, "ha-configure");
+  // Retargeted to the panel's own LLM card (Plan 22-06, S81): the endpoint is set
+  // up in the card below, so the answer never leaves the panel.
+  assert.equal(noEndpoint.actionLabel, "training.action.llm");
+  assert.equal(noEndpoint.target, "settings-llm");
 
   const noConsent = refusalView("no_consent", null, "en");
   assert.equal(noConsent.text, t("en", "training.refused.no_consent"));
-  assert.equal(noConsent.actionLabel, "training.action.repairs");
-  assert.equal(noConsent.target, "ha-repairs");
+  // Retargeted to the panel's own consent block (Plan 22-08, S81): the grant lives
+  // in the LLM card's consent block below, so the answer never leaves the panel.
+  assert.equal(noConsent.actionLabel, "training.action.consent");
+  assert.equal(noConsent.target, "settings-consent");
 
+  // cap_reached now points at the panel's own limits card (Plan 22-05, A-9, S81):
+  // the settings card below carries the raise-the-limits answer, never Configure.
   const cap = refusalView("cap_reached", null, "en");
   assert.equal(cap.text, t("en", "training.refused.cap_reached"));
-  assert.equal(cap.actionLabel, "training.action.configure");
-  assert.equal(cap.target, "ha-configure");
+  assert.equal(cap.actionLabel, "training.action.budget");
+  assert.equal(cap.target, "settings-budget");
 
   const running = refusalView("already_running", null, "en");
   assert.equal(running.text, t("en", "training.refused.already_running"));
   assert.equal(running.actionLabel, null);
   assert.equal(running.target, null);
+});
+
+test("the changed cap_reached and capped copy point at the limits card, never Configure", () => {
+  const strings = [
+    en["training.refused.cap_reached"],
+    en["training.last.note.capped"],
+    de["training.refused.cap_reached"],
+    de["training.last.note.capped"],
+  ];
+  for (const text of strings) {
+    assert.ok(
+      !/configure|konfiguration/i.test(text),
+      `no Configure mention in: ${text}`,
+    );
+  }
+  assert.equal(en["training.action.budget"], "Open limits");
+  assert.equal(de["training.action.budget"], "Limits öffnen");
 });
 
 test("refusalView picks the insufficient_data plural and prints common.na for a missing count", () => {

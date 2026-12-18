@@ -14,12 +14,17 @@
 //                                          # authenticated download in the real frontend (hash,
 //                                          # headers, same-origin log, expired path); exits 1 on
 //                                          # any FAIL
+//     node frontend/dev/ha/e2e.mjs links   # plan 23-05: the Configure link and the llm_auth
+//                                          # "Learn more" button in the real frontend (L1 to L6);
+//                                          # exits 1 on any FAIL
 //     node frontend/dev/ha/e2e.mjs down    # remove the container and the config dir
 //
 // `stale` runs after `up`: it copies the integration into the git-ignored config
 // dir, restarts the container on the copy, opens the panel in gsd-browser and
 // rebuilds a second bundle hash into the copy while the tab stays open.
 // `reload` runs after `up` the same way, with three bundle hashes.
+// `links` runs after `up` too: it restarts the container on the same copy, once with
+// the bundle file renamed (Configure without a panel) and once with it restored.
 //
 // Safety (T-11-32): the harness refuses every base URL except
 // http://127.0.0.1:8124 and only ever manages the container it named. The `reload`
@@ -28,7 +33,7 @@
 // Assistant MCP tool is used. Node built-ins only: fetch, WebSocket, child_process.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, cpSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync, readFileSync, cpSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -2017,8 +2022,711 @@ async function share() {
 }
 
 // --------------------------------------------------------------------------
+// plan 23-05: the links verb (D-03, D-08, D-09, D-10)
+// --------------------------------------------------------------------------
+// Proves, in the real Home Assistant frontend of the dev container, the two
+// pointers Phase 23 put in place: the link in the Configure text and the
+// "Learn more" button of the llm_auth Repairs notice. Every check prints one
+// `PASS Lx` or `FAIL Lx` line, details go on `INFO` lines, and any FAIL exits 1.
+//
+// The LLM endpoint is a ten-line Python standard-library server that runs INSIDE
+// the container on 127.0.0.1 (nothing listens on the host, no token is spent,
+// T-23-18). Its mode file decides what it answers: `ok` answers the capability
+// probe, `reject` answers 401. Script and mode file live in the git-ignored
+// config dir.
+const FAKE_LLM_PORT = 18080;
+const FAKE_LLM_SCRIPT = resolve(CONFIG_DIR, "pg-fake-llm.py");
+const FAKE_LLM_MODE_FILE = "/config/pg-fake-llm.mode";
+const FAKE_LLM_KEY = "pg-dev-made-up-key";
+const FAKE_LLM_MODEL = "pg-dev-model";
+const FAKE_LLM_SOURCE = [
+  "import http.server, json",
+  `MODE_FILE = ${JSON.stringify(FAKE_LLM_MODE_FILE)}`,
+  "class Handler(http.server.BaseHTTPRequestHandler):",
+  "    def do_POST(self):",
+  "        size = int(self.headers.get('content-length') or 0)",
+  "        body = self.rfile.read(size)",
+  "        try:",
+  "            mode = open(MODE_FILE).read().strip()",
+  "        except OSError:",
+  "            mode = 'reject'",
+  "        if mode == 'ok':",
+  "            model = json.loads(body or b'{}').get('model', 'pg-dev-model')",
+  "            reply = {'model': model, 'choices': [{'message': {'role': 'assistant', 'content': json.dumps({'ok': True, 'word': 'pong', 'n': 7})}}]}",
+  "            code = 200",
+  "        else:",
+  "            reply = {'error': {'message': 'invalid api key'}}",
+  "            code = 401",
+  "        data = json.dumps(reply).encode()",
+  "        self.send_response(code)",
+  "        self.send_header('Content-Type', 'application/json')",
+  "        self.send_header('Content-Length', str(len(data)))",
+  "        self.end_headers()",
+  "        self.wfile.write(data)",
+  "    def log_message(self, *args):",
+  "        pass",
+  `http.server.ThreadingHTTPServer(('127.0.0.1', ${FAKE_LLM_PORT}), Handler).serve_forever()`,
+  "",
+].join("\n");
+
+/** Start the fake endpoint inside the container (`docker exec -d`). */
+function startFakeLlm() {
+  writeFileSync(FAKE_LLM_SCRIPT, FAKE_LLM_SOURCE);
+  const res = docker(["exec", "-d", CONTAINER, "python3", "/config/pg-fake-llm.py"]);
+  if (res.status !== 0) {
+    throw new Error(`could not start the fake LLM endpoint: ${res.stderr || res.stdout}`);
+  }
+}
+
+/** Set what the fake endpoint answers: `ok` or `reject`. */
+function setFakeLlmMode(mode) {
+  const res = docker(["exec", CONTAINER, "sh", "-c", `echo ${mode} > ${FAKE_LLM_MODE_FILE}`]);
+  if (res.status !== 0) {
+    throw new Error(`could not set the fake LLM mode: ${res.stderr || res.stdout}`);
+  }
+}
+
+/** The status the fake endpoint answers to one POST, read from inside the container. */
+async function fakeLlmStatus() {
+  const py =
+    "import urllib.request, urllib.error\n" +
+    `req = urllib.request.Request('http://127.0.0.1:${FAKE_LLM_PORT}/v1/chat/completions', data=b'{}', method='POST')\n` +
+    "try:\n    print(urllib.request.urlopen(req, timeout=5).status)\n" +
+    "except urllib.error.HTTPError as err:\n    print(err.code)\n" +
+    "except Exception as err:\n    print('down ' + type(err).__name__)\n";
+  const res = spawnSync("docker", ["exec", CONTAINER, "python3", "-c", py], { encoding: "utf8" });
+  return (res.stdout || "").trim();
+}
+
+async function waitFakeLlm(timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = "";
+  while (Date.now() < deadline) {
+    last = await fakeLlmStatus();
+    if (last === "200" || last === "401") {
+      return last;
+    }
+    await sleep(500);
+  }
+  throw new Error(`the fake LLM endpoint does not answer inside the container (${last})`);
+}
+
+/** Poll one websocket command until `predicate(result)` holds. */
+async function pollCmd(sock, msg, predicate, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    const r = await cmd(sock, msg);
+    last = r;
+    if (r.success && predicate(r.result)) {
+      return r.result;
+    }
+    await sleep(1500);
+  }
+  throw new Error(`timeout waiting for ${label} (${JSON.stringify(last).slice(0, 300)})`);
+}
+
+async function llmIssue(sock) {
+  const r = await cmd(sock, { type: "repairs/list_issues" });
+  if (!r.success) {
+    throw new Error(`repairs/list_issues failed: ${JSON.stringify(r)}`);
+  }
+  return r.result.issues.find((i) => i.domain === "powerguesser" && i.issue_id === "llm_auth") ?? null;
+}
+
+/** Save and test the endpoint through the panel's own command; wait for the job. */
+async function saveEndpoint(sock) {
+  const state = (await cmd(sock, { type: "powerguesser/settings/llm/state" })).result.state;
+  const saved = await cmd(sock, {
+    type: "powerguesser/settings/llm/save",
+    base_url: `http://127.0.0.1:${FAKE_LLM_PORT}/v1`,
+    model: FAKE_LLM_MODEL,
+    token: FAKE_LLM_KEY,
+    clear_key: false,
+    expect: state.expect,
+  });
+  if (!saved.success || saved.result?.ok === false) {
+    throw new Error(`settings/llm/save refused: ${JSON.stringify(saved).slice(0, 300)}`);
+  }
+  const done = await pollCmd(
+    sock,
+    { type: "powerguesser/settings/llm/state" },
+    (res) => res.state.job.status === "ok" || res.state.job.status === "failed",
+    60000,
+    "the endpoint test to finish",
+  );
+  if (done.state.job.status !== "ok") {
+    throw new Error(`the endpoint test failed: ${JSON.stringify(done.state.job)}`);
+  }
+  return done.state;
+}
+
+/** Grant consent for exactly the saved endpoint, as the panel does. */
+async function grantConsent(sock, llmState) {
+  if (llmState.consent.state === "granted") {
+    return;
+  }
+  const r = await cmd(sock, {
+    type: "powerguesser/settings/consent/grant",
+    endpoint: llmState.consent.endpoint,
+    names: llmState.consent.names === true,
+  });
+  if (!r.success || r.result?.state?.consent?.state !== "granted") {
+    throw new Error(`consent grant did not take: ${JSON.stringify(r).slice(0, 300)}`);
+  }
+}
+
+/** Make the llm_auth issue the way a user meets it: a working endpoint saved and
+ *  consented, then the endpoint starts answering 401 and a learning run fails. */
+async function raiseLlmAuth(sock) {
+  startFakeLlm();
+  await waitFakeLlm();
+  setFakeLlmMode("ok");
+  const llm = await saveEndpoint(sock);
+  await grantConsent(sock, llm);
+  setFakeLlmMode("reject");
+  const started = await cmd(sock, { type: "powerguesser/learning/start" });
+  if (!started.success || started.result?.ok !== true) {
+    throw new Error(`learning/start was refused: ${JSON.stringify(started).slice(0, 300)}`);
+  }
+  console.log("INFO links: a learning run was started against the endpoint that now answers 401");
+  const deadline = Date.now() + 600000;
+  let issue = null;
+  while (Date.now() < deadline) {
+    issue = await llmIssue(sock);
+    if (issue) {
+      return issue;
+    }
+    await sleep(3000);
+  }
+  throw new Error("the llm_auth issue did not appear within 10 minutes");
+}
+
+// Browser-side helpers, prepended to every expression that needs them. Home
+// Assistant's frontend is shadow-DOM all the way down, so every lookup is a deep
+// walk of the open shadow roots (as PANEL_STATE_EXPR does).
+const DEEP_JS = `
+function deepFind(root, test) {
+  var nodes = root.querySelectorAll('*');
+  var i = 0;
+  while (i !== nodes.length) {
+    var el = nodes[i];
+    if (test(el)) { return el; }
+    if (el.shadowRoot) {
+      var hit = deepFind(el.shadowRoot, test);
+      if (hit) { return hit; }
+    }
+    i = i + 1;
+  }
+  return null;
+}
+function deepAll(root, test, acc) {
+  var nodes = root.querySelectorAll('*');
+  var i = 0;
+  while (i !== nodes.length) {
+    var el = nodes[i];
+    if (test(el)) { acc.push(el); }
+    if (el.shadowRoot) { deepAll(el.shadowRoot, test, acc); }
+    i = i + 1;
+  }
+  return acc;
+}
+function deepActive() {
+  var a = document.activeElement;
+  while (a && a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; }
+  return a;
+}
+function describe(el) {
+  if (!el) { return null; }
+  var r = el.getBoundingClientRect();
+  return { tag: el.tagName.toLowerCase(), id: el.id || null, text: (el.textContent || '').trim().slice(0, 80),
+    top: r.top, left: r.left, bottom: r.bottom, right: r.right };
+}
+`;
+
+/** Run `body` (the text of a function body that returns a JSON-able value) in the
+ *  tab with the deep helpers in scope. */
+function inTab(body) {
+  return browserEval(`(function () { ${DEEP_JS} ${body} })()`);
+}
+
+/** Poll an in-tab body until it returns something `predicate` accepts. */
+async function pollTab(body, predicate, timeoutMs, everyMs = 500) {
+  const deadline = Date.now() + timeoutMs;
+  let last = { error: "no read yet" };
+  for (;;) {
+    try {
+      last = await inTab(body);
+      if (predicate(last)) {
+        return { ok: true, state: last };
+      }
+    } catch (err) {
+      last = { error: String(err.message || err) };
+    }
+    if (Date.now() >= deadline) {
+      return { ok: false, state: last };
+    }
+    await sleep(everyMs);
+  }
+}
+
+/** Open a URL in the tab and wait for the document to be a logged-in Home Assistant. */
+async function openUrl(path) {
+  await runBrowser(["navigate", `${BASE}${path}`, "--json"]);
+}
+
+/** The first text of Configure, and the one for a missing panel (strings.json). */
+function configureTexts() {
+  const strings = JSON.parse(
+    readFileSync(resolve(REPO, "custom_components/powerguesser/strings.json"), "utf8"),
+  );
+  return strings.options.abort;
+}
+
+const OPEN_CONFIGURE_BODY = `
+  window.__pgLinksMarker = 'tab-1';
+  var gear = deepFind(document.documentElement, function (el) {
+    return el.tagName === 'HA-ICON-BUTTON' && el.label === 'Configure';
+  });
+  if (!gear) { return { clicked: false }; }
+  gear.click();
+  return { clicked: true };`;
+
+const READ_CONFIGURE_BODY = `
+  var md = deepFind(document.documentElement, function (el) {
+    return el.tagName === 'HA-MARKDOWN-ELEMENT' && (el.shadowRoot ? el.shadowRoot.textContent : el.textContent || '').indexOf('PowerGuesser') !== -1;
+  });
+  if (!md) { return { found: false }; }
+  var root = md.shadowRoot || md;
+  var anchors = [];
+  var list = root.querySelectorAll('a');
+  var i = 0;
+  while (i !== list.length) {
+    anchors.push({ href: list[i].getAttribute('href'), text: (list[i].textContent || '').trim(),
+      target: list[i].getAttribute('target'), rel: list[i].getAttribute('rel') });
+    i = i + 1;
+  }
+  var paragraphs = [];
+  var ps = root.querySelectorAll('p, li');
+  var j = 0;
+  while (j !== ps.length) { paragraphs.push((ps[j].textContent || '').trim()); j = j + 1; }
+  return { found: true, text: (root.textContent || '').trim(), paragraphs: paragraphs, anchors: anchors };`;
+
+const CLICK_PANEL_LINK_BODY = `
+  var md = deepFind(document.documentElement, function (el) {
+    return el.tagName === 'HA-MARKDOWN-ELEMENT' && (el.shadowRoot ? el.shadowRoot.textContent : el.textContent || '').indexOf('PowerGuesser') !== -1;
+  });
+  var root = md ? (md.shadowRoot || md) : null;
+  var a = root ? root.querySelector('a') : null;
+  if (!a) { return { clicked: false }; }
+  a.click();
+  return { clicked: true };`;
+
+const LOCATION_BODY = `
+  return { path: location.pathname, marker: window.__pgLinksMarker === undefined ? null : window.__pgLinksMarker };`;
+
+/** L1 and L6 read the Configure dialog the same way: open the integration page,
+ *  press the gear, read the text. Returns what the dialog showed. */
+async function readConfigureDialog() {
+  await openUrl("/config/integrations/integration/powerguesser");
+  const gearReady = await pollTab(
+    `return { gear: !!deepFind(document.documentElement, function (el) { return el.tagName === 'HA-ICON-BUTTON' && el.label === 'Configure'; }) };`,
+    (s) => s.gear === true,
+    60000,
+  );
+  if (!gearReady.ok) {
+    throw new Error("harness: the Configure gear never appeared on the integration page");
+  }
+  const clicked = await inTab(OPEN_CONFIGURE_BODY);
+  if (!clicked.clicked) {
+    throw new Error("harness: the Configure gear was not found to click");
+  }
+  const shown = await pollTab(READ_CONFIGURE_BODY, (s) => s.found === true, 30000);
+  return shown.state;
+}
+
+// ---- Repairs and panel reads (L2 to L5) ----------------------------------------
+const OPEN_REPAIR_ROW_BODY = `
+  var rows = deepAll(document.documentElement, function (el) {
+    return el.tagName === 'HA-LIST-ITEM-BUTTON' && (el.textContent || '').indexOf('cannot sign in to the LLM endpoint') !== -1;
+  }, []);
+  if (!rows.length) { return { clicked: false }; }
+  rows[0].click();
+  return { clicked: true };`;
+
+const READ_REPAIR_DIALOG_BODY = `
+  var dialogs = deepAll(document.documentElement, function (el) { return el.tagName === 'DIALOG-REPAIRS-ISSUE'; }, []);
+  var i = 0;
+  while (i !== dialogs.length) {
+    var root = dialogs[i].shadowRoot;
+    var box = root ? root.querySelector('ha-dialog') : null;
+    if (box && box.open === true) {
+      var md = deepFind(root, function (el) { return el.tagName === 'HA-MARKDOWN-ELEMENT'; });
+      var buttons = deepAll(root, function (el) { return el.tagName === 'HA-BUTTON'; }, []).map(function (b) {
+        return { text: (b.textContent || '').trim(), href: b.getAttribute('href') };
+      }).filter(function (b) { return b.text !== ''; });
+      return { open: true, text: md ? ((md.shadowRoot ? md.shadowRoot.textContent : md.textContent) || '').trim() : '', buttons: buttons };
+    }
+    i = i + 1;
+  }
+  return { open: false };`;
+
+const CLICK_LEARN_MORE_BODY = `
+  window.__pgLinksMarker = 'repairs-tab';
+  var dialogs = deepAll(document.documentElement, function (el) { return el.tagName === 'DIALOG-REPAIRS-ISSUE'; }, []);
+  var i = 0;
+  while (i !== dialogs.length) {
+    var root = dialogs[i].shadowRoot;
+    var box = root ? root.querySelector('ha-dialog') : null;
+    if (box && box.open === true) {
+      var button = deepFind(root, function (el) { return el.tagName === 'HA-BUTTON' && (el.textContent || '').indexOf('Learn more') !== -1; });
+      if (!button) { return { clicked: false }; }
+      button.click();
+      return { clicked: true };
+    }
+    i = i + 1;
+  }
+  return { clicked: false };`;
+
+/** What the panel shows: location, the selected tab, the route value HA handed
+ *  over, the deep active element and whether its box lies inside the viewport. */
+const READ_PANEL_BODY = `
+  var panels = deepAll(document.documentElement, function (el) { return el.tagName === 'POWERGUESSER-PANEL'; }, []);
+  var tabs = deepAll(document.documentElement, function (el) {
+    return el.tagName === 'BUTTON' && el.id && el.id.indexOf('tab-') === 0 && el.getAttribute('aria-selected') === 'true';
+  }, []);
+  var active = deepActive();
+  var box = active && active.tagName !== 'BODY' ? describe(active) : null;
+  var route = null;
+  if (panels.length) {
+    window.__pgLinksElements = window.__pgLinksElements || [];
+    if (window.__pgLinksElements.indexOf(panels[0]) === -1) { window.__pgLinksElements.push(panels[0]); }
+  }
+  if (panels.length) { try { route = JSON.parse(JSON.stringify(panels[0].route)); } catch (e) { route = 'unreadable'; } }
+  return {
+    path: location.pathname,
+    marker: window.__pgLinksMarker === undefined ? null : window.__pgLinksMarker,
+    panels: panels.length,
+    element: panels.length ? window.__pgLinksElements.indexOf(panels[0]) + 1 : null,
+    route: route,
+    selected: tabs.map(function (t) { return t.id; }),
+    active: box,
+    inView: box ? (box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight && box.right <= innerWidth) : false,
+    viewport: { w: innerWidth, h: innerHeight }
+  };`;
+
+const CLICK_TAB_BODY = (id) => `
+  var tab = deepFind(document.documentElement, function (el) { return el.tagName === 'BUTTON' && el.id === ${JSON.stringify(id)}; });
+  if (!tab) { return { clicked: false }; }
+  tab.click();
+  return { clicked: true };`;
+
+const PRESS_SAVE_AND_TEST_BODY = `
+  var button = deepFind(document.documentElement, function (el) {
+    return el.tagName === 'BUTTON' && (el.textContent || '').trim() === 'Save and test';
+  });
+  if (!button) { return { clicked: false }; }
+  var disabled = button.disabled === true;
+  button.click();
+  return { clicked: true, disabled: disabled };`;
+
+/** Navigate inside Home Assistant the way its own `navigate()` does. */
+const SPA_NAVIGATE_BODY = (path) => `
+  window.history.pushState(null, '', ${JSON.stringify(path)});
+  window.dispatchEvent(new CustomEvent('location-changed', { detail: { replace: false } }));
+  return { path: location.pathname };`;
+
+/** Open the llm_auth issue on the Repairs page the tab is on; returns the dialog read. */
+async function openRepairDialog() {
+  const row = await pollTab(
+    `return { found: !!deepFind(document.documentElement, function (el) { return el.tagName === 'HA-LIST-ITEM-BUTTON' && (el.textContent || '').indexOf('cannot sign in to the LLM endpoint') !== -1; }) };`,
+    (s) => s.found === true,
+    60000,
+  );
+  if (!row.ok) {
+    throw new Error("harness: the llm_auth row never appeared on the Repairs page");
+  }
+  await inTab(OPEN_REPAIR_ROW_BODY);
+  const dialog = await pollTab(READ_REPAIR_DIALOG_BODY, (s) => s.open === true && s.buttons.length >= 1, 30000);
+  return dialog.state;
+}
+
+const LANDED_LLM = (s) =>
+  s.path === "/powerguesser/training/llm" &&
+  s.panels === 1 &&
+  s.selected.length === 1 &&
+  s.selected[0] === "tab-training" &&
+  s.active !== null &&
+  s.active.id === "settings-llm-base_url";
+
+/** Click "Learn more" in the open dialog and read the panel after it settled. */
+async function clickLearnMoreAndRead() {
+  const clicked = await inTab(CLICK_LEARN_MORE_BODY);
+  if (!clicked.clicked) {
+    return { clicked: false, first: null, settled: null };
+  }
+  const first = await pollTab(READ_PANEL_BODY, LANDED_LLM, 30000);
+  await sleep(3000);
+  const settled = await inTab(READ_PANEL_BODY);
+  return { clicked: true, first: first.state, settled };
+}
+
+/** A cold load of one URL in a fresh document, read once settled. */
+async function coldLoad(path, ready) {
+  await openUrl(path);
+  const first = await pollTab(READ_PANEL_BODY, (s) => s.panels === 1 && s.selected.length === 1 && ready(s), 60000);
+  await sleep(3000);
+  const settled = await inTab(READ_PANEL_BODY);
+  return { first: first.state, settled };
+}
+
+/** The container restarted on the (possibly changed) copy; waits until loaded. */
+async function restartOnCopy(token) {
+  stopContainer();
+  removeContainer();
+  startContainer(STALE_INTEGRATION_DIR);
+  if (!(await waitRestarted(token))) {
+    throw new Error("the PowerGuesser entry did not load on the copy");
+  }
+}
+
+/** The body of `links`; returns the number of FAIL lines. */
+async function runLinks(token) {
+  const t0 = Date.now();
+  let fails = 0;
+  const check = (id, ok, text) => {
+    if (!ok) {
+      fails += 1;
+    }
+    console.log(`${ok ? "PASS" : "FAIL"} ${id} ${text}`);
+  };
+  const info = (text) => console.log(`INFO ${text}`);
+  const texts = configureTexts();
+
+  // ---- the browser logs in with the throwaway token ---------------------------
+  await runBrowser(["navigate", `${BASE}/`, "--json"]);
+  await browserEval(hassTokensExpr(token));
+
+  // ---- L1 Configure, first text and its link ----------------------------------
+  {
+    const dialog = await readConfigureDialog();
+    const anchor = (dialog.anchors ?? [])[0];
+    const text = String(dialog.text ?? "");
+    const textOk =
+      text.includes("settings are in its own panel") &&
+      text.includes("open PowerGuesser in the sidebar") &&
+      text.includes("This screen changes nothing.");
+    info(`L1 dialog text: ${JSON.stringify(text)}`);
+    info(`L1 anchors: ${JSON.stringify(dialog.anchors)}`);
+    let landed = { path: null, marker: null };
+    if (anchor) {
+      await inTab(CLICK_PANEL_LINK_BODY);
+      landed = (await pollTab(LOCATION_BODY, (s) => s.path === "/powerguesser", 30000)).state;
+    }
+    info(
+      landed.marker === "tab-1"
+        ? "L1 the link navigated inside Home Assistant (the window marker survived)"
+        : "L1 the link made a full page load (the window marker is gone)",
+    );
+    check(
+      "L1",
+      textOk && !!anchor && anchor.href === "/powerguesser" && anchor.target === null && landed.path === "/powerguesser",
+      `Configure shows the first text; its link is an anchor to ${anchor ? anchor.href : "none"} and a click ends on ${landed.path}`,
+    );
+  }
+
+  // ---- the llm_auth issue, made the way a user meets it -----------------------
+  const sock = await connectAuthed(token, 60000);
+  let issue;
+  try {
+    issue = await raiseLlmAuth(sock);
+  } finally {
+    sock.close();
+  }
+  info(`llm_auth issue: ${JSON.stringify(issue)}`);
+
+  // ---- L2 Repairs: the notice, the button, the landing -------------------------
+  {
+    await openUrl("/config/repairs");
+    const dialog = await openRepairDialog();
+    const learn = (dialog.buttons ?? []).find((b) => b.text === "Learn more");
+    info(`L2 dialog buttons: ${JSON.stringify(dialog.buttons)}`);
+    info(`L2 dialog text: ${JSON.stringify(dialog.text)}`);
+    const wordsOk =
+      String(dialog.text ?? "").includes("Training tab") && String(dialog.text ?? "").includes("LLM endpoint card");
+    const landed = await clickLearnMoreAndRead();
+    info(`L2 panel route value: ${JSON.stringify(landed.settled?.route)}`);
+    info(`L2 after 3 s: ${JSON.stringify(landed.settled)}`);
+    info(
+      landed.settled?.marker === "repairs-tab"
+        ? "L2 the button navigated inside Home Assistant (the window marker survived)"
+        : "L2 the button made a full page load (the window marker is gone)",
+    );
+    check(
+      "L2",
+      issue.is_fixable === false &&
+        issue.learn_more_url === "homeassistant://powerguesser/training/llm" &&
+        wordsOk &&
+        !!learn &&
+        learn.href === "/powerguesser/training/llm" &&
+        landed.clicked &&
+        landed.first !== null &&
+        LANDED_LLM(landed.settled) &&
+        landed.settled.inView === true,
+      `the notice is not fixable, names the Training tab and the LLM endpoint card, "Learn more" ends on ${landed.settled?.path} with ${(landed.settled?.selected ?? []).join(",")} selected, focus on ${landed.settled?.active?.id} and its box ${landed.settled?.inView ? "inside" : "outside"} the viewport`,
+    );
+
+    // ---- L3 a tab chosen by hand stays; the same link works again ---------------
+    const chosen = await inTab(CLICK_TAB_BODY("tab-devices"));
+    // Ten seconds of real state updates: Home Assistant hands the panel a new hass
+    // object on each one, which is what could pull a hand-chosen tab back.
+    let updates = 0;
+    for (let i = 0; i < 5; i += 1) {
+      const res = await fetchT(`${BASE}/api/states/sensor.pg_links_tick`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ state: String(i) }),
+      });
+      updates += res.ok ? 1 : 0;
+      await sleep(2000);
+    }
+    info(`L3 ${updates} state updates were pushed while the tab stayed on Devices`);
+    const afterWait = await inTab(READ_PANEL_BODY);
+    info(`L3 after choosing Devices and waiting 10 s: ${JSON.stringify(afterWait)}`);
+    const staysOk =
+      chosen.clicked &&
+      updates === 5 &&
+      afterWait.selected.length === 1 &&
+      afterWait.selected[0] === "tab-devices" &&
+      afterWait.path === "/powerguesser/training/llm";
+    await inTab(SPA_NAVIGATE_BODY("/config/repairs"));
+    const dialog2 = await openRepairDialog();
+    info(`L3 second dialog buttons: ${JSON.stringify(dialog2.buttons)}`);
+    const again = await clickLearnMoreAndRead();
+    info(`L3 after the second click: ${JSON.stringify(again.settled)}`);
+    check(
+      "L3",
+      staysOk && again.clicked && again.first !== null && LANDED_LLM(again.settled) && again.settled.inView === true,
+      `the hand-chosen Devices tab stayed for 10 s with the URL unchanged, and the same link ends on ${again.settled?.path} with ${(again.settled?.selected ?? []).join(",")} selected and focus on ${again.settled?.active?.id}`,
+    );
+  }
+
+  // ---- L4 cold loads, each a fresh document ------------------------------------
+  {
+    const llm = await coldLoad("/powerguesser/training/llm", (s) => LANDED_LLM(s));
+    info(`L4 llm: ${JSON.stringify(llm.settled)}`);
+    const budget = await coldLoad(
+      "/powerguesser/training/budget",
+      (s) => s.selected[0] === "tab-training" && String(s.active?.text ?? "").includes("Token and cost limits"),
+    );
+    info(`L4 budget: ${JSON.stringify(budget.settled)}`);
+    const nonsense = await coldLoad("/powerguesser/training/nonsense", (s) => s.selected[0] === "tab-review");
+    info(`L4 nonsense: ${JSON.stringify(nonsense.settled)}`);
+    const bare = await coldLoad("/powerguesser", (s) => s.selected[0] === "tab-review");
+    info(`L4 bare: ${JSON.stringify(bare.settled)}`);
+    const fresh = [llm, budget, nonsense, bare].every((r) => r.settled.marker === null);
+    check(
+      "L4",
+      fresh &&
+        LANDED_LLM(llm.settled) &&
+        llm.settled.inView === true &&
+        budget.settled.selected[0] === "tab-training" &&
+        String(budget.settled.active?.text ?? "").includes("Token and cost limits") &&
+        budget.settled.inView === true &&
+        nonsense.settled.selected[0] === "tab-review" &&
+        bare.settled.selected[0] === "tab-review",
+      `cold loads in fresh documents: /training/llm focuses ${llm.settled.active?.id}, /training/budget focuses "${budget.settled.active?.text}", an unknown sub-path shows ${nonsense.settled.selected.join(",")}, the bare URL shows ${bare.settled.selected.join(",")}`,
+    );
+  }
+
+  // ---- L5 a successful Save and test clears the notice -------------------------
+  {
+    setFakeLlmMode("ok");
+    const state = await coldLoad("/powerguesser/training/llm", (s) => LANDED_LLM(s));
+    const before = await (async () => {
+      const s = await connectAuthed(token, 60000);
+      try {
+        return await llmIssue(s);
+      } finally {
+        s.close();
+      }
+    })();
+    const pressed = await inTab(PRESS_SAVE_AND_TEST_BODY);
+    info(`L5 pressed ${JSON.stringify(pressed)} on ${state.settled.path}`);
+    const s2 = await connectAuthed(token, 60000);
+    let gone = false;
+    try {
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        if ((await llmIssue(s2)) === null) {
+          gone = true;
+          break;
+        }
+        await sleep(1500);
+      }
+    } finally {
+      s2.close();
+    }
+    check(
+      "L5",
+      before !== null && pressed.clicked && pressed.disabled === false && gone,
+      `with the endpoint answering again, Save and test in the card ${gone ? "removed" : "did not remove"} llm_auth from repairs/list_issues (was present: ${before !== null})`,
+    );
+  }
+
+  // ---- L6 Configure without the panel -------------------------------------------
+  {
+    console.log("links: copying the integration with the bundle renamed");
+    rmSync(STALE_COPY_DIR, { recursive: true, force: true });
+    mkdirSync(STALE_COPY_DIR, { recursive: true });
+    cpSync(resolve(REPO, "custom_components/powerguesser"), STALE_INTEGRATION_DIR, { recursive: true });
+    const aside = `${STALE_BUNDLE}.renamed`;
+    renameSync(STALE_BUNDLE, aside);
+    await restartOnCopy(token);
+    const missing = await readConfigureDialog();
+    info(`L6 bundle renamed, dialog text: ${JSON.stringify(missing.text)}`);
+    const missingText = String(missing.text ?? "");
+    const secondOk =
+      missingText.includes("the panel is not available right now") &&
+      missingText.includes("powerguesser.learn") &&
+      missingText.includes("powerguesser.backfill_device") &&
+      (missing.anchors ?? []).length === 0;
+
+    renameSync(aside, STALE_BUNDLE);
+    await restartOnCopy(token);
+    const back = await readConfigureDialog();
+    info(`L6 bundle restored, dialog text: ${JSON.stringify(back.text)}`);
+    const backText = String(back.text ?? "");
+    const firstOk =
+      backText.includes("open PowerGuesser in the sidebar") && (back.anchors ?? []).some((a) => a.href === "/powerguesser");
+    check(
+      "L6",
+      secondOk && firstOk && texts.panel_available.length > 0 && texts.panel_unavailable.length > 0,
+      `with the bundle renamed and the integration restarted Configure shows the second text (both actions named, no link); with the name restored the first text and its link are back`,
+    );
+  }
+
+  console.log(`links: wall time ${Math.round((Date.now() - t0) / 1000)} s`);
+  return fails;
+}
+
+async function links() {
+  assertBaseUrl();
+  const token = readFileSync(TOKEN_FILE, "utf8").trim();
+  let failed = 1;
+  try {
+    failed = await runLinks(token);
+  } finally {
+    await closeBrowserSession();
+  }
+  if (failed) {
+    process.exit(1);
+  }
+}
+
+// --------------------------------------------------------------------------
 const verb = process.argv[2];
-const verbs = { up, check, down, stale, reload, share };
+const verbs = { up, check, down, stale, reload, share, links };
 if (!(verb in verbs)) {
   console.error(`usage: node frontend/dev/ha/e2e.mjs <${Object.keys(verbs).join("|")}>`);
   process.exit(2);
