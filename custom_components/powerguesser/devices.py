@@ -34,6 +34,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.storage import Store
 import homeassistant.util.dt as dt_util
 
+from . import settings
 from .const import (
     CANDIDATE_DECORATION_KEYS,
     DEVICES_STORE_KEY,
@@ -58,7 +59,6 @@ from .engine.detect.stats import TickTimer
 from .engine.detect.stream import GridResampler
 from .engine.intervals import EVENT_TYPE_MIN_S, EventType, gate
 from .engine.learning.artefact import SignatureArtefact, detection_differs, fingerprint_of
-from .engine.learning.episodes import MIN_EDGE_W
 from .engine.learning.prompts import CATEGORIES
 from .engine.model import Problem, Severity, Snapshot
 from .engine.validation.classes import derive_class
@@ -473,7 +473,10 @@ class DeviceRuntime:
                 thresholds.append(float(extraction.get("edge_threshold_w") or 0.0))
             except (TypeError, ValueError):
                 pass
-        threshold = max(MIN_EDGE_W, min(thresholds)) if thresholds else MIN_EDGE_W
+        threshold = max(
+            settings.min_edge_w(self.hub.entry),
+            min(thresholds) if thresholds else settings.min_edge_w(self.hub.entry),
+        )
         return models, mismatched, errors, threshold
 
     def detector_inputs(self) -> dict[str, Any]:
