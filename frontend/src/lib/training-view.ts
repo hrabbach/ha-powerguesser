@@ -336,6 +336,12 @@ export function refusalView(
           : tn(lang, "training.refused.insufficient_data", days);
       return { text, actionLabel: null, target: null };
     }
+    case "interval_assumed":
+      return {
+        text: t(lang, "training.refused.interval_assumed"),
+        actionLabel: null,
+        target: null,
+      };
     case "already_running":
       return {
         text: t(lang, "training.refused.already_running"),

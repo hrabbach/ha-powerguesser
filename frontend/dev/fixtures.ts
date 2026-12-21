@@ -5362,6 +5362,7 @@ function trainingScenarios(): Scenario[] {
       ["refuse-insufficient-5", "insufficient_data", 5, null],
       ["refuse-already-running", "already_running", undefined, "training.refused.already_running"],
       ["refuse-cap", "cap_reached", undefined, "training.refused.cap_reached"],
+      ["refuse-interval-assumed", "interval_assumed", undefined, "training.refused.interval_assumed"],
       ["refuse-unknown", "mystery", undefined, null],
       ["refuse-xss", XSS_NAME, undefined, null],
     ] as [string, string, number | undefined, StringKey | null][]

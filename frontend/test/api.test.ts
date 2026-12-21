@@ -849,13 +849,14 @@ test("the learning wrappers send exactly {type} (D-12: Start carries no consent)
   }
 });
 
-test("KNOWN_LEARN_REFUSAL_CODES is the closed six-code set (D-10)", () => {
+test("KNOWN_LEARN_REFUSAL_CODES is the closed seven-code set (D-10)", () => {
   // A Python test (tests/ha/test_learning_panel_api.py) pins this array to
   // panel_api.LEARN_CODES, so server and panel cannot drift.
   assert.deepEqual([...shareApi.KNOWN_LEARN_REFUSAL_CODES], [
     "no_endpoint",
     "no_consent",
     "insufficient_data",
+    "interval_assumed",
     "already_running",
     "cap_reached",
     "invalid_request",

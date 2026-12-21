@@ -1260,6 +1260,8 @@ export const de: Record<StringKey, string> = {
     "Ein anderer Auftrag läuft, daher wurde nichts gestartet. Erneut versuchen, wenn er beendet ist.",
   "training.refused.cap_reached":
     "Das monatliche Token- oder Kostenlimit ist bereits erreicht, daher wurde nichts gestartet. Die Limits werden zum Monatsbeginn zurückgesetzt oder lassen sich in der Karte „Token- und Kostenlimits“ weiter unten erhöhen.",
+  "training.refused.interval_assumed":
+    "Das Messintervall der Zähler ist noch nicht bestimmt, daher wurde nichts gestartet. Das dauert nach der Einrichtung normalerweise einige Minuten; ändert es sich nicht, den Sensor „Effective sample interval“ prüfen.",
   "training.refused.unknown":
     "Der Lauf konnte nicht gestartet werden ({code}). Es wurde nichts geändert.",
   "training.action.llm": "LLM-Einstellungen öffnen",

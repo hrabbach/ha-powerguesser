@@ -29,6 +29,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import warnings
 
 import pytest
 import yaml
@@ -267,17 +268,23 @@ def collected_ids(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
 
 
 def test_the_committed_durations_cover_the_collected_suite(collected_ids: list[str]) -> None:
-    """The 95 % bar of plan 25-06 Task 3: the file was measured on today's suite, not an older one."""
+    """The 95 % bar of plan 25-06 Task 3: the file was measured on today's suite, not an older one.
+
+    A warning, not a failure (owner, 2026-12-21): a stale durations file only unbalances the
+    shards, it never makes a test wrong, so it must not fail a pytest shard.
+    """
     data = _committed()
     missing = [name for name in collected_ids if name not in data]
     share = (len(collected_ids) - len(missing)) / len(collected_ids)
 
-    assert share >= _MIN_COVERAGE, (
-        f"ci/.test_durations covers {share:.1%} of the {len(collected_ids)} collected tests "
-        f"(bar: {_MIN_COVERAGE:.0%}; {len(missing)} missing, e.g. {missing[:5]}). "
-        "Regenerate it: run the branch's pytest shards, then "
-        "`python3 ci/merge_durations.py --expect 6` in the manual pytest-durations job."
-    )
+    if share < _MIN_COVERAGE:
+        warnings.warn(
+            f"ci/.test_durations covers {share:.1%} of the {len(collected_ids)} collected tests "
+            f"(bar: {_MIN_COVERAGE:.0%}; {len(missing)} missing, e.g. {missing[:5]}). "
+            "Regenerate it: run the branch's pytest shards, then "
+            "`python3 ci/merge_durations.py --expect 6` in the manual pytest-durations job.",
+            stacklevel=1,
+        )
 
 
 def test_the_committed_durations_balance_the_six_shards(collected_ids: list[str]) -> None:

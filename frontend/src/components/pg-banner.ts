@@ -62,8 +62,15 @@ export class PgBanner extends LitElement {
         color: var(--pg-danger);
       }
 
+      /* With a bare "1 1 auto" a text wider than the rest of the row became its own
+         flex line and left the icon alone above it. The max-width caps the text's
+         wrap size at the row minus the icon and one gap (20 + 8 px), so a long text
+         wraps inside the row beside the icon; a short text and the action button
+         wrap exactly as before (the button still drops below when it does not fit). */
       .text {
         flex: 1 1 auto;
+        min-width: 0;
+        max-width: calc(100% - 28px);
       }
 
       .action {

@@ -15,6 +15,9 @@ REREPORT_WINDOW_S = 600.0
 # writes this fast still gets an interval.
 BURST_GAP_S = 0.5
 BURST_MAX_S = 2.0
+# At most this far from 0 W a value is 0 W: solar at night (D-20 as amended on
+# 2026-12-21) and the profiler's on-change zero-delta rule (D-23).
+ZERO_W_EPS = 0.5
 
 
 def same_sample(
@@ -291,6 +294,14 @@ class SettleAligner:
                 behind.append(e)
         return behind
 
+    def _solar_at_zero(self, entity_id: str, state: EntityState) -> bool:
+        """True for a solar entity whose last value is 0 W (within ZERO_W_EPS)."""
+        return (
+            self.entity_roles.get(entity_id) == Role.SOLAR
+            and state.value_w is not None
+            and abs(state.value_w) <= ZERO_W_EPS
+        )
+
     def _timeout_s(self, entity_id: str) -> float:
         """Staleness timeout of a re-reporting entity (D-15)."""
         if self._stale_after is not None:
@@ -314,9 +325,13 @@ class SettleAligner:
             ref_ts = state.last_ts if state.last_ts is not None else self._init_ts
             is_re_reporting = self.detectors[entity_id].re_reporting
             stale_threshold = self._timeout_s(entity_id)
-            # Staleness check (D-06, D-15): only re-reporting entities time out
+            # Staleness check (D-06, D-15): only re-reporting entities time out. A solar
+            # entity silent at 0 W is held like an on-change one instead: some write
+            # nothing while they produce nothing (D-20 as amended on 2026-12-21).
             if is_re_reporting and (now - ref_ts) > stale_threshold:
-                if not state.stale:
+                if self._solar_at_zero(entity_id, state):
+                    state.on_change = True
+                elif not state.stale:
                     state.stale = True
                     newly_stale = True
 
