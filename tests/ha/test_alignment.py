@@ -7,6 +7,7 @@ from typing import Any
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
+import pytest
 from pytest_homeassistant.common import async_fire_time_changed
 
 from tests.conftest import async_set_power, async_setup_via_flow
@@ -62,7 +63,11 @@ async def test_stale_battery_after_91s_makes_sensors_unavailable_and_recovers(
     std_prefs: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """D-06: A re-reporting entity goes stale after 90s without updates, making gross & remainder unavailable."""
+    """D-06: A re-reporting entity goes stale after its 90 s timeout, making gross & remainder unavailable.
+
+    The battery's interval is measured first: a source with no published median is
+    never timed out (D-15 as amended by F1 on 2026-12-21).
+    """
     energy_manager.data = std_prefs
     async_set_power(hass, "sensor.grid_power", 500)
     async_set_power(hass, "sensor.solar_power", 1200)
@@ -72,16 +77,17 @@ async def test_stale_battery_after_91s_makes_sensors_unavailable_and_recovers(
     entry = await async_setup_via_flow(hass)
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 1400.0
 
-    # Mark battery as a periodic re-reporting source by firing state_reported 3 times
-    for _ in range(3):
-        freezer.tick(timedelta(seconds=10))
+    # 21 unchanged re-reports 36 s apart class the battery re-reporting (D-24) and
+    # publish a 36 s median: its timeout is max(2.5 x 36, 1.5 x 36) = 90 s (A1).
+    for _ in range(21):
+        freezer.tick(timedelta(seconds=36))
         async_set_power(hass, "sensor.battery_power", -300)
         await hass.async_block_till_done()
 
-    # Assert battery profiler has no published median (D-15 90 s default applies because
-    # fewer than 20 battery deltas exist and hass_storage holds no profile; any future edit
-    # that drives >= 20 deltas must move the expectation to 2.5x the median)
-    assert entry.runtime_data.profilers["sensor.battery_power"].median_s is None
+    profiler = entry.runtime_data.profilers["sensor.battery_power"]
+    assert profiler.mode == "re_reporting"
+    assert profiler.median_s == pytest.approx(36.0)
+    assert profiler.stale_after_s() == pytest.approx(90.0)
 
     # Advance time by 89s -> not stale yet
     freezer.tick(timedelta(seconds=89))
@@ -218,24 +224,32 @@ async def test_rereport_classification_survives_rebuild(
     std_prefs: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """A re-reporting classification in self.modes survives hub rebuilds."""
+    """A re-reporting classification in self.modes survives hub rebuilds.
+
+    The battery's interval is measured too (a 36 s median, so a 90 s timeout): a
+    source with no published median is never timed out (D-15 as amended by F1).
+    """
     energy_manager.data = std_prefs
     async_set_power(hass, "sensor.grid_power", 500)
     async_set_power(hass, "sensor.solar_power", 1200)
     async_set_power(hass, "sensor.battery_power", -300)
     async_set_power(hass, "sensor.washer_power", 200)
 
-    await async_setup_via_flow(hass)
+    entry = await async_setup_via_flow(hass)
 
-    # 3 reports to flip battery
-    for _ in range(3):
-        freezer.tick(timedelta(seconds=10))
+    # 21 reports 36 s apart flip the battery and publish its median
+    for _ in range(21):
+        freezer.tick(timedelta(seconds=36))
         async_set_power(hass, "sensor.battery_power", -300)
         await hass.async_block_till_done()
+    assert entry.runtime_data.profilers["sensor.battery_power"].median_s == pytest.approx(
+        36.0
+    )
 
     # Trigger rebuild via energy_manager.async_update
     await energy_manager.async_update(std_prefs)
     await hass.async_block_till_done()
+    assert entry.runtime_data.modes["sensor.battery_power"].re_reporting
 
     # Now a single battery silence of 91s still makes gross unavailable
     freezer.tick(timedelta(seconds=91))
@@ -309,3 +323,63 @@ async def test_never_reporting_channel_idle_for_10_minutes_keeps_gross_available
     assert gross_state.state == "700.0"
     assert gross_state.attributes.get("stale_sources") == []
     assert "sensor.battery_power" in gross_state.attributes.get("on_change_sources", [])
+
+
+async def test_a_battery_classed_by_a_startup_burst_keeps_gross_available(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """GitHub issue #1 on 0.8.2b2: no timeout before the interval is measured.
+
+    After a restart the solar and the battery write their unchanged 0 W a few times
+    within seconds, which classes them re_reporting (D-24), then write nothing all
+    night. With fewer than 20 deltas they have no median, so they are held like
+    on-change sources (D-15 as amended by F1 on 2026-12-21) while the grid re-reports
+    every 10 s. 0.8.2b2 timed the battery out after 90 s and gross power was
+    unavailable all night.
+    """
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 0)
+    async_set_power(hass, "sensor.battery_power", 0)
+    async_set_power(hass, "sensor.washer_power", 200)
+
+    entry = await async_setup_via_flow(hass)
+    hub = entry.runtime_data
+    assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 500.0
+
+    # The startup burst: three unchanged writes 3 s apart.
+    for _ in range(3):
+        freezer.tick(timedelta(seconds=3))
+        async_set_power(hass, "sensor.solar_power", 0)
+        async_set_power(hass, "sensor.battery_power", 0)
+        await hass.async_block_till_done()
+    for eid in ("sensor.solar_power", "sensor.battery_power"):
+        assert hub.modes[eid].re_reporting
+        assert hub.profilers[eid].median_s is None
+
+    # Ten minutes of silence; the grid re-reports every 10 s, the tick 5 s later.
+    after_poll: list[str] = []
+    at_tick: list[str] = []
+    for _ in range(60):
+        freezer.tick(timedelta(seconds=5))
+        async_set_power(hass, "sensor.grid_power", 500)
+        await hass.async_block_till_done()
+        after_poll.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        freezer.tick(timedelta(seconds=5))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+        at_tick.append(hass.states.get("sensor.powerguesser_gross_power").state)
+
+    assert "unavailable" not in after_poll + at_tick
+    assert set(after_poll + at_tick) == {"500.0"}
+    gross_state = hass.states.get("sensor.powerguesser_gross_power")
+    assert gross_state.attributes["stale_sources"] == []
+    assert gross_state.attributes["on_change_sources"] == [
+        "sensor.battery_power",
+        "sensor.solar_power",
+    ]
+    assert hub.modes["sensor.battery_power"].re_reporting

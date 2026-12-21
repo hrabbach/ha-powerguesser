@@ -977,6 +977,18 @@ class LearningSupervisor:
 
         return None
 
+    def _learning_interval_assumed(self) -> bool:
+        """Return True while the effective sample interval is still assumed.
+
+        A missing profile coordinator or snapshot counts as assumed, matching the
+        Effective sample interval sensor (a missing snapshot reads as assumed).
+        """
+        profile_data = getattr(self.hub, "profile_coordinator", None)
+        snap_data = profile_data.data if profile_data else None
+        if snap_data is None:
+            return True
+        return bool(getattr(snap_data, "assumed", True))
+
     def _evaluate_gates(self, usable_days: float) -> str | None:
         """Evaluate learning gates in strict order. Return first failing reason or None."""
         reason = self._evaluate_endpoint_and_consent()
@@ -1258,6 +1270,17 @@ class LearningSupervisor:
             raise ServiceValidationError(
                 translation_domain=DOMAIN,
                 translation_key=reason,
+            )
+
+        # Quick 261221-pbe (GitHub #4a): a run on the assumed fallback interval would
+        # seed artefacts with grid_s 30 that go grid_mismatch once the interval is
+        # measured, so every start path (action, button, panel, schedule) is refused
+        # here. Like cap_reached, this leaves status, blocked_reason, Repairs issues and
+        # the run history untouched (OD-5 A).
+        if self._learning_interval_assumed():
+            raise ServiceValidationError(
+                translation_domain=DOMAIN,
+                translation_key="interval_assumed",
             )
 
         # Phase 20 (TRAIN-02, D-07): a month already at its token or cost cap refuses the

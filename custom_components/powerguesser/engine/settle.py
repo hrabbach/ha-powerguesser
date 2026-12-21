@@ -15,6 +15,9 @@ REREPORT_WINDOW_S = 600.0
 # writes this fast still gets an interval.
 BURST_GAP_S = 0.5
 BURST_MAX_S = 2.0
+# At most this far from 0 W a value is 0 W: solar at night (D-20 as amended on
+# 2026-12-21) and the profiler's on-change zero-delta rule (D-23).
+ZERO_W_EPS = 0.5
 
 
 def same_sample(
@@ -291,11 +294,29 @@ class SettleAligner:
                 behind.append(e)
         return behind
 
+    def _solar_at_zero(self, entity_id: str, state: EntityState) -> bool:
+        """True for a solar entity whose last value is 0 W (within ZERO_W_EPS)."""
+        return (
+            self.entity_roles.get(entity_id) == Role.SOLAR
+            and state.value_w is not None
+            and abs(state.value_w) <= ZERO_W_EPS
+        )
+
     def _timeout_s(self, entity_id: str) -> float:
         """Staleness timeout of a re-reporting entity (D-15)."""
         if self._stale_after is not None:
             return self._stale_after(entity_id)
         return STALE_AFTER_S
+
+    def _measured(self, entity_id: str) -> bool:
+        """True once the entity's interval is measured: its profiler publishes a median.
+
+        Without a profiled_interval source every entity counts as measured, so an
+        aligner built on its own keeps the plain timeout.
+        """
+        if self._profiled_interval is None:
+            return True
+        return self._profiled_interval(entity_id) is not None
 
     def _reset_after_emission(self) -> None:
         """Clear fresh flags and re-arm the closer-sample wait after a settle emission."""
@@ -312,17 +333,25 @@ class SettleAligner:
 
         for entity_id, state in self._entities.items():
             ref_ts = state.last_ts if state.last_ts is not None else self._init_ts
-            is_re_reporting = self.detectors[entity_id].re_reporting
-            stale_threshold = self._timeout_s(entity_id)
-            # Staleness check (D-06, D-15): only re-reporting entities time out
-            if is_re_reporting and (now - ref_ts) > stale_threshold:
-                if not state.stale:
+            # Staleness check (D-06, D-15): only re-reporting entities time out, and
+            # only once their interval is measured (D-15 as amended by F1 on
+            # 2026-12-21): a startup burst sets the class long before 20 deltas
+            # publish a median. A solar entity silent at 0 W is held like an
+            # on-change one instead: some write nothing while they produce nothing
+            # (D-20 as amended on 2026-12-21).
+            times_out = self.detectors[entity_id].re_reporting and self._measured(
+                entity_id
+            )
+            if times_out and (now - ref_ts) > self._timeout_s(entity_id):
+                if self._solar_at_zero(entity_id, state):
+                    state.on_change = True
+                elif not state.stale:
                     state.stale = True
                     newly_stale = True
 
-            # On-change classification (Option b / D-19):
-            # Entities not re_reporting idle for > ON_CHANGE_AFTER_S become on_change
-            if not is_re_reporting and (now - ref_ts) > ON_CHANGE_AFTER_S:
+            # On-change classification (Option b / D-19): entities that do not time
+            # out, idle for > ON_CHANGE_AFTER_S, become on_change
+            if not times_out and (now - ref_ts) > ON_CHANGE_AFTER_S:
                 state.on_change = True
 
         gating = [

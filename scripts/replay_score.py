@@ -67,8 +67,10 @@ import numpy as np  # noqa: E402
 from engine.detect.online import OnlineDetector, compile_model  # noqa: E402
 from engine.intervals import (  # noqa: E402
     BURST_GAP_S,
-    MIN_EFFECTIVE_S,
     EventType,
+    Mode,
+    SourceProfile,
+    effective_interval,
     gate,
 )
 from engine.learning.episodes import (  # noqa: E402
@@ -724,14 +726,38 @@ class _Inputs:
                     )
 
 
+def _stored_mode(entry: object) -> Mode:
+    """The mode a profile entry restores to (``IntervalProfiler.restore``).
+
+    Only a stored ``re_reporting`` makes the source re-reporting; without it the
+    shared detector stays on-change.
+    """
+    if isinstance(entry, Mapping) and entry.get("mode") == Mode.RE_REPORTING:
+        return Mode.RE_REPORTING
+    return Mode.ON_CHANGE
+
+
 def _gross_median(inputs: _Inputs) -> float | None:
-    """The live effective interval (``effective_interval``): at least MIN_EFFECTIVE_S."""
-    medians = [
-        inputs.medians[eid]
+    """The live effective interval (``effective_interval``) over the stored profiles.
+
+    Each gross median counts with the mode it restores to, so an on-change source
+    slower than 45 s is held as it is live (D-23 as amended on 2026-12-21). None
+    when no gross entity has a stored median (the assumed 30 s).
+    """
+    profiles = [
+        SourceProfile(
+            entity_id=eid,
+            mode=_stored_mode(inputs.profile_entries.get(eid)),
+            median_s=inputs.medians[eid],
+            p90_s=None,
+            delta_count=0,
+            restored=True,
+        )
         for eid in inputs.model.gross_entity_ids
         if eid in inputs.medians
     ]
-    return max(MIN_EFFECTIVE_S, *medians) if medians else None
+    effective, assumed = effective_interval(profiles)
+    return None if assumed else effective
 
 
 def _grid_s(inputs: _Inputs) -> int:

@@ -55,6 +55,7 @@ from .energy_prefs import (
 )
 from .engine.buffer import (
     ChannelSpec,
+    KIND_GROSS,
     KIND_METERED,
     KIND_PHASE,
     KIND_SESSION,
@@ -397,6 +398,7 @@ class PowerGuesserHub:
         )
         entity_channels: dict[str, list[int]] = {}
         channel_entities: dict[int, str] = {}
+        gross_channels: set[int] = set()
         metered_channels: set[int] = set()
         session_channels: set[int] = set()
         solar_channels: set[int] = set()
@@ -406,7 +408,9 @@ class PowerGuesserHub:
                 ch_id = id_map[key]
                 entity_channels.setdefault(spec.entity_id, []).append(ch_id)
                 channel_entities[ch_id] = spec.entity_id
-                if spec.kind == KIND_METERED:
+                if spec.kind == KIND_GROSS:
+                    gross_channels.add(ch_id)
+                elif spec.kind == KIND_METERED:
                     metered_channels.add(ch_id)
                 elif spec.kind == KIND_SESSION:
                     session_channels.add(ch_id)
@@ -438,6 +442,14 @@ class PowerGuesserHub:
             round(self.profilers[self._channel_entities[ch]].stale_after_s() * 1000)
             if ch in self._channel_entities and self._channel_entities[ch] in self.profilers
             else 90_000
+        )
+        # The settle aligner's F1 rule (P2 D-15 as amended on 2026-12-21): a gross
+        # source with no published median is held, not timed out, so its channel gets
+        # no stale marker either; the same test as the aligner's profiled_interval.
+        self.writer.unmeasured_gross = lambda ch: (
+            ch in gross_channels
+            and ch in self._channel_entities
+            and self._profiled_interval_s(self._channel_entities[ch]) is None
         )
 
         all_tracked = (
@@ -982,7 +994,7 @@ class PowerGuesserHub:
             self._republish_profiles()
         if profiler.detector.re_reporting and not was_re_reporting:
             _LOGGER.info(
-                "Tracked entity %s is now classified as a re-reporting source; will be marked stale when silent",
+                "Tracked entity %s is now classified as a re-reporting source; will be marked stale when silent once its interval is measured",
                 entity_id,
             )
         elif was_re_reporting and not profiler.detector.re_reporting:

@@ -1242,6 +1242,8 @@ export const en = {
     "Another job is running, so nothing was started. Try again when it has finished.",
   "training.refused.cap_reached":
     "The monthly token or cost limit is already reached, so nothing was started. The limits reset at the start of next month, or you can raise them in the limits card below.",
+  "training.refused.interval_assumed":
+    "The sample interval of your power meters has not been measured yet, so nothing was started. This normally takes a few minutes after setup; if it does not change, check the Effective sample interval sensor.",
   "training.refused.unknown":
     "The run could not be started ({code}). Nothing was changed.",
   "training.action.llm": "Open LLM settings",

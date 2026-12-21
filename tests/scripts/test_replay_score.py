@@ -1322,6 +1322,39 @@ def test_medians_of_milliseconds_stored_by_0_8_0_give_the_assumed_grid(
     assert "  grid           : 30 s" in out
 
 
+# Stored profile modes (D-23 as amended on 2026-12-21, GitHub issue #5).
+RR = "re_reporting"
+OC = "on_change"
+
+
+def test_a_slow_on_change_source_does_not_set_the_replay_grid(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """GitHub issue #5: an on-change source changing every ~300 s is held, as live.
+
+    Before 0.8.2 its change cadence set the replay grid (305 s), and no device
+    learned on the 32 s grid could be modelled.
+    """
+    data = build_default(tmp_path / "data", grid_s=GRID_S)
+    write_store(
+        data.path,
+        STORE_PROFILE,
+        {
+            "sources": {
+                ENTITY_GRID: {"median_s": 32.0, "p90_s": 33.0, "mode": OC},
+                ENTITY_SOLAR: {"median_s": 305.3, "p90_s": 327.0, "mode": OC},
+                ENTITY_BATTERY: {"median_s": 299.7, "p90_s": 320.0, "mode": OC},
+            }
+        },
+    )
+    mod = _load_script()
+    rc, out, err = _run_score(mod, data.path, capsys)
+
+    assert err == ""
+    assert rc == 0
+    assert f"  grid           : {GRID_S} s" in out
+
+
 def test_stored_medians_drop_what_no_source_can_have(tmp_path: Path) -> None:
     """A stored median below 0.5 s is dropped; exactly 0.5 s is a real one."""
     write_store(
@@ -1341,25 +1374,67 @@ def test_stored_medians_drop_what_no_source_can_have(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("medians", "grid_s"),
+    ("stored", "grid_s"),
     [
-        pytest.param({ENTITY_SOLAR: 0.5}, 1, id="at-least-1s"),
-        pytest.param({ENTITY_SOLAR: 0.5, ENTITY_BATTERY: 1.2}, 1, id="largest"),
-        pytest.param({ENTITY_SOLAR: 32.0}, GRID_S, id="real"),
+        pytest.param({ENTITY_SOLAR: (0.5, OC)}, 1, id="at-least-1s"),
+        pytest.param(
+            {ENTITY_SOLAR: (0.5, OC), ENTITY_BATTERY: (1.2, OC)}, 1, id="largest"
+        ),
+        pytest.param({ENTITY_SOLAR: (32.0, OC)}, GRID_S, id="real"),
         pytest.param({}, 30, id="assumed"),
+        pytest.param(
+            {ENTITY_GRID: (7.0, RR), ENTITY_SOLAR: (30.1, RR), ENTITY_BATTERY: (305.3, OC)},
+            30,
+            id="issue-5-slow-on-change-held",
+        ),
+        pytest.param(
+            {ENTITY_GRID: (50.0, RR), ENTITY_BATTERY: (305.3, OC)},
+            50,
+            id="stored-re-reporting-counts",
+        ),
+        pytest.param(
+            {ENTITY_GRID: (50.0, OC), ENTITY_BATTERY: (305.3, OC)},
+            305,
+            id="no-median-counts-largest-of-all",
+        ),
+        pytest.param(
+            {ENTITY_GRID: (7.0, RR), ENTITY_BATTERY: (45.0, OC)},
+            45,
+            id="on-change-45s-counts",
+        ),
+        pytest.param(
+            {ENTITY_GRID: (7.0, RR), ENTITY_BATTERY: (45.001, OC)},
+            7,
+            id="on-change-above-45s-held",
+        ),
+        pytest.param(
+            {ENTITY_GRID: (7.0, RR), ENTITY_BATTERY: (50.0, None)},
+            7,
+            id="no-stored-mode-is-on-change",
+        ),
     ],
 )
 def test_the_replay_grid_is_the_live_effective_interval(
-    medians: dict[str, float], grid_s: int
+    stored: dict[str, tuple[float, str | None]], grid_s: int
 ) -> None:
-    """The grid rounds the effective interval, which is at least 1 s (intervals.py)."""
+    """The grid rounds the live effective interval over the stored medians and modes.
+
+    It is at least 1 s, and an on-change median above 45 s counts only when no
+    other median does (intervals.py, D-23 as amended on 2026-12-21). A missing
+    mode restores as on-change (``IntervalProfiler.restore``).
+    """
     mod = _load_script()
 
     class _Fake:
         pass
 
     fake = _Fake()
-    fake.medians = medians
+    fake.medians = {eid: median for eid, (median, _mode) in stored.items()}
+    fake.profile_entries = {
+        eid: {"median_s": median, "p90_s": median}
+        | ({} if mode is None else {"mode": mode})
+        for eid, (median, mode) in stored.items()
+    }
     fake.model = mod.SourceModel(
         gross_channels=tuple(
             mod.GrossChannel(

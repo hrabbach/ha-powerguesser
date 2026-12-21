@@ -539,6 +539,9 @@
     "cap_reached": {
       "message": "The monthly PowerGuesser token or cost limit is already reached; learning can start again next month or after the limit is raised in the PowerGuesser panel (Training tab, Token and cost limits card)."
     },
+    "interval_assumed": {
+      "message": "Learning waits until the sample interval of the Energy dashboard power sources has been measured; the PowerGuesser Effective sample interval sensor still shows an assumed value. This normally takes a few minutes after setup."
+    },
     "preview_unavailable": {
       "message": "The preview cannot be built yet: {reason}."
     },

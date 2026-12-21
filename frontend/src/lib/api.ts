@@ -1531,6 +1531,7 @@ export const KNOWN_LEARN_REFUSAL_CODES: readonly string[] = [
   "no_endpoint",
   "no_consent",
   "insufficient_data",
+  "interval_assumed",
   "already_running",
   "cap_reached",
   "invalid_request",

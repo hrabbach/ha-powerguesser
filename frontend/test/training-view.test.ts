@@ -89,6 +89,7 @@ test("every refusal base of the closed vocabulary exists in both languages", () 
     "training.refused.no_consent",
     "training.refused.insufficient_data.one",
     "training.refused.insufficient_data.other",
+    "training.refused.interval_assumed",
     "training.refused.already_running",
     "training.refused.cap_reached",
     "training.refused.unknown",
@@ -392,6 +393,19 @@ test("refusalView picks the insufficient_data plural and prints common.na for a 
   assert.ok(missing.text.includes(t("en", "common.na")), missing.text);
   assert.equal(missing.actionLabel, null);
   assert.equal(missing.target, null);
+});
+
+test("refusalView names interval_assumed with its own sentence and no action", () => {
+  for (const lang of ["en", "de"] as const) {
+    const view = refusalView("interval_assumed", null, lang);
+    assert.equal(view.text, t(lang, "training.refused.interval_assumed"));
+    assert.notEqual(
+      view.text,
+      t(lang, "training.refused.unknown", { code: "interval_assumed" }),
+    );
+    assert.equal(view.actionLabel, null);
+    assert.equal(view.target, null);
+  }
 });
 
 test("refusalView shows an unknown code only as the {code} placeholder and no action", () => {

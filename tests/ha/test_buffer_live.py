@@ -9,9 +9,14 @@ from homeassistant.components.energy.data import EnergyManager
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import async_fire_time_changed
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.powerguesser.const import BUFFER_DIR, BUFFER_FILE, DOMAIN
+from custom_components.powerguesser.const import (
+    BUFFER_DIR,
+    BUFFER_FILE,
+    CONF_PHASE_L1,
+    DOMAIN,
+)
 from custom_components.powerguesser.engine.reader import (
     gross_on_read,
     open_readonly,
@@ -169,7 +174,11 @@ async def test_gap_stale_rereporting_source_writes_null_row(
     std_prefs: dict[str, Any],
     freezer: Any,
 ) -> None:
-    """A channel classified re-reporting silent for > 90s gets exactly one NULL row at last_ts + 90s."""
+    """A channel classified re-reporting silent for > 90s gets exactly one NULL row at last_ts + 90s.
+
+    Its interval is measured (a 36 s median, so a 90 s timeout): a gross channel with
+    no published median gets no stale row (D-15 as amended by F1 on 2026-12-21).
+    """
     energy_manager.data = std_prefs
     async_set_power(hass, "sensor.grid_power", 500)
     async_set_power(hass, "sensor.solar_power", 1000)
@@ -178,11 +187,14 @@ async def test_gap_stale_rereporting_source_writes_null_row(
 
     entry = await async_setup_via_flow(hass)
 
-    # Re-report battery 3 times 10s apart to classify under D-24
-    for _ in range(3):
-        freezer.tick(timedelta(seconds=10))
+    # Re-report battery 21 times 36 s apart: classified under D-24, a 36 s median
+    for _ in range(21):
+        freezer.tick(timedelta(seconds=36))
         async_set_power(hass, "sensor.battery_power", -300)
         await hass.async_block_till_done()
+    profiler = entry.runtime_data.profilers["sensor.battery_power"]
+    assert profiler.median_s == pytest.approx(36.0)
+    assert profiler.stale_after_s() == pytest.approx(90.0)
 
     battery_state = hass.states.get("sensor.battery_power")
     assert battery_state is not None
@@ -445,3 +457,193 @@ async def test_off_loop_live_flush_no_blocking_warning(
     for r in caplog.records:
         assert "Detected blocking call" not in r.message
         assert "BufferDB called from an event loop thread" not in r.message
+
+
+# 0.8.2, GitHub issue #1 follow-up (debug session interval-stale-reporting-srcs).
+
+
+@pytest.mark.parametrize(
+    ("entity_id", "role", "silent_w", "marked"),
+    [
+        pytest.param("sensor.solar_power", "solar", 0.0, False, id="solar-0W"),
+        pytest.param("sensor.solar_power", "solar", 0.5, False, id="solar-0.5W"),
+        pytest.param("sensor.solar_power", "solar", -0.5, False, id="solar-minus-0.5W"),
+        pytest.param("sensor.solar_power", "solar", 0.6, True, id="solar-0.6W"),
+        pytest.param("sensor.solar_power", "solar", 150.0, True, id="solar-150W"),
+        pytest.param("sensor.battery_power", "battery", 0.0, True, id="battery-0W"),
+    ],
+)
+async def test_gap_rereporting_solar_silent_at_zero_watts_writes_no_stale_row(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    entity_id: str,
+    role: str,
+    silent_w: float,
+    marked: bool,
+) -> None:
+    """P1 D-20 as amended on 2026-12-21: no stale row for a solar silent at 0 W.
+
+    The aligner holds a re-reporting solar that is silent at 0 W (within 0.5 W)
+    like an on-change source, so the buffer writes no stale marker for it either:
+    a replay of the buffer (LiveChain) reads a marker as an unavailable solar and
+    times it out one timeout later, where the live hub keeps gross power available
+    all night. A solar silent above 0.5 W and a battery silent at 0 W are timed out
+    and keep their stale row at last_ts + 90 s. The buffer marks a source exactly
+    when the live aligner times it out. Each source's interval is measured first (a
+    36 s median, so a 90 s timeout): one with no median is never timed out (D-15 as
+    amended by F1 on 2026-12-21).
+    """
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 1000)
+    async_set_power(hass, "sensor.battery_power", -300)
+    async_set_power(hass, "sensor.washer_power", 200)
+
+    entry = await async_setup_via_flow(hass)
+    hub = entry.runtime_data
+
+    # The source drops to its silent value, then re-reports it 36 s apart: classed
+    # after 3 (D-24); 20 deltas publish its median (the deltas from a 0 W value count
+    # only once it is classed, D-23).
+    for _ in range(23):
+        freezer.tick(timedelta(seconds=36))
+        async_set_power(hass, entity_id, silent_w)
+        await hass.async_block_till_done()
+    assert hub.modes[entity_id].re_reporting
+    assert hub.profilers[entity_id].median_s == pytest.approx(36.0)
+    assert hub.profilers[entity_id].stale_after_s() == pytest.approx(90.0)
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    last_reported_ms = round(state.last_reported_timestamp * 1000)
+
+    # Silent past its 90 s timeout, then through the night hour by hour
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+    await hass.async_block_till_done()
+    status = hub.aligner.status(dt_util.utcnow().timestamp())
+    assert (entity_id in status.stale_sources) is marked
+    assert (entity_id in status.on_change_sources) is not marked
+    for _ in range(16):
+        freezer.tick(timedelta(hours=1))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+
+    await async_flush_buffer(hass, entry)
+    data, _ = await async_read_buffer(hass)
+    rows = data[(entity_id, role)]
+    stale_rows = [r for r in rows if r[1] is None and r[0] > last_reported_ms]
+    if marked:
+        assert stale_rows == [(last_reported_ms + 90_000, None)]
+    else:
+        assert stale_rows == []
+        assert rows[-1] == (last_reported_ms, round(silent_w))
+
+
+# 0.8.2b3, GitHub issue #1 on 0.8.2b2 (debug session unmeasured-rereport-stale): P2
+# D-15 as amended by F1 on 2026-12-21.
+
+
+async def test_gap_unmeasured_rereporting_battery_writes_no_stale_row(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """A gross channel with no measured interval gets no stale row (F1).
+
+    A startup burst of three unchanged writes classes the battery re_reporting long
+    before 20 deltas publish its median. The aligner holds it like an on-change
+    source instead of timing it out, so the buffer writes no stale marker for it
+    either: a replay of the buffer (LiveChain) would read the marker as an
+    unavailable battery and block gross power where the live hub keeps it available.
+    """
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 0)
+    async_set_power(hass, "sensor.battery_power", 0)
+    async_set_power(hass, "sensor.washer_power", 200)
+
+    entry = await async_setup_via_flow(hass)
+    hub = entry.runtime_data
+
+    for _ in range(3):
+        freezer.tick(timedelta(seconds=3))
+        async_set_power(hass, "sensor.battery_power", 0)
+        await hass.async_block_till_done()
+    assert hub.modes["sensor.battery_power"].re_reporting
+    assert hub.profilers["sensor.battery_power"].median_s is None
+
+    state = hass.states.get("sensor.battery_power")
+    assert state is not None
+    last_reported_ms = round(state.last_reported_timestamp * 1000)
+
+    # Silent past the 90 s default timeout value, then through the night hour by hour
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+    await hass.async_block_till_done()
+    status = hub.aligner.status(dt_util.utcnow().timestamp())
+    assert status.stale_sources == ()
+    assert "sensor.battery_power" in status.on_change_sources
+    for _ in range(16):
+        freezer.tick(timedelta(hours=1))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+
+    await async_flush_buffer(hass, entry)
+    data, _ = await async_read_buffer(hass)
+    rows = data[("sensor.battery_power", "battery")]
+    assert [r for r in rows if r[1] is None and r[0] > last_reported_ms] == []
+    assert rows[-1] == (last_reported_ms, 0)
+
+
+async def test_gap_unmeasured_rereporting_phase_keeps_its_stale_row(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """The F1 marker rule covers only the gross channels the aligner holds.
+
+    A phase channel has no live timeout (the hub reads its state at every publish),
+    so a re-reporting phase with no median keeps its stale row at last_ts + 90 s.
+    """
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 0)
+    async_set_power(hass, "sensor.battery_power", 0)
+    async_set_power(hass, "sensor.washer_power", 200)
+    async_set_power(hass, "sensor.l1_power", 100)
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={}, options={CONF_PHASE_L1: "sensor.l1_power"}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hub = entry.runtime_data
+
+    for _ in range(3):
+        freezer.tick(timedelta(seconds=3))
+        async_set_power(hass, "sensor.l1_power", 100)
+        await hass.async_block_till_done()
+    assert hub.modes["sensor.l1_power"].re_reporting
+    assert hub.profilers["sensor.l1_power"].median_s is None
+
+    state = hass.states.get("sensor.l1_power")
+    assert state is not None
+    last_reported_ms = round(state.last_reported_timestamp * 1000)
+
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+    await hass.async_block_till_done()
+
+    await async_flush_buffer(hass, entry)
+    data, _ = await async_read_buffer(hass)
+    rows = data[("sensor.l1_power", "l1")]
+    stale_rows = [r for r in rows if r[1] is None and r[0] > last_reported_ms]
+    assert stale_rows == [(last_reported_ms + 90_000, None)]

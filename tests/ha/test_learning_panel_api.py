@@ -35,6 +35,7 @@ from custom_components.powerguesser.const import (
     RUN_HISTORY_STORE_KEY,
     SERVICE_LEARN,
 )
+from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from custom_components.powerguesser.engine.learning.budget import month_key
 from tests.conftest import (
     async_fill_synth_buffer,
@@ -619,6 +620,66 @@ async def test_refusal_parity(
     assert await _refuse_all_three(hass, ws) == "already_running"
     unblock.set()
     await supervisor.run_task
+
+
+def _publish_profile(entry: Any, *, assumed: bool) -> None:
+    """Publish a profile snapshot with the given assumed flag (the _pin_grid shape)."""
+    enabled, disabled = gate(30.0, assumed)
+    entry.runtime_data.profile_coordinator.async_set_updated_data(
+        ProfileSnapshot(
+            sources={},
+            effective_s=30.0,
+            assumed=assumed,
+            enabled=enabled,
+            disabled=disabled,
+        )
+    )
+
+
+@pytest.mark.interval_gate_enabled
+async def test_interval_assumed_refusal_parity(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    aioclient_mock: object,
+    inprocess_worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The button, the service and the panel all answer interval_assumed, then cap_reached once measured."""
+    from tests.fixtures.learning.synth import SynthSpec
+
+    energy_manager.data = std_prefs
+    _set_std_powers(hass)
+    entry = await async_setup_via_flow(hass)
+    await async_fill_synth_buffer(hass, entry, spec=SynthSpec(days=22, washer=True))
+    await async_seed_llm(hass, entry)
+    await async_seed_consent(hass, host="llm.test", names=False)
+    supervisor = entry.runtime_data.learning
+    monkeypatch.setattr(
+        supervisor, "_async_get_usable_days", lambda: asyncio.sleep(0, result=22.0)
+    )
+    ws = await hass_ws_client(hass)
+
+    # An assumed interval: all three paths answer interval_assumed.
+    _publish_profile(entry, assumed=True)
+    assert await _refuse_all_three(hass, ws) == "interval_assumed"
+
+    # A measured interval and the month cap reached: all three answer cap_reached.
+    caps = supervisor._build_caps()
+    c_data = dict(supervisor.coordinator.data)
+    c_data["status"] = "idle"
+    c_data["blocked_reason"] = None
+    c_data["month"] = {
+        "key": month_key(dt_util.utcnow()),
+        "input": caps.month_input,
+        "output": 0,
+        "cost": None,
+    }
+    supervisor.coordinator.async_set_updated_data(c_data)
+    _publish_profile(entry, assumed=False)
+    assert await _refuse_all_three(hass, ws) == "cap_reached"
 
 
 async def test_insufficient_data_days(
