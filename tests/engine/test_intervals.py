@@ -795,3 +795,125 @@ def test_unavailable_is_noticed_at_once_in_either_class(
         t += QUIET_GAPS_S[n]
     assert src.write(t, None) is True
     assert src.aligner.status(t).blocking == (SOURCE,)
+
+
+# D-15 as amended on 2026-12-21 (GitHub issue #1 follow-up, debug session
+# interval-stale-reporting-srcs): a re-reporting source times out after
+# max(2.5 x median, 1.5 x p90), so a source written in several clusters per poll is
+# not timed out between its polls. Regular meters keep 2.5 x median.
+
+# Write clusters of the battery on GitHub issue #1, seconds after its 10 s poll, as
+# (first write, last write, writes); the four polls quoted there.
+ISSUE_POLLS = (
+    # poll A
+    ((0.00, 0.00, 1), (8.95, 9.41, 125)),
+    # poll B
+    ((0.00, 0.00, 1), (3.46, 3.46, 1), (4.00, 4.05, 15), (8.09, 8.59, 2), (9.09, 9.27, 55)),
+    # poll C
+    ((0.01, 0.01, 1), (3.66, 4.15, 43), (7.42, 7.42, 1)),
+    # poll D
+    ((0.00, 0.00, 1), (2.35, 2.62, 86), (6.94, 6.94, 1), (9.19, 9.40, 62), (10.00, 10.00, 1)),
+)
+# In the reporter's log two in three polls are written like the first one: a quarter
+# of the gaps between samples are 8 to 10 s long and their p90 is 9.1 s.
+ISSUE_POLL_ORDER = (0, 1, 0, 0, 2, 0, 0, 3, 0)
+ISSUE_PERIOD_S = 10.02
+
+
+def _issue_poll_writes(t0: float, poll: int) -> list[float]:
+    """The write times of one poll of the issue's battery, from t0 on."""
+    shape = ISSUE_POLLS[ISSUE_POLL_ORDER[poll % len(ISSUE_POLL_ORDER)]]
+    times: list[float] = []
+    for first, last, writes in shape:
+        step = (last - first) / (writes - 1) if writes > 1 else 0.0
+        times.extend(t0 + first + step * i for i in range(writes))
+    return times
+
+
+@pytest.mark.parametrize("polls", [89, 272])
+def test_a_source_written_in_clusters_is_not_timed_out_between_its_polls(
+    polls: int,
+) -> None:
+    """The battery of GitHub issue #1: 1 to 6 write clusters per 10 s poll, at 0 W.
+
+    0.8.1 measured a 2 to 3 s median and timed it out after 6 s, inside its own poll.
+    When it stops writing it is still noticed within 1.5 x p90 and one tick.
+    """
+    src = _Wired()
+    last = 0.0
+    for poll in range(polls):
+        for ts in _issue_poll_writes(1000.0 + ISSUE_PERIOD_S * poll, poll):
+            src.write(ts, 0.0)
+            last = ts
+    assert src.profiler.mode == Mode.RE_REPORTING
+    assert src.stale_ticks == [], f"stale on {len(src.stale_ticks)} ticks while writing"
+    p90_s = src.profiler.p90_s
+    assert p90_s is not None
+    assert src.profiler.stale_after_s() == pytest.approx(1.5 * p90_s)
+    assert src.profiler.stale_after_s() > ISSUE_PERIOD_S
+
+    src.tick_until(last + 60.0)
+    assert src.stale_ticks, "the stopped source was not noticed"
+    assert src.stale_ticks[0] <= last + 1.5 * p90_s + 10.0
+
+
+@pytest.mark.parametrize("interval_s", [1.0, 2.0, 10.0, 30.0])
+def test_regular_meters_keep_two_and_a_half_medians(interval_s: float) -> None:
+    """A re-reporting meter with up to 10 % jitter: its p90 never sets the timeout."""
+    profiler = IntervalProfiler()
+    jitter = [0.0, 0.1, -0.1, 0.05, -0.05]
+    for i in range(121):
+        profiler.observe(
+            interval_s * (i + jitter[i % 5]), reported=i > 0, w=100.0
+        )
+    assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.median_s is not None
+    assert profiler.stale_after_s() == STALE_FACTOR * profiler.median_s
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["live", "restored"])
+@pytest.mark.parametrize(("p90_s", "timeout_s"), [(16.0, 25.0), (17.0, 25.5)])
+def test_the_p90_sets_the_timeout_once_it_exceeds_the_median_timeout(
+    p90_s: float, timeout_s: float, restored: bool
+) -> None:
+    """Median 10 s: 1.5 x p90 is the timeout once it is above 2.5 x 10 s."""
+    profiler = IntervalProfiler()
+    if restored:
+        profiler.restore(10.0, p90_s, "re_reporting")
+    else:
+        t = 0.0
+        profiler.observe(t, reported=False, w=100.0)
+        for delta in [10.0] * 16 + [p90_s] * 4:
+            t += delta
+            profiler.observe(t, reported=True, w=100.0)
+        assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.median_s == 10.0
+    assert profiler.p90_s == p90_s
+    assert profiler.stale_after_s() == pytest.approx(timeout_s)
+
+
+def test_a_source_that_re_reports_every_minute_between_ramps_keeps_its_timeout() -> None:
+    """Changes 1 s apart while a load ramps, else the same value again every 60 s.
+
+    0.8.1 measured the 1 s ramps and timed the source out 2.5 s after each write.
+    """
+    src = _Wired()
+    t = 1000.0
+    w = 100.0
+    for _ in range(12):
+        for _ in range(8):
+            w += 5.0
+            src.write(t, w)
+            t += 1.0
+        t += 59.0
+        for _ in range(3):
+            src.write(t, w)
+            t += 60.0
+    last = t - 60.0
+    assert src.profiler.mode == Mode.RE_REPORTING
+    assert src.stale_ticks == [], f"stale on {len(src.stale_ticks)} ticks while writing"
+    assert src.profiler.stale_after_s() >= 60.0
+
+    src.tick_until(last + 200.0)
+    assert src.stale_ticks, "the stopped source was not noticed"
+    assert src.stale_ticks[0] <= last + src.profiler.stale_after_s() + 10.0

@@ -7,13 +7,21 @@ from enum import StrEnum
 import math
 import statistics
 
-from .settle import BURST_GAP_S, STALE_AFTER_S, ReReportDetector, same_sample
+from .settle import (
+    BURST_GAP_S,
+    STALE_AFTER_S,
+    ZERO_W_EPS,
+    ReReportDetector,
+    same_sample,
+)
 
 WINDOW = 120
 MIN_DELTAS = 20
 STALE_FACTOR = 2.5
+# A source written in several clusters per poll has a median of a fraction of its
+# poll; its p90 measures the longest regular gap (D-15 as amended on 2026-12-21).
+P90_STALE_FACTOR = 1.5
 FALLBACK_INTERVAL_S = 30.0
-ZERO_W_EPS = 0.5
 PUBLISH_HYSTERESIS_S = 1.0
 # The burst rule (BURST_GAP_S, BURST_MAX_S, same_sample) lives in settle.py, so the
 # shared ReReportDetector groups writes into the same samples as this profiler.
@@ -107,6 +115,9 @@ class IntervalProfiler:
             detector if detector is not None else ReReportDetector()
         )
         self._deltas: deque[float] = deque(maxlen=WINDOW)
+        # p90 of the window, recomputed when a delta is counted: the timeout reads it
+        # at every write.
+        self._live_p90: float | None = None
         self.prev_ts: float | None = None
         self.prev_w: float | None = None
         self._burst_start_ts: float = 0.0
@@ -129,7 +140,7 @@ class IntervalProfiler:
     def p90_s(self) -> float | None:
         """90th percentile interval once MIN_DELTAS deltas exist, or restored p90."""
         if len(self._deltas) >= MIN_DELTAS:
-            return float(statistics.quantiles(self._deltas, n=10)[8])
+            return self._live_p90
         return self._restored_p90
 
     @property
@@ -148,9 +159,19 @@ class IntervalProfiler:
         return self.prev_ts
 
     def stale_after_s(self) -> float:
-        """Staleness timeout: 2.5x median for re-reporting channels, else STALE_AFTER_S (D-15)."""
+        """Staleness timeout (D-15 as amended on 2026-12-21), else STALE_AFTER_S.
+
+        A re-reporting channel with a median times out after max(2.5 x median,
+        1.5 x p90): a source written in several clusters per poll is not timed out
+        between its polls, and a regular meter (p90 below 1.67 x median) keeps
+        2.5 x median.
+        """
         if self.mode == Mode.RE_REPORTING and self._published_median is not None:
-            return STALE_FACTOR * self._published_median
+            timeout = STALE_FACTOR * self._published_median
+            p90 = self.p90_s
+            if p90 is not None:
+                timeout = max(timeout, P90_STALE_FACTOR * p90)
+            return timeout
         return STALE_AFTER_S
 
     def histogram(self) -> dict[int, int]:
@@ -221,6 +242,10 @@ class IntervalProfiler:
                 at_zero = abs(self.prev_w) <= ZERO_W_EPS
                 if not (current_mode == Mode.ON_CHANGE and at_zero):
                     self._deltas.append(ts_s - self._burst_start_ts)
+                    if len(self._deltas) >= MIN_DELTAS:
+                        self._live_p90 = float(
+                            statistics.quantiles(self._deltas, n=10)[8]
+                        )
             if not same_burst:
                 self._burst_start_ts = ts_s
             self.prev_ts = ts_s

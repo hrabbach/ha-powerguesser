@@ -1063,3 +1063,144 @@ async def test_quiet_source_with_several_writes_per_change_stays_available(
     hub = entry.runtime_data
     assert hub.modes["sensor.grid_power"].re_reporting is False
     assert hub.profilers["sensor.grid_power"].mode == "on_change"
+
+
+# 0.8.2, GitHub issue #1 follow-up (debug session interval-stale-reporting-srcs).
+
+# Battery write clusters per 10 s poll, seconds after the poll, as (first write, last
+# write, writes): the four polls quoted on GitHub issue #1 with at most 5 writes per
+# cluster, in the order of the reporter's log, where two in three polls look like the
+# first one.
+BATTERY_POLLS = (
+    # poll A
+    ((0.00, 0.00, 1), (8.95, 9.41, 5)),
+    # poll B
+    ((0.00, 0.00, 1), (3.46, 3.46, 1), (4.00, 4.05, 5), (8.09, 8.59, 2), (9.09, 9.27, 5)),
+    # poll C
+    ((0.01, 0.01, 1), (3.66, 4.15, 5), (7.42, 7.42, 1)),
+    # poll D
+    ((0.00, 0.00, 1), (2.35, 2.62, 5), (6.94, 6.94, 1), (9.19, 9.40, 5), (10.00, 10.00, 1)),
+)
+BATTERY_POLL_ORDER = (0, 1, 0, 0, 2, 0, 0, 3, 0)
+BATTERY_PERIOD_S = 10.02
+# The hub's 10 s tick, 8.5 s into every poll: inside the battery's longest gap.
+TICK_PHASE_S = 8.5
+
+
+async def test_battery_written_in_clusters_keeps_gross_power_available(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    freezer: Any,
+) -> None:
+    """D-15 as amended on 2026-12-21: the clustered battery is not timed out between polls.
+
+    0.8.1 timed it out about 6 s after a write, so gross power went unavailable 8.5 s
+    into most polls and a gap marker blanked the buffer each time.
+    """
+    energy_manager.data = {
+        "energy_sources": [
+            {"type": "grid", "stat_rate": "sensor.grid_power"},
+            {"type": "battery", "stat_rate": "sensor.battery_power"},
+        ],
+        "device_consumption": [],
+    }
+    async_set_power(hass, "sensor.grid_power", 400.0)
+    async_set_power(hass, "sensor.battery_power", 0.0)
+    entry = await async_setup_via_flow(hass)
+    setup_ms = round(dt_util.utcnow().timestamp() * 1000)
+
+    at_tick: list[str] = []
+    now = 0.0
+    for n in range(60):
+        start = BATTERY_PERIOD_S * n
+        writes = [(start, "sensor.grid_power", 500.0 + n)]
+        for first, last, count in BATTERY_POLLS[BATTERY_POLL_ORDER[n % 9]]:
+            step = (last - first) / (count - 1) if count > 1 else 0.0
+            writes += [
+                (start + first + step * i, "sensor.battery_power", 0.0)
+                for i in range(count)
+            ]
+        # The tick is an event without an entity, between the writes before and after it.
+        writes.append((start + TICK_PHASE_S, "", 0.0))
+        writes.sort(key=lambda write: write[0])
+        for ts, entity_id, value in writes:
+            freezer.tick(timedelta(seconds=ts - now))
+            now = ts
+            if entity_id:
+                async_set_power(hass, entity_id, value)
+                continue
+            await hass.async_block_till_done()
+            async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+            await hass.async_block_till_done()
+            at_tick.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        await hass.async_block_till_done()
+
+    assert "unavailable" not in at_tick
+    hub = entry.runtime_data
+    battery = hub.profilers["sensor.battery_power"]
+    assert battery.mode == "re_reporting"
+    assert battery.stale_after_s() > BATTERY_PERIOD_S
+
+    await async_flush_buffer(hass, entry)
+    rows, _ = await async_read_buffer(hass)
+    battery_rows = rows[("sensor.battery_power", "battery")]
+    assert [r for r in battery_rows if r[0] > setup_ms and r[1] is None] == []
+
+
+async def test_solar_silent_at_zero_watts_overnight_keeps_gross_power_current(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    freezer: Any,
+) -> None:
+    """D-20 as amended on 2026-12-21: a re-reporting solar silent at 0 W is held.
+
+    The solar of GitHub issue #1 re-reports by day and writes nothing while at 0 W.
+    0.8.1 timed it out 25 s after sunset, so gross power was unavailable all night.
+    """
+    energy_manager.data = {
+        "energy_sources": [
+            {"type": "grid", "stat_rate": "sensor.grid_power"},
+            {"type": "solar", "stat_rate": "sensor.solar_power"},
+        ],
+        "device_consumption": [],
+    }
+    async_set_power(hass, "sensor.grid_power", 400.0)
+    async_set_power(hass, "sensor.solar_power", 900.0)
+    entry = await async_setup_via_flow(hass)
+
+    # Day: both polled every 10 s, the solar value changes at every third poll.
+    for n in range(30):
+        async_set_power(hass, "sensor.solar_power", 1000.0 + n // 3)
+        async_set_power(hass, "sensor.grid_power", 500.0 + n)
+        await hass.async_block_till_done()
+        freezer.tick(timedelta(seconds=5))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+        freezer.tick(timedelta(seconds=5))
+    hub = entry.runtime_data
+    assert hub.modes["sensor.solar_power"].re_reporting is True
+    assert hub.profilers["sensor.solar_power"].stale_after_s() == pytest.approx(25.0)
+
+    # Sunset: 0 W once, then the solar writes nothing for an hour.
+    async_set_power(hass, "sensor.solar_power", 0.0)
+    after_poll: list[str] = []
+    at_tick: list[str] = []
+    night = range(30, 30 + 360)
+    for n in night:
+        async_set_power(hass, "sensor.grid_power", 500.0 + n)
+        await hass.async_block_till_done()
+        after_poll.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        freezer.tick(timedelta(seconds=5))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+        at_tick.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        freezer.tick(timedelta(seconds=5))
+
+    assert "unavailable" not in after_poll + at_tick
+    # Held from the first tick after its 25 s timeout on: gross follows every grid poll.
+    assert after_poll[4:] == [str(500.0 + n) for n in night][4:]
+    state = hass.states.get("sensor.powerguesser_gross_power")
+    assert state.attributes["stale_sources"] == []
+    assert state.attributes["on_change_sources"] == ["sensor.solar_power"]

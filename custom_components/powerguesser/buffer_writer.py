@@ -14,7 +14,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import FLUSH_INTERVAL, RETENTION_FIRST_RUN_S, RETENTION_INTERVAL
 from .engine.buffer import RETENTION_DAYS, BufferDB
-from .engine.settle import STALE_AFTER_S
+from .engine.settle import STALE_AFTER_S, ZERO_W_EPS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,6 +28,8 @@ class ChannelState:
     last_ts_ms: int | None = None
     last_null: bool = False
     stale_marked: bool = False
+    # The last recorded value in W, before rounding; None after a NULL row.
+    last_w: float | None = None
 
 
 class BufferWriter:
@@ -56,7 +58,8 @@ class BufferWriter:
         # leaves solar out of its gap scan); their kept row is written like any
         # other channel's. A channel id keeps its role for good (channels rows are
         # never deleted), so this set only grows — a solar channel that left the
-        # Energy preferences still writes no marker.
+        # Energy preferences still writes no marker. mark_stale also reads it: a
+        # solar channel silent at 0 W gets no stale marker (P1 D-20 as amended).
         self.gap_exempt_channels: frozenset[int] = frozenset()
         # Overflow loss records, in memory only, outside ``_pending``: channel id ->
         # (oldest dropped timestamp, newest dropped row). At most two rows per
@@ -136,6 +139,7 @@ class BufferWriter:
         state.last_ts_ms = ts_ms
         state.last_null = (w_val is None)
         state.stale_marked = False
+        state.last_w = w
 
     @callback
     def mark_gap(self, ch: int, ts_ms: int) -> None:
@@ -144,10 +148,17 @@ class BufferWriter:
         state = self._channel_states.setdefault(ch, ChannelState())
         state.last_ts_ms = ts_ms
         state.last_null = True
+        state.last_w = None
 
     @callback
     def mark_stale(self, now_ms: int) -> None:
-        """Record a NULL stale marker for any silent re-reporting non-metered channel."""
+        """Record a NULL stale marker for any silent re-reporting non-metered channel.
+
+        A solar channel whose last value is 0 W (within ZERO_W_EPS) is skipped: the
+        settle aligner holds it like an on-change source instead of timing it out
+        (P1 D-20 as amended on 2026-12-21), and a replay of the buffer must see the
+        same held value, not a gap.
+        """
         if self._active_channels is None:
             return
         for ch in sorted(self._active_channels):
@@ -156,6 +167,12 @@ class BufferWriter:
             state = self._channel_states.get(ch)
             if state is None or state.last_ts_ms is None or state.last_null or state.stale_marked:
                 continue
+            if (
+                ch in self.gap_exempt_channels
+                and state.last_w is not None
+                and abs(state.last_w) <= ZERO_W_EPS
+            ):
+                continue
             threshold = self.stale_after_ms(ch)
             if now_ms - state.last_ts_ms > threshold:
                 marker_ts = state.last_ts_ms + threshold
@@ -163,6 +180,7 @@ class BufferWriter:
                 state.last_ts_ms = marker_ts
                 state.last_null = True
                 state.stale_marked = True
+                state.last_w = None
 
     async def async_start(self) -> None:
         """Start periodic flush timer, retention timers, and stop listener."""

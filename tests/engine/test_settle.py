@@ -1,5 +1,7 @@
 """Tests for SettleAligner, temporal alignment, and staleness gating."""
 
+import pytest
+
 from custom_components.powerguesser.engine.model import Role
 from custom_components.powerguesser.engine.settle import (
     ON_CHANGE_AFTER_S,
@@ -481,3 +483,105 @@ def test_settle_closer_sample_wait_ignores_on_change_sources() -> None:
 
     aligner.on_tick(56.0)  # battery idle 46 s -> on_change
     assert aligner.on_sample(_G, 1200.0, 57.0, reported=True) is True
+
+
+# --- D-20 as amended on 2026-12-21 (owner, GitHub issue #1 follow-up, debug session
+# interval-stale-reporting-srcs): a re-reporting solar source that is silent at 0 W
+# past its timeout is held at 0 W like an on-change source until it writes again.
+# Grid and battery keep their timeout.
+
+_PV = "sensor.solar"
+_BATTERY = "sensor.battery"
+
+
+def _re_reporting_aligner(roles: dict[str, Role]) -> SettleAligner:
+    """Every source re-reports and times out after 25 s, like a 10 s meter."""
+    detectors = {eid: ReReportDetector() for eid in roles}
+    for detector in detectors.values():
+        detector.mark_re_reporting()
+    return SettleAligner(roles, detectors=detectors, stale_after=lambda _eid: 25.0)
+
+
+def test_a_re_reporting_solar_silent_at_zero_watts_is_held_overnight() -> None:
+    """The solar of GitHub issue #1 writes nothing while at 0 W, 16 h every night.
+
+    It is held at 0 W once its timeout has passed; gross power follows the grid.
+    """
+    aligner = _re_reporting_aligner({_G: Role.GRID, _PV: Role.SOLAR})
+    aligner.on_sample(_PV, 0.0, 100.0, reported=True)
+    assert aligner.on_sample(_G, 300.0, 100.0) is True
+
+    # The grid polls every 10 s; until the solar's timeout has passed it is waited for.
+    assert aligner.on_sample(_G, 301.0, 110.0) is False
+    assert aligner.on_tick(125.0) is False
+    # Silent for 35 s at 0 W: held, which releases the waiting grid sample.
+    assert aligner.on_tick(135.0) is True
+    assert aligner.values == {_G: 301.0, _PV: 0.0}
+
+    for n in range(1, 16 * 360):
+        t = 130.0 + 10.0 * n
+        assert aligner.on_sample(_G, 301.0 + n, t) is True, f"no publish at {t}"
+        aligner.on_tick(t + 5.0)
+        status = aligner.status(t + 5.0)
+        assert status.stale_sources == ()
+        assert status.blocking == ()
+        assert status.on_change_sources == (_PV,)
+        assert status.values == {_G: 301.0 + n, _PV: 0.0}
+
+
+@pytest.mark.parametrize(
+    ("value_w", "held"),
+    [(0.0, True), (0.5, True), (-0.5, True), (0.6, False), (-0.6, False), (150.0, False)],
+)
+def test_only_a_solar_silent_at_zero_watts_is_held(value_w: float, held: bool) -> None:
+    """At most 0.5 W either way is 0 W (ZERO_W_EPS); a silent solar above it times out."""
+    aligner = _re_reporting_aligner({_G: Role.GRID, _PV: Role.SOLAR})
+    aligner.on_sample(_PV, value_w, 100.0, reported=True)
+    aligner.on_sample(_G, 300.0, 100.0)
+    aligner.on_sample(_G, 301.0, 120.0)
+    aligner.on_tick(126.0)
+    status = aligner.status(126.0)
+    assert (_PV in status.on_change_sources) is held
+    assert (_PV in status.stale_sources) is not held
+    assert (status.blocking == ()) is held
+
+
+@pytest.mark.parametrize("role", [Role.BATTERY, Role.GRID])
+def test_a_battery_or_grid_silent_at_zero_watts_still_times_out(role: Role) -> None:
+    """Only solar is held: a silent battery or grid at 0 W keeps its failure detection."""
+    aligner = _re_reporting_aligner({_PV: Role.SOLAR, _BATTERY: role})
+    aligner.on_sample(_BATTERY, 0.0, 100.0, reported=True)
+    aligner.on_sample(_PV, 1500.0, 100.0, reported=True)
+    aligner.on_sample(_PV, 1500.0, 120.0, reported=True)
+    assert aligner.on_tick(126.0) is True
+    status = aligner.status(126.0)
+    assert status.stale_sources == (_BATTERY,)
+    assert _BATTERY in status.blocking
+    assert _BATTERY not in status.on_change_sources
+
+
+def test_the_next_write_of_a_held_solar_makes_it_gate_again() -> None:
+    """In the morning the solar writes again and the settle waits for it as before."""
+    aligner = _re_reporting_aligner({_G: Role.GRID, _PV: Role.SOLAR})
+    aligner.on_sample(_PV, 0.0, 100.0, reported=True)
+    aligner.on_sample(_G, 300.0, 100.0)
+    aligner.on_sample(_G, 301.0, 120.0)
+    assert aligner.on_tick(135.0) is True
+    assert aligner.on_sample(_G, 302.0, 140.0) is True
+
+    assert aligner.on_sample(_PV, 40.0, 145.0) is False
+    assert aligner.status(145.0).on_change_sources == ()
+    assert aligner.on_sample(_G, 303.0, 150.0) is True
+    assert aligner.values == {_G: 303.0, _PV: 40.0}
+    # The solar is waited for again: the grid alone does not publish.
+    assert aligner.on_sample(_G, 304.0, 160.0) is False
+    assert aligner.on_sample(_PV, 41.0, 161.0) is True
+
+    # Back at 0 W and silent: held again once its timeout has passed.
+    aligner.on_sample(_PV, 0.0, 170.0)
+    assert aligner.on_sample(_G, 305.0, 170.0) is True
+    assert aligner.on_sample(_G, 306.0, 190.0) is False
+    assert aligner.on_tick(196.0) is True
+    status = aligner.status(196.0)
+    assert status.on_change_sources == (_PV,)
+    assert status.stale_sources == ()
