@@ -2,6 +2,7 @@
 
 import json
 import logging
+import sqlite3
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.recorder import get_instance, is_entity_recorded
@@ -83,11 +84,44 @@ class BootstrapRunner:
         current.update(fields)
         self.hub.bootstrap_coordinator.async_set_updated_data(current)
 
+    async def _async_remove_false_gaps(self) -> bool:
+        """Run the one-off cleanup of the false gap rows written before 0.8.1.
+
+        Runs in the executor, once per buffer (BufferDB.remove_false_gaps), before any
+        import of this run. Returns True if rows were removed, so the report is computed
+        again.
+        """
+        db = self.hub.writer.db
+        try:
+            removed = await self.hass.async_add_executor_job(db.remove_false_gaps)
+        except sqlite3.Error as err:
+            _LOGGER.warning(
+                "Cleanup of false gap rows in the history stopped (%s); it runs again at the next start",
+                err,
+            )
+            return False
+        if not removed:
+            return False
+        names = {
+            row[0]: row[1]
+            for row in await self.hass.async_add_executor_job(db.channel_rows)
+        }
+        for ch, count in sorted(removed.items()):
+            _LOGGER.info(
+                "Removed %d false gap rows from the history of %s",
+                count,
+                names.get(ch, f"channel {ch}"),
+            )
+        return any(removed.values())
+
     async def async_run(self) -> None:
         """Run the bootstrap import process."""
         # Loaded by the awaited hub setup, so waiting and the stored report publish together
         stored_report = dict(self.hub._stored_bootstrap_report)
         self._publish(status="waiting", **stored_report)
+
+        # Before the gate: the cleanup must finish before this run imports anything
+        history_cleaned = await self._async_remove_false_gaps()
 
         await self.hub._bootstrap_gate.wait()
         self._publish(status="running")
@@ -272,7 +306,7 @@ class BootstrapRunner:
             if not processed_any:
                 break
 
-        if channels_imported_this_run or not stored_report:
+        if channels_imported_this_run or history_cleaned or not stored_report:
             report = await self._async_compute_and_store_report(recorder_instance)
             self._publish(status="done", **report)
         else:

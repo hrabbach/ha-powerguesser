@@ -1543,3 +1543,37 @@ test("gridLineSeriesReasons: a line there from the first populated frame and a s
     [],
   );
 });
+
+test("gridLineSeriesReasons: a not-present first mark is not the geometry reference", async () => {
+  const { gridLineSeriesReasons } = await import("../dev/audit.ts");
+  const frame = (over: Record<string, unknown> = {}) => ({
+    ready: true,
+    present: true,
+    text: "x",
+    top: 10,
+    left: 16,
+    width: 256,
+    height: 36,
+    ...over,
+  });
+  const mark = (when: string, over: Record<string, unknown> = {}) => ({ when, sample: frame(over) });
+  // The first mark is taken while the card is still loading (an empty box); the
+  // first present mark is the geometry reference and two equal present marks
+  // after it pass. Reading the loading mark as the reference would raise a false
+  // V11 shift of the real 10 px box.
+  assert.deepEqual(
+    gridLineSeriesReasons(
+      [frame(), frame()],
+      [mark("before", { present: false, top: 0, left: 0, width: 0, height: 0 }), mark("a"), mark("b")],
+    ),
+    [],
+  );
+  // A present line that moves 1 px after the reference is still reported.
+  assert.match(
+    gridLineSeriesReasons(
+      [frame(), frame()],
+      [mark("before", { present: false, top: 0, left: 0, width: 0, height: 0 }), mark("a"), mark("b", { top: 11 })],
+    ).join("|"),
+    /V11.*at "b"/,
+  );
+});

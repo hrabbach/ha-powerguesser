@@ -37,6 +37,8 @@ import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSyn
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { assertNotBlank } from "../blank-check.ts";
+
 const here = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(here, "../../..");
 const CONFIG_DIR = resolve(here, "config");
@@ -1228,7 +1230,11 @@ async function runStale(token) {
   );
 
   mkdirSync(dirname(STALE_SCREENSHOT), { recursive: true });
+  // Delete any older stale-banner shot first so a left-over file can never pass
+  // as this run's evidence, then reject a blank image (CLEAN-08).
+  rmSync(STALE_SCREENSHOT, { force: true });
   await runBrowser(["screenshot", "--json", "--output", STALE_SCREENSHOT, "--full-page"]);
+  assertNotBlank(STALE_SCREENSHOT);
   console.log(`stale: screenshot ${STALE_SCREENSHOT}`);
 
   const beforeClick = await panelState();
@@ -2426,7 +2432,7 @@ const PRESS_SAVE_AND_TEST_BODY = `
     return el.tagName === 'BUTTON' && (el.textContent || '').trim() === 'Save and test';
   });
   if (!button) { return { clicked: false }; }
-  var disabled = button.disabled === true;
+  var disabled = button.getAttribute('aria-disabled') === 'true';
   button.click();
   return { clicked: true, disabled: disabled };`;
 
@@ -2681,19 +2687,29 @@ async function runLinks(token) {
     mkdirSync(STALE_COPY_DIR, { recursive: true });
     cpSync(resolve(REPO, "custom_components/powerguesser"), STALE_INTEGRATION_DIR, { recursive: true });
     const aside = `${STALE_BUNDLE}.renamed`;
-    renameSync(STALE_BUNDLE, aside);
-    await restartOnCopy(token);
-    const missing = await readConfigureDialog();
-    info(`L6 bundle renamed, dialog text: ${JSON.stringify(missing.text)}`);
-    const missingText = String(missing.text ?? "");
+    let missingText = "";
+    let missingAnchors = [];
+    try {
+      renameSync(STALE_BUNDLE, aside);
+      await restartOnCopy(token);
+      const missing = await readConfigureDialog();
+      info(`L6 bundle renamed, dialog text: ${JSON.stringify(missing.text)}`);
+      missingText = String(missing.text ?? "");
+      missingAnchors = missing.anchors ?? [];
+    } finally {
+      // A failed check above must still leave a usable container: restore the
+      // bundle name and restart the integration onto the restored copy.
+      if (existsSync(aside)) {
+        renameSync(aside, STALE_BUNDLE);
+        await restartOnCopy(token);
+      }
+    }
     const secondOk =
       missingText.includes("the panel is not available right now") &&
       missingText.includes("powerguesser.learn") &&
       missingText.includes("powerguesser.backfill_device") &&
-      (missing.anchors ?? []).length === 0;
+      missingAnchors.length === 0;
 
-    renameSync(aside, STALE_BUNDLE);
-    await restartOnCopy(token);
     const back = await readConfigureDialog();
     info(`L6 bundle restored, dialog text: ${JSON.stringify(back.text)}`);
     const backText = String(back.text ?? "");

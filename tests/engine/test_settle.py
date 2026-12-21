@@ -313,9 +313,9 @@ def test_settle_aligner_custom_stale_after() -> None:
 # a real sample before the next 10 s tick) used to lock the aligner into emitting on the
 # inverter with grid/battery from the previous cycle, permanently.
 
-_INV = "sensor.inverter_input_power"
-_BAT = "sensor.battery_real_power"
-_GRID = "sensor.real_energy_consumption"
+_INV = "sensor.solar_power"
+_BAT = "sensor.battery_power"
+_GRID = "sensor.grid_power"
 _ROLES = {_GRID: Role.GRID, _INV: Role.SOLAR, _BAT: Role.BATTERY}
 _OFFSET = {_INV: 0.0, _BAT: 1.5, _GRID: 3.0}
 _PERIOD = 32.0

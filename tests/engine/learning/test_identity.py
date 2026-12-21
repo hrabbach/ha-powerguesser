@@ -552,7 +552,7 @@ def _states_json(art: SignatureArtefact) -> str:
 
 
 def test_detection_differs_switched_pair_compares_states_only() -> None:
-    """A switched pair keeps the Phase 4 rule: states decide, nothing else."""
+    """A switched pair on one grid keeps the Phase 4 rule: its states decide."""
     from custom_components.powerguesser.engine.learning.artefact import (
         detection_differs,
     )
@@ -588,6 +588,59 @@ def test_detection_differs_program_pair_compares_the_stage_template() -> None:
     assert detection_differs(a.to_dict(), same.to_dict()) is False
     assert detection_differs(a.to_dict(), moved_level.to_dict()) is True
     assert detection_differs(a.to_dict(), moved_dur.to_dict()) is True
+
+
+def _with_extraction(art: SignatureArtefact, **changes: Any) -> dict[str, Any]:
+    d = art.to_dict()
+    d["extraction"] = {**d["extraction"], **changes}
+    return d
+
+
+@pytest.mark.parametrize("kind", ["switched", "program"])
+def test_detection_differs_counts_a_changed_grid(kind: str) -> None:
+    """The same learned states on another detection grid differ (GitHub issue #1).
+
+    A device whose active version was learned on another grid is unavailable with
+    grid_mismatch. After an interval change (0.8.1 measures a source written twice
+    per poll at its real interval, 0.8.0 at half of it) a relearn with the same
+    states must still be offered, or the device has no way back.
+    """
+    from custom_components.powerguesser.engine.learning.artefact import (
+        detection_differs,
+    )
+
+    if kind == "switched":
+        art = _make_test_artefact("a", "A", 1900, 2000, 2100, 90, 120, 150)
+    else:
+        art = _program_art("p1", [(2000.0, 20), (150.0, 30)])
+    active = _with_extraction(art, grid_s=5)
+
+    assert detection_differs(active, _with_extraction(art, grid_s=10)) is True
+    assert detection_differs(active, _with_extraction(art, grid_s=5)) is False
+    # The grid is compared as the detector reads it (whole seconds)
+    assert detection_differs(active, _with_extraction(art, grid_s=5.0)) is False
+    # Other extraction settings move from run to run and decide nothing
+    assert (
+        detection_differs(
+            active,
+            _with_extraction(art, grid_s=5, edge_threshold_w=999, merge_samples=3, pair_tol=0.5),
+        )
+        is False
+    )
+
+
+def test_detection_differs_reads_a_missing_grid_like_the_detector() -> None:
+    """A version without a grid is read as grid 0, as the detector reads it: it differs
+    from one with a grid, and two without a grid are equal."""
+    from custom_components.powerguesser.engine.learning.artefact import (
+        detection_differs,
+    )
+
+    art = _make_test_artefact("a", "A", 1900, 2000, 2100, 90, 120, 150)
+    legacy = art.to_dict()
+    legacy["extraction"] = {}
+    assert detection_differs(legacy, art.to_dict()) is True
+    assert detection_differs(legacy, dict(legacy)) is False
 
 
 def test_fingerprint_switched_unchanged_and_program_adds_session_stages() -> None:

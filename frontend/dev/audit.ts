@@ -4194,6 +4194,12 @@ function accentNear(el: Element): [number, number, number, number] | null {
   return color;
 }
 
+/** The panel's own two-pane switch width (WIDE_MIN_PX in
+ *  frontend/src/panel.ts:199, measured on the panel body at panel.ts:634). The
+ *  audit must use the same breakpoint: a 900 px literal would judge an 840-899 px
+ *  viewport wrongly. */
+const TWO_PANE_MIN_PX = 840;
+
 /** V1 to V7 for the deep-link surface (plan 23-01 Task 4). Returns [] for any
  *  scenario that is not one of its twelve. */
 export function deepLinkReasons(): string[] {
@@ -4262,7 +4268,7 @@ export function deepLinkReasons(): string[] {
     }
   }
   if (spec.list === true) {
-    const wide = window.innerWidth >= 900;
+    const wide = window.innerWidth >= TWO_PANE_MIN_PX;
     const visible = (tag: string): boolean => {
       const host = hostOf(tag);
       return host !== undefined && host.getClientRects().length > 0;
@@ -4504,9 +4510,15 @@ export function gridLineSeriesReasons(
       );
     }
   }
-  const [reference, ...later] = marks;
-  if (reference !== undefined) {
-    for (const mark of later) {
+  // The geometry reference is the first mark whose sample is present: a mark
+  // taken while the card is still loading has no box to compare against, and
+  // using it would raise a false V11 layout shift. Only the marks after the
+  // reference are compared; a mark that is not present after the reference is
+  // still reported as gone.
+  const referenceIndex = marks.findIndex((mark) => mark.sample.present);
+  if (referenceIndex !== -1) {
+    const reference = marks[referenceIndex];
+    for (const mark of marks.slice(referenceIndex + 1)) {
       for (const field of ["top", "left", "width", "height"] as const) {
         const moved = Math.abs(mark.sample[field] - reference.sample[field]);
         if (moved > 0.5) {

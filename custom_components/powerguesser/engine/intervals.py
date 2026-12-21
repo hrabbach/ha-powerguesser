@@ -7,7 +7,7 @@ from enum import StrEnum
 import math
 import statistics
 
-from .settle import STALE_AFTER_S, ReReportDetector
+from .settle import BURST_GAP_S, STALE_AFTER_S, ReReportDetector, same_sample
 
 WINDOW = 120
 MIN_DELTAS = 20
@@ -15,6 +15,10 @@ STALE_FACTOR = 2.5
 FALLBACK_INTERVAL_S = 30.0
 ZERO_W_EPS = 0.5
 PUBLISH_HYSTERESIS_S = 1.0
+# The burst rule (BURST_GAP_S, BURST_MAX_S, same_sample) lives in settle.py, so the
+# shared ReReportDetector groups writes into the same samples as this profiler.
+# The detection grid is the effective interval in whole seconds and is divided by.
+MIN_EFFECTIVE_S = 1.0
 
 
 class Mode(StrEnum):
@@ -92,7 +96,10 @@ class ProfileSnapshot:
 
 
 class IntervalProfiler:
-    """Measures native sample intervals live per source."""
+    """Measures native sample intervals live per source.
+
+    A burst of writes is one sample, timed at its first write.
+    """
 
     def __init__(self, detector: ReReportDetector | None = None) -> None:
         """Initialize profiler over a shared or private ReReportDetector."""
@@ -102,6 +109,7 @@ class IntervalProfiler:
         self._deltas: deque[float] = deque(maxlen=WINDOW)
         self.prev_ts: float | None = None
         self.prev_w: float | None = None
+        self._burst_start_ts: float = 0.0
         self._published_median: float | None = None
         self._restored_median: float | None = None
         self._restored_p90: float | None = None
@@ -136,7 +144,7 @@ class IntervalProfiler:
 
     @property
     def last_ts(self) -> float | None:
-        """Timestamp of the most recent observed sample."""
+        """Timestamp of the most recent write, also inside a burst."""
         return self.prev_ts
 
     def stale_after_s(self) -> float:
@@ -156,7 +164,12 @@ class IntervalProfiler:
         p90_s: float | None,
         mode: Mode | str,
     ) -> None:
-        """Seed profiler from persisted Store data across restarts."""
+        """Seed profiler from persisted Store data across restarts.
+
+        A median below BURST_GAP_S is dropped and only the mode is restored: no source
+        can have one, but up to 0.8.0 bursts were stored that way. A restored
+        re_reporting mode puts the shared detector on trial (D-24 as amended).
+        """
         if not (
             isinstance(median_s, (int, float))
             and math.isfinite(median_s)
@@ -169,7 +182,9 @@ class IntervalProfiler:
             except ValueError:
                 raise ValueError(f"Unknown mode: {mode}")
         if mode == Mode.RE_REPORTING:
-            self.detector.mark_re_reporting()
+            self.detector.mark_re_reporting(on_trial=True)
+        if median_s < BURST_GAP_S:
+            return
         self._restored_median = float(median_s)
         self._restored_p90 = (
             float(p90_s)
@@ -180,26 +195,34 @@ class IntervalProfiler:
         self._published_median = self._restored_median
 
     def observe(self, ts_s: float, *, reported: bool, w: float | None) -> bool:
-        """Observe a live sample. Returns True if mode, median_s, or restored status changed."""
+        """Observe a live write. Returns True if mode, median_s, or restored status changed.
+
+        An unavailable write (w is None) ends a burst and never borders a counted delta.
+        A write that is not newer than the last one is ignored. Every write also goes
+        to the shared detector, which classes the source (D-24).
+        """
         old_mode = self.mode
         old_published = self._published_median
         old_restored = self._restored
 
-        if reported:
-            self.detector.observe_report(ts_s)
+        self.detector.observe(
+            ts_s, w, reported=reported, timeout_s=self.stale_after_s()
+        )
 
         current_mode = self.mode
 
-        if self.prev_ts is not None and ts_s > self.prev_ts:
-            if self.prev_w is not None and w is not None:
-                delta = ts_s - self.prev_ts
-                # While ON_CHANGE, skip deltas starting at 0 W (e.g. solar at night)
-                if current_mode == Mode.ON_CHANGE and abs(self.prev_w) <= ZERO_W_EPS:
-                    pass
-                else:
-                    self._deltas.append(delta)
-
         if self.prev_ts is None or ts_s > self.prev_ts:
+            same_burst = self.prev_ts is not None and same_sample(
+                ts_s, w, self.prev_ts, self.prev_w, self._burst_start_ts
+            )
+            if not same_burst and self.prev_w is not None and w is not None:
+                # While ON_CHANGE, skip deltas starting at 0 W (e.g. solar at night).
+                # The last write of a burst decides: its value is the one held since.
+                at_zero = abs(self.prev_w) <= ZERO_W_EPS
+                if not (current_mode == Mode.ON_CHANGE and at_zero):
+                    self._deltas.append(ts_s - self._burst_start_ts)
+            if not same_burst:
+                self._burst_start_ts = ts_s
             self.prev_ts = ts_s
             self.prev_w = w
 
@@ -246,10 +269,13 @@ class IntervalProfiler:
 
 
 def effective_interval(gross_profiles: Iterable[SourceProfile]) -> tuple[float, bool]:
-    """Calculate effective gross sample interval (D-13, D-23). Returns (interval_s, assumed)."""
+    """Calculate effective gross sample interval (D-13, D-23), at least MIN_EFFECTIVE_S.
+
+    Returns (interval_s, assumed).
+    """
     medians = [p.median_s for p in gross_profiles if p.median_s is not None]
     if medians:
-        return (max(medians), False)
+        return (max(MIN_EFFECTIVE_S, *medians), False)
     return (FALLBACK_INTERVAL_S, True)
 
 

@@ -1533,6 +1533,27 @@ def test_pytest_docs_job_shape() -> None:
         assert (_REPO_ROOT / rel).is_file(), f"PYTEST_DOC_TESTS entry {rel} is missing"
 
 
+def test_pytest_jobs_runner_tags() -> None:
+    """CI-05 (D-26): the three pytest jobs are pinned to aws + x86-64, durations stays on docker.
+
+    A pipeline created from this branch can only place ``pytest``, ``pytest-docs``
+    and ``receiver-test`` on a runner that carries both ``aws`` and ``x86-64``
+    (the pin test compares the sorted list, so the order in the file is free),
+    while ``pytest-durations`` keeps its single ``docker`` tag for disk. The
+    release gate's job names (``pytest N/6``) stay valid only with six shards,
+    so the count is pinned here too.
+    """
+    ci = _gitlab_ci()
+
+    for job_name in ("pytest", "pytest-docs", "receiver-test"):
+        job = ci[job_name]
+        assert job.get("tags"), f"{job_name} needs a runner-tag list"
+        assert sorted(job["tags"]) == ["aws", "x86-64"], (job_name, job["tags"])
+
+    assert sorted(ci["pytest-durations"]["tags"]) == ["docker"]
+    assert ci["pytest"]["parallel"] == 6
+
+
 def test_doc_reading_tests_run_in_pytest_docs() -> None:
     """Every test module reading docs/README/CONTRIBUTING/NOTICE/LICENSE/.github (or importing one) runs in pytest-docs."""
     _gitlab_ci()
@@ -1873,3 +1894,17 @@ def test_ci_docs_name_the_scoping_jobs() -> None:
         assert "changes-summary" in text, f"{rel} does not name changes-summary"
         assert "pytest-docs" in text, f"{rel} does not name pytest-docs"
         assert module_name not in text, f"{rel} names the private module {module_name}"
+
+
+def test_changes_summary_runs_the_leak_scan() -> None:
+    """The always-run job runs the shape leak scan, and its MR rule has no changes list."""
+    job = _gitlab_ci()["changes-summary"]
+
+    script = job["script"]
+    assert "python3 ci/changes_summary.py" in script
+    assert "python3 ci/leak_scan.py" in script
+    assert script.index("python3 ci/leak_scan.py") > script.index("python3 ci/changes_summary.py")
+
+    mr_rules = [rule for rule in job["rules"] if "merge_request_event" in rule.get("if", "")]
+    assert mr_rules, "changes-summary needs a merge-request rule"
+    assert all("changes" not in rule for rule in mr_rules)

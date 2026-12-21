@@ -39,7 +39,8 @@ tests/
   └─ fixtures/                    Synthetic data, Energy prefs variants, LLM cassettes
 scripts/                          Dev-only tools (never imported by the integration):
                                   llm_spike.py, tune_offline.py, render_accuracy_table.py
-ci/                               CI shell scripts + .test_durations (shard timings)
+ci/                               CI shell scripts, the durations merge script
+                                  + .test_durations (shard timings)
 .githooks/                        Version-controlled git hooks (pre-commit)
 .github/workflows/                Workflows for the public GitHub mirror
 docs/                             Documentation, release notes (releases/), validation report
@@ -49,8 +50,9 @@ hacs.json                         Marketplace/HACS metadata (min HA 2026.11.0)
 
 The public GitHub repository carries an allowlisted subset of this tree: it omits
 `.gitlab-ci.yml`, `.githooks/`, the maintainer-only CI scripts (`ci/export_github.sh`,
-`ci/privacy_gate.sh`) and the maintainer's release runbook. Commands below that need those
-files are marked "maintainer repository".
+`ci/privacy_gate.sh`, `ci/leak_scan.py`, `ci/leak_check_local.py`, `ci/merge_durations.py`)
+and the maintainer's release runbook. Commands
+below that need those files are marked "maintainer repository".
 
 The hard architectural boundary is `engine/`: it must stay free of `homeassistant`
 imports so it can run in a separate low-priority worker process and be tested without a
@@ -237,7 +239,7 @@ endings from a Windows checkout):
 ```bash
 # musl gate, in the real HA container image
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
-  --entrypoint sh ghcr.io/home-assistant/home-assistant:2026.12.1 ci/musl_gate.sh
+  --entrypoint sh ghcr.io/home-assistant/home-assistant:2026.12.2 ci/musl_gate.sh
 
 # CI pytest job, in the same image CI uses
 MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
@@ -260,6 +262,12 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
   tooling (scripts/, tests/) may use more, but never under `custom_components/`.
 - **No network in tests.** LLM calls go through `aioclient_mock` and recorded cassettes;
   CI runs with no LLM variables set and fails if any are present.
+- **Tests use invented entity IDs.** A new invented ID goes on
+  `ci/invented_entity_ids.txt`, and `python ci/leak_scan.py --list-unlisted` prints the
+  candidates locally. That list is not part of the public repository (maintainer
+  repository), so a maintainer adds the line when a contribution brings a new invented ID.
+  The shape leak scan (`ci/leak_scan.py`) reads the list together with the database-file,
+  store-content and raw-sample shape classes.
 - **Lint/format:** no linter or formatter config is committed and CI has no lint job.
   Ruff and mypy are used locally (unpinned; `.ruff_cache/` is gitignored) with Home
   Assistant's own style as the reference. The merge-request code review (see below) is
@@ -278,6 +286,41 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" -w /repo \
 - Plain branch pushes — including direct commits to `main` — create **no CI pipeline**.
   CI runs on merge requests, version tags, and manual/web/scheduled runs, so land work
   through an MR to get a pipeline.
+
+### The local leak check (maintainer repository)
+
+The pre-commit hook has a second purpose. On **every** branch, before the base-branch
+rule above, it runs `ci/leak_check_local.py` over what the commit adds, so a real entity
+id, a household name, a copied sample run, store content or a database file cannot enter
+history unnoticed. CI sees shapes only, and `.planning/` commits never reach a pipeline,
+so this local check is where the real data is compared.
+
+- **The data path** is the git setting `powerguesser.dataDir` of this clone, set once
+  with `git config powerguesser.dataDir <path>`. The check copies `buffer.sqlite` (with
+  `-wal` and `-shm`) out of that directory, reads the copy and deletes it; the directory
+  itself is never written. An unset, missing or empty data path fails the commit — this
+  is deliberate (D-15). Output is the class and the path only, never the matched text.
+- **Names are read at run time** from the stores (under `name`, `label`, `title` and
+  `new_device_name`) and are never written into the repository. The optional
+  `<data-dir>-notes/names.txt` adds names the stores do not hold (persons, rooms); without
+  it a run says it covers store names only.
+- **The word list `ci/generic_words.txt`** switches the name check on. While it is not
+  committed, every run says that names are not checked yet and the commit goes on;
+  committing the list (the owner's decision, plan 25-06) turns the check on, with no
+  other change. A whole name is exempt when all its words are on the list, and a single
+  word when it is on it. The list is read from git's index, so an unstaged edit exempts
+  nothing.
+- **One-time skip:** `LEAK_CHECK_SKIP=1 git commit ...` prints that the check was skipped
+  and lets the commit through.
+- **What it does not see:** samples that were converted or summed, because it finds exact
+  copies only (12 or more numbers in a row, matched in groups of 8 against a channel);
+  and single words under four letters, which count only as part of a whole name or when
+  they stand in `names.txt`.
+
+Before a release the same check runs over the whole tracked tree and the dry-run export:
+`python ci/leak_check_local.py --all --tree <export>` (step 1d of the release gate).
+`python ci/leak_check_local.py --commits <range>` judges every commit of a range, so a
+branch can be checked before it is pushed.
 
 ## Merge request process
 
@@ -316,14 +359,14 @@ Stages: `review` → `validate` → `release`.
 | Job | Stage | What it does |
 | --- | --- | --- |
 | `code-review` | review | MR-only, advisory (`allow_failure: true`). Runs a pinned, checksum-verified LLM review tool over the MR diff and posts the comments back. Credentials come from masked CI variables; every failure path is loud and posts nothing. |
-| `changes-summary` | validate | Merge requests and web pipelines; always runs on merge requests. Prints each changed path with the jobs it selects and fails closed on an unknown path or an unreadable diff. |
-| `hassfest` | validate | Official `ghcr.io/home-assistant/hassfest` image (pinned to `2026.12.1`) — Home Assistant's integration validator. |
-| `musl-gate` | validate | `ci/musl_gate.sh` inside the pinned HA `2026.12.1` container image: manifest requirements limited to numpy/scipy, real amd64 install under HA's constraint file, aarch64-musl dry-run resolve. |
-| `pytest` | validate | `python:3.14` image, `parallel: 6` shards via pytest-split (`ci/pytest.sh`), 30 min job timeout per shard and a 600 s per-test timeout (pytest-timeout). Shard balance comes from the committed `ci/.test_durations`. |
-| `pytest-docs` | validate | Merge requests only: runs the doc-reading test files in one unsplit pass on one runner (`sh ci/pytest.sh $PYTEST_DOC_TESTS`) when docs, README/CONTRIBUTING/NOTICE/LICENSE, `.github` or frontend files change. |
-| `pytest-durations` | validate | Manual job that reruns the suite unsplit and uploads a fresh `ci/.test_durations` artifact. Run it after a large change in the suite's shape, then download and commit the file. |
+| `changes-summary` | validate | Merge requests and web pipelines; always runs on merge requests. Prints each changed path with the jobs it selects and fails closed on an unknown path or an unreadable diff. It also runs the shape leak scan, so a merge request that changes only `.planning/` (which selects no other job) is still scanned. |
+| `hassfest` | validate | Official `ghcr.io/home-assistant/hassfest` image (pinned to `2026.12.2`) — Home Assistant's integration validator. |
+| `musl-gate` | validate | `ci/musl_gate.sh` inside the pinned HA `2026.12.2` container image: manifest requirements limited to numpy/scipy, real amd64 install under HA's constraint file, aarch64-musl dry-run resolve. |
+| `pytest` | validate | `python:3.14` image, `parallel: 6` shards via pytest-split (`ci/pytest.sh`), 30 min job timeout per shard and a 600 s per-test timeout (pytest-timeout). Pinned to the AWS runners (`tags: [aws, x86-64]`), so all six shards run on one kind of host and `ci/.test_durations` balances them. Shard balance comes from the committed `ci/.test_durations`; each shard also uploads the timings it measured as `ci/.test_durations.part.<shard>` (kept 1 day), which the merge job below turns into that file. |
+| `pytest-docs` | validate | Merge requests only: runs the doc-reading test files in one unsplit pass on one AWS runner (`tags: [aws, x86-64]`, `sh ci/pytest.sh $PYTEST_DOC_TESTS`) when docs, README/CONTRIBUTING/NOTICE/LICENSE, `.github` or frontend files change. |
+| `pytest-durations` | validate | Manual job (`allow_failure: true`, 10 min timeout) that merges the six `ci/.test_durations.part.*` artifacts of the `pytest` shards into a fresh `ci/.test_durations` with `ci/merge_durations.py`, and uploads it for one week. Stays on the persistent docker hosts (`tags: [docker]`); it runs no tests, so the host only has to run a stdlib script. Run it once the branch's shards are done, then download and commit the file. |
 | `frontend` | validate | `node:26-slim`: `npm ci`, `npm run typecheck`, `npm test`; rebuilds the panel bundle and fails on any drift from the committed bundle (`git diff --exit-code` / untracked-file check) or a token-pattern hit in the bundle. |
-| `export-dry-run` | validate | `ci/export_github.sh dry-run` — builds and leak-scans the public tree (tokens, private hostnames, personal home paths, the panel bundle and any `.map` file) on merge requests that change an exported file, and on web and scheduled pipelines, so a leak is caught on the branch, not at release time. |
+| `export-dry-run` | validate | `ci/export_github.sh dry-run` — builds and leak-scans the public tree (tokens, private hostnames, personal home paths, the panel bundle and any `.map` file, plus the shape classes database files, PowerGuesser store contents, long runs of raw samples and unlisted entity IDs) on merge requests that change an exported file, and on web and scheduled pipelines, so a leak is caught on the branch, not at release time. |
 | `release-check` | validate | Tag pipelines only (`interruptible: false`). `ci/release_check.sh "$CI_COMMIT_TAG"` followed by `ci/privacy_gate.sh` (refuses a release while a privacy-document controller fact is still a placeholder). |
 | `export-github` | release | Tag pipelines only (`interruptible: false`), after `release-check` (and, in a forced run, the other validate jobs). `ci/export_github.sh publish` pushes the public tree and tag to the GitHub mirror. |
 

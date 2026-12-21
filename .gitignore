@@ -11,3 +11,9 @@ frontend/node_modules/
 frontend/.npm/
 frontend/dev/ha/config/
 .planning/tmp/
+# Per-shard pytest-split duration parts: build output, merged into
+# ci/.test_durations by the manual pytest-durations job, never committed. The
+# pending/stamp pair is ci/pytest.sh's guard that a part was really written.
+ci/.test_durations.part.*
+ci/.durations-pending.*
+ci/.durations-seed.*

@@ -10,37 +10,135 @@ STALE_AFTER_S = 90.0
 ON_CHANGE_AFTER_S = 45.0
 REREPORT_MIN_COUNT = 3
 REREPORT_WINDOW_S = 600.0
+# One poll can write an entity several times within milliseconds. Writes less than
+# BURST_GAP_S apart are one sample. BURST_MAX_S ends a burst, so a source that really
+# writes this fast still gets an interval.
+BURST_GAP_S = 0.5
+BURST_MAX_S = 2.0
+
+
+def same_sample(
+    ts: float,
+    w: float | None,
+    prev_ts: float,
+    prev_w: float | None,
+    start_ts: float,
+) -> bool:
+    """True when a write belongs to the sample begun at start_ts (the burst rule).
+
+    Unavailable writes (w is None) are never part of a burst of values; a burst of them
+    is a sample of its own.
+    """
+    return (
+        (w is None) == (prev_w is None)
+        and ts - prev_ts < BURST_GAP_S
+        and ts - start_ts < BURST_MAX_S
+    )
 
 
 @dataclass(slots=True)
 class ReReportDetector:
-    """Tracks state_reported events to classify an entity as re-reporting (D-24)."""
+    """Classifies an entity as re-reporting from its unchanged samples (D-24).
+
+    Writes are grouped into samples by the burst rule. A sample with a state_reported
+    write and no write that changed the value is unchanged; three unchanged samples
+    within REREPORT_WINDOW_S set the class, which then stays. A class restored from the
+    store is on trial: three unchanged samples confirm it, and a silence longer than the
+    timeout that ends in a new value clears it (D-24 as amended on 2026-12-20).
+    """
 
     re_reporting: bool = False
+    on_trial: bool = False
     _reports: deque[float] = field(
         default_factory=lambda: deque(maxlen=REREPORT_MIN_COUNT),
         init=False,
         repr=False,
     )
+    _last_ts: float | None = field(default=None, init=False, repr=False)
+    _last_w: float | None = field(default=None, init=False, repr=False)
+    _start_ts: float = field(default=0.0, init=False, repr=False)
+    # The running sample: changed the value, counted as unchanged, follows a silence.
+    _changed: bool = field(default=False, init=False, repr=False)
+    _counted: bool = field(default=False, init=False, repr=False)
+    _after_silence: bool = field(default=False, init=False, repr=False)
+
+    def observe(
+        self,
+        ts: float,
+        w: float | None,
+        *,
+        reported: bool,
+        timeout_s: float = STALE_AFTER_S,
+    ) -> bool:
+        """Observe one write. Returns True only when the class changes.
+
+        A write that is not newer than the last one is ignored, so the profiler and the
+        aligner can both pass the same write. A state_reported write is unchanged; a
+        state_changed write changes the value only if w differs. timeout_s is the
+        entity's staleness timeout.
+        """
+        if self._last_ts is not None and ts <= self._last_ts:
+            return False
+        changed = not reported and (self._last_ts is None or w != self._last_w)
+        if self._last_ts is None or not same_sample(
+            ts, w, self._last_ts, self._last_w, self._start_ts
+        ):
+            self._after_silence = (
+                self._last_ts is not None
+                and self._last_w is not None
+                and ts - self._last_ts > timeout_s
+            )
+            self._start_ts = ts
+            self._changed = False
+            self._counted = False
+        self._last_ts = ts
+        self._last_w = w
+        if changed:
+            return self._sample_changed(w)
+        if reported and not self._changed and not self._counted:
+            return self._count(ts)
+        return False
 
     def observe_report(self, ts: float) -> bool:
-        """Observe a state_reported timestamp. Returns True only on flip."""
-        if self.re_reporting:
+        """Observe a state_reported write, so the value is unchanged. True on flip."""
+        return self.observe(ts, self._last_w, reported=True)
+
+    def mark_re_reporting(self, *, on_trial: bool = False) -> None:
+        """Set the class without counting; on_trial for a class restored from the store.
+
+        A class already set by counting is not put back on trial.
+        """
+        self.on_trial = on_trial and (self.on_trial or not self.re_reporting)
+        self.re_reporting = True
+
+    def _count(self, ts: float) -> bool:
+        """Count the running sample as unchanged. True only on flip."""
+        if self.re_reporting and not self.on_trial:
             return False
-        if self._reports and ts <= self._reports[-1]:
-            return False
+        self._counted = True
         self._reports.append(ts)
         if (
             len(self._reports) == REREPORT_MIN_COUNT
             and (self._reports[-1] - self._reports[0]) <= REREPORT_WINDOW_S
         ):
+            flipped = not self.re_reporting
             self.re_reporting = True
-            return True
+            self.on_trial = False
+            return flipped
         return False
 
-    def mark_re_reporting(self) -> None:
-        """Mark as re-reporting directly without counting."""
-        self.re_reporting = True
+    def _sample_changed(self, w: float | None) -> bool:
+        """The running sample changed the value. True when a trial class is cleared."""
+        self._changed = True
+        if self._counted:
+            self._counted = False
+            self._reports.pop()
+        if self.on_trial and self._after_silence and w is not None:
+            self.re_reporting = False
+            self.on_trial = False
+            self._reports.clear()
+            return True
+        return False
 
 
 @dataclass(slots=True)
@@ -133,8 +231,9 @@ class SettleAligner:
         state.last_ts = ts
         state.fresh = True
         state.available = value_w is not None
-        if reported:
-            self.detectors[entity_id].observe_report(ts)
+        self.detectors[entity_id].observe(
+            ts, value_w, reported=reported, timeout_s=self._timeout_s(entity_id)
+        )
         state.stale = False
         state.on_change = False
 
@@ -192,6 +291,12 @@ class SettleAligner:
                 behind.append(e)
         return behind
 
+    def _timeout_s(self, entity_id: str) -> float:
+        """Staleness timeout of a re-reporting entity (D-15)."""
+        if self._stale_after is not None:
+            return self._stale_after(entity_id)
+        return STALE_AFTER_S
+
     def _reset_after_emission(self) -> None:
         """Clear fresh flags and re-arm the closer-sample wait after a settle emission."""
         for state in self._entities.values():
@@ -208,11 +313,7 @@ class SettleAligner:
         for entity_id, state in self._entities.items():
             ref_ts = state.last_ts if state.last_ts is not None else self._init_ts
             is_re_reporting = self.detectors[entity_id].re_reporting
-            stale_threshold = (
-                self._stale_after(entity_id)
-                if self._stale_after is not None
-                else STALE_AFTER_S
-            )
+            stale_threshold = self._timeout_s(entity_id)
             # Staleness check (D-06, D-15): only re-reporting entities time out
             if is_re_reporting and (now - ref_ts) > stale_threshold:
                 if not state.stale:

@@ -1060,8 +1060,9 @@ def compile_score(job: Mapping) -> dict:
 
     # D-17 (Plan 05-06): the proposal gate. The HA side passes the frozen
     # active artefact of every confirmed device under its signature id (the
-    # job's "actives"); a matched artefact whose states differ from the active
-    # version replays both sides alone on this run's validation block and
+    # job's "actives"); a matched artefact whose detection (grid or states)
+    # differs from the active version replays both sides alone on this run's
+    # validation block (replay reads the states only, not the grid) and
     # carries the result in its "proposal_gate". Without actives nothing
     # changes (the shadow pass and preview runs pass no actives). A differing
     # artefact without a usable active artefact stays ungated: learning.py

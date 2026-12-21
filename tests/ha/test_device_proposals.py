@@ -27,6 +27,7 @@ import pytest
 
 import custom_components.powerguesser as pg
 from custom_components.powerguesser import review_actions
+from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -1060,3 +1061,115 @@ async def test_gated_proposal_offered(
     assert rec["pending_proposal"] is not None
     assert rec["pending_proposal"]["run_id"] == "run-pass"
     assert "last_rejected_proposal" not in rec["validation"]
+
+
+def _publish_interval(entry: ConfigEntry, effective_s: float, assumed: bool) -> None:
+    """Publish an effective sample interval through the hub's profile coordinator."""
+    enabled, disabled = gate(effective_s, assumed)
+    entry.runtime_data.profile_coordinator.async_set_updated_data(
+        ProfileSnapshot(
+            sources={},
+            effective_s=float(effective_s),
+            assumed=assumed,
+            enabled=tuple(enabled),
+            disabled=disabled,
+        )
+    )
+
+
+async def test_a_relearn_with_the_same_states_on_another_grid_is_offered(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    aioclient_mock: Any,
+    inprocess_worker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub issue #1: a matched artefact with the active version's states but another
+    detection grid is a gated update proposal; on the active grid it stays nothing."""
+    entry = await _setup_learning_env(hass, energy_manager, std_prefs, monkeypatch)
+    mock_llm(aioclient_mock, "http://llm.test/v1", _kettle_responder("Kettle"))
+    sup = entry.runtime_data.learning
+    devices = entry.runtime_data.devices
+    sig_kettle, dev_uuid, v1_artefact = await _confirm_kettle(hass, entry, sup)
+    passed = {
+        "passed": True,
+        "proposed_S": 0.05678,
+        "active_S": 0.05678,
+        "basis": "learning_split_val",
+    }
+
+    same = copy.deepcopy(v1_artefact)
+    same["proposal_gate"] = dict(passed)
+    await sup._route_device_matches([same], "run-same-grid", "2026-12-21T10:00:00Z")
+    assert devices.record(dev_uuid)["pending_proposal"] is None
+
+    moved = copy.deepcopy(v1_artefact)
+    moved["extraction"]["grid_s"] = int(v1_artefact["extraction"]["grid_s"]) * 2
+    moved["proposal_gate"] = dict(passed)
+    await sup._route_device_matches([moved], "run-new-grid", "2026-12-21T10:05:00Z")
+    proposal = devices.record(dev_uuid)["pending_proposal"]
+    assert proposal is not None
+    assert proposal["run_id"] == "run-new-grid"
+    assert proposal["artefact"]["extraction"]["grid_s"] == moved["extraction"]["grid_s"]
+
+
+async def test_relearn_after_an_interval_change_brings_the_device_back(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    aioclient_mock: Any,
+    inprocess_worker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GitHub issue #1 (Styx85, waltastic1), the full path of the release note.
+
+    0.8.0 measured a meter written twice per poll at half its interval, so a device
+    learned then carries half the grid. 0.8.1 measures the real interval: the device
+    goes grid_mismatch. A learning run on the new grid learns the same states; its
+    update must be offered (the worker gates it against the active version on the
+    run's own data), and accepting it brings the device back.
+    """
+    entry = await _setup_learning_env(hass, energy_manager, std_prefs, monkeypatch)
+    mock_llm(aioclient_mock, "http://llm.test/v1", _kettle_responder("Kettle"))
+    sup = entry.runtime_data.learning
+    devices = entry.runtime_data.devices
+    sig_kettle, dev_uuid, v1_artefact = await _confirm_kettle(hass, entry, sup)
+    run_grid = int(v1_artefact["extraction"]["grid_s"])
+    power_eid = _device_ids(hass, entry, dev_uuid)["power_eid"]
+    snapshot = entry.runtime_data.profile_coordinator.data
+    assumed = bool(snapshot.assumed) if snapshot is not None else True
+    assert snapshot is None or int(round(snapshot.effective_s)) == run_grid
+
+    # The device as 0.8.0 learned it: on half the grid, available while 0.8.0 ran
+    old_grid = run_grid // 2
+    devices.record(dev_uuid)["versions"][0]["artefact"]["extraction"]["grid_s"] = old_grid
+    _publish_interval(entry, old_grid, assumed=False)
+    await hass.async_block_till_done()
+    assert devices.unavailable_reason(dev_uuid) is None
+
+    # The update: the real interval again, the device on grid_mismatch
+    _publish_interval(entry, run_grid, assumed=assumed)
+    await hass.async_block_till_done()
+    assert devices.unavailable_reason(dev_uuid) == "grid_mismatch"
+    assert hass.states.get(power_eid).state == "unavailable"
+
+    # A learning run on the new grid learns the same states and offers the update
+    await _run_learning(sup)
+    rec = devices.record(dev_uuid)
+    proposal = rec["pending_proposal"]
+    assert proposal is not None
+    assert proposal["artefact"]["extraction"]["grid_s"] == run_grid
+    assert json.dumps(proposal["artefact"]["states"], sort_keys=True) == json.dumps(
+        v1_artefact["states"], sort_keys=True
+    )
+    assert devices.unavailable_reason(dev_uuid) == "grid_mismatch"
+
+    # Accepting it brings the device back on the new grid
+    await _accept(hass, entry, dev_uuid)
+    rec = devices.record(dev_uuid)
+    assert rec["active_v"] == 2
+    assert devices.unavailable_reason(dev_uuid) is None
+    assert hass.states.get(power_eid).state != "unavailable"

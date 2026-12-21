@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 
 import { surfaces } from "./fixtures.ts";
 import { startServer } from "./serve.mjs";
+import { assertNotBlank } from "./blank-check.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const OUT_DIR = resolve(here, "../node_modules/.cache/audit");
@@ -226,6 +227,23 @@ function runBrowser(args, timeout = 120_000) {
   });
 }
 
+/** Take one evidence screenshot: delete any older file of the same name first
+ *  (a left-over shot must never pass as this run's evidence), take the
+ *  full-page screenshot, then reject a blank image with assertNotBlank. A throw
+ *  is one failure — the run carries on and exits 1 — and the FAIL line names the
+ *  combination and the file. */
+async function takeShot(combo, path) {
+  rmSync(path, { force: true });
+  await runBrowser(["screenshot", "--json", "--output", path, "--full-page"]);
+  try {
+    assertNotBlank(path);
+  } catch (err) {
+    failures += 1;
+    // eslint-disable-next-line no-console
+    console.log(`${combo} FAIL: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 const surface = process.argv[2];
 if (surface === undefined || !(surface in surfaces)) {
   // eslint-disable-next-line no-console
@@ -279,21 +297,29 @@ async function forcedShot(surfaceName, name, width, height, only) {
   await runBrowser(["set-viewport", "--width", String(width), "--height", String(height)]);
   await runBrowser(["navigate", `${server.url}/?cfg=${cfg}`]);
   const report = await server.nextReport(index);
-  for (const line of report.lines ?? []) {
+  const combo = `forced/${surfaceName}/${name}`;
+  if (report.error) {
+    failures += 1;
+    // eslint-disable-next-line no-console
+    console.log(`${combo} FAIL: ${report.error}`);
+  }
+  const reportLines = Array.isArray(report.lines) ? report.lines : [];
+  if (reportLines.length === 0) {
+    // The page load named one scenario (`only`) and matched none, so it reported
+    // no line: fail instead of writing a blank screenshot as evidence.
+    failures += 1;
+    // eslint-disable-next-line no-console
+    console.log(`${combo} FAIL: the page load named only="${only}" but reported no scenario line`);
+  }
+  for (const line of reportLines) {
     // A FAIL in a by-eye state is a real defect: count it.
     if (!String(line).startsWith("PASS")) {
       failures += 1;
       // eslint-disable-next-line no-console
-      console.log(`forced/${surfaceName}/${name} ${line}`);
+      console.log(`${combo} ${line}`);
     }
   }
-  await runBrowser([
-    "screenshot",
-    "--json",
-    "--output",
-    resolve(OUT_DIR, `forced-${surfaceName}-${name}.jpeg`),
-    "--full-page",
-  ]);
+  await takeShot(combo, resolve(OUT_DIR, `forced-${surfaceName}-${name}.jpeg`));
   // eslint-disable-next-line no-console
   console.log(`forced-colors screenshot: forced-${surfaceName}-${name}.jpeg`);
 }
@@ -351,6 +377,13 @@ try {
         const scenarioLines = Array.isArray(report.lines)
           ? report.lines
           : [String(report.error ?? report.lines)];
+        if (ONLY !== "" && scenarioLines.length === 0) {
+          // A `--only=<scenario>` page load that reported no line matched no
+          // scenario: fail rather than accept a blank screenshot as evidence.
+          failures += 1;
+          // eslint-disable-next-line no-console
+          console.log(`${combo} FAIL: only="${ONLY}" matched no scenario (no lines reported)`);
+        }
         for (const line of scenarioLines) {
           lines += 1;
           if (line.startsWith("PASS")) {
@@ -369,30 +402,23 @@ try {
             console.log(`${combo} ${line}`);
           }
         }
-        await runBrowser([
-          "screenshot",
-          "--json",
-          "--output",
-          resolve(
-            OUT_DIR,
-            `${FORCED ? "forced-" : ""}${surface}-${theme}-${lang}-${width}.jpeg`,
-          ),
-          "--full-page",
-        ]);
+        await takeShot(
+          combo,
+          resolve(OUT_DIR, `${FORCED ? "forced-" : ""}${surface}-${theme}-${lang}-${width}.jpeg`),
+        );
       }
     }
   }
   if (FORCED && surface === "settings") {
-    // Matrix 130: the owner reviews the LLM card, the consent block, the phases
-    // card, the sessions card, the Versions card and both dialogs by eye, each as
-    // its own page load ending in `only` (the audit never sets `only`).
+    // Matrix 130: the owner reviews the LLM card and the consent block by eye,
+    // each as its own page load ending in `only` (the audit never sets `only`).
+    // The phases and sessions cards are shot on the settings-devices surface
+    // below (their scenarios live there), so they are not repeated here.
     const shots = [
       ["llm-card", 1280, 900, "llm-key-set"],
       ["llm-populated", 360, 740, "populated"],
       ["consent-block", 360, 740, "consent-needed-with-estimate"],
-      ["phases-card", 360, 740, "phases-truncated-300"],
       ["options-card", 360, 740, "options-names-desc"],
-      ["sessions-card", 360, 740, "sessions-ten-running"],
     ];
     for (const [name, width, height, only] of shots) {
       await forcedShot(surface, name, width, height, only);
@@ -402,6 +428,10 @@ try {
     for (const [name, width, height, only] of [
       ["phases-card", 1280, 900, "phases-truncated-300"],
       ["sessions-card", 1280, 900, "sessions-ten-running"],
+      // Phone-width shots of the two cards the settings list no longer repeats:
+      // the phases and sessions scenarios live on this surface.
+      ["phases-narrow", 360, 740, "phases-truncated-300"],
+      ["sessions-narrow", 360, 740, "sessions-ten-running"],
       ["phases-other", 360, 740, "phases-other-sensor"],
     ]) {
       await forcedShot(surface, name, width, height, only);
@@ -439,17 +469,32 @@ try {
         surface,
         only,
       ].join(",");
+      const combo = `forced/${surface}/${name}`;
       const index = server.reports.length;
       await runBrowser(["set-viewport", "--width", String(width), "--height", String(height)]);
       await runBrowser(["navigate", `${server.url}/?cfg=${cfg}`]);
-      await server.nextReport(index);
-      await runBrowser([
-        "screenshot",
-        "--json",
-        "--output",
-        resolve(OUT_DIR, `forced-${surface}-${name}.jpeg`),
-        "--full-page",
-      ]);
+      const report = await server.nextReport(index);
+      if (report.error) {
+        failures += 1;
+        // eslint-disable-next-line no-console
+        console.log(`${combo} FAIL: ${report.error}`);
+      }
+      const reportLines = Array.isArray(report.lines) ? report.lines : [];
+      if (reportLines.length === 0) {
+        // A page load that named one scenario and matched none reported no line:
+        // fail instead of writing a blank screenshot (it would otherwise pass).
+        failures += 1;
+        // eslint-disable-next-line no-console
+        console.log(`${combo} FAIL: the page load named only="${only}" but reported no scenario line`);
+      }
+      for (const line of reportLines) {
+        if (!String(line).startsWith("PASS")) {
+          failures += 1;
+          // eslint-disable-next-line no-console
+          console.log(`${combo} ${line}`);
+        }
+      }
+      await takeShot(combo, resolve(OUT_DIR, `forced-${surface}-${name}.jpeg`));
       // eslint-disable-next-line no-console
       console.log(`forced-colors screenshot: forced-${surface}-${name}.jpeg`);
     }

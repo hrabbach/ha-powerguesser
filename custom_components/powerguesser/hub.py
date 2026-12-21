@@ -935,9 +935,7 @@ class PowerGuesserHub:
             self.writer.record(ch, val, ts)
 
         if entity_id in self.profilers:
-            if self.profilers[entity_id].observe(ts, reported=False, w=val):
-                self._republish_profiles()
-            self._check_bootstrap_gate()
+            self._observe_profile(entity_id, ts, val, reported=False)
 
         if entity_id in self.aligner.entity_roles:
             self._handle_gross_sample(entity_id, new_state, ts, reported=False)
@@ -953,13 +951,6 @@ class PowerGuesserHub:
         last_reported_dt = event.data.get("last_reported")
         ts = last_reported_dt.timestamp() if last_reported_dt else dt_util.utcnow().timestamp()
 
-        if entity_id in self.modes and self.modes[entity_id].observe_report(ts):
-            _LOGGER.info(
-                "Tracked entity %s is now classified as a re-reporting source; will be marked stale when silent",
-                entity_id,
-            )
-            self._republish_profiles()
-
         state = self.hass.states.get(entity_id)
         _LOGGER.debug("Tracked entity state reported: %s", entity_id)
         val = parse_watts(state)
@@ -967,9 +958,7 @@ class PowerGuesserHub:
             self.writer.record(ch, val, ts)
 
         if entity_id in self.profilers:
-            if self.profilers[entity_id].observe(ts, reported=True, w=val):
-                self._republish_profiles()
-            self._check_bootstrap_gate()
+            self._observe_profile(entity_id, ts, val, reported=True)
 
         if entity_id in self.aligner.entity_roles:
             self._handle_gross_sample(entity_id, state, ts, reported=True)
@@ -977,6 +966,31 @@ class PowerGuesserHub:
             self._metered_values[entity_id] = val
         elif entity_id in self._session_values:
             self._session_values[entity_id] = val
+
+    @callback
+    def _observe_profile(
+        self, entity_id: str, ts: float, val: float | None, *, reported: bool
+    ) -> None:
+        """Feed one write to the profiler and its shared detector (D-24).
+
+        The profiler is the first to pass a write to the detector, so a class change
+        happens here; it is logged with the entity id only, never a value.
+        """
+        profiler = self.profilers[entity_id]
+        was_re_reporting = profiler.detector.re_reporting
+        if profiler.observe(ts, reported=reported, w=val):
+            self._republish_profiles()
+        if profiler.detector.re_reporting and not was_re_reporting:
+            _LOGGER.info(
+                "Tracked entity %s is now classified as a re-reporting source; will be marked stale when silent",
+                entity_id,
+            )
+        elif was_re_reporting and not profiler.detector.re_reporting:
+            _LOGGER.info(
+                "Tracked entity %s is no longer classified as a re-reporting source; its stored class was not confirmed and its last value is held when silent",
+                entity_id,
+            )
+        self._check_bootstrap_gate()
 
     @callback
     def _handle_gross_sample(

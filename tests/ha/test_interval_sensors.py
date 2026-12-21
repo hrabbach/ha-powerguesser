@@ -2,6 +2,7 @@
 
 import copy
 from datetime import timedelta
+import logging
 from typing import Any
 
 from homeassistant.components.energy.data import EnergyManager
@@ -9,9 +10,13 @@ from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant.common import async_fire_time_changed
+import pytest
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.powerguesser.const import (
+    CONF_PHASE_L1,
+    CONF_PHASE_L2,
+    CONF_PHASE_L3,
     DOMAIN,
     PROFILE_STORE_KEY,
     PROFILE_STORE_VERSION,
@@ -761,3 +766,300 @@ async def test_remove_entry_removes_profile_store(
     await hass.async_block_till_done()
 
     assert PROFILE_STORE_KEY not in hass_storage
+
+
+async def _write_burst_polls(
+    hass: HomeAssistant, freezer: Any, polls: int, battery_every: int | None = None
+) -> tuple[list[str], list[str]]:
+    """Grid polled every 10 s, each value written 20 times 5 ms apart (GitHub issue #1).
+
+    Returns the gross state right after each poll and at the tick 5 s later.
+    """
+    after_poll: list[str] = []
+    at_tick: list[str] = []
+    for n in range(polls):
+        if battery_every is not None and n % battery_every == 0:
+            async_set_power(hass, "sensor.battery_power", 100.0 + n)
+        for _ in range(20):
+            async_set_power(hass, "sensor.grid_power", 500.0 + n)
+            freezer.tick(timedelta(milliseconds=5))
+        await hass.async_block_till_done()
+        after_poll.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        freezer.tick(timedelta(seconds=5))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+        at_tick.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        freezer.tick(timedelta(seconds=4.9))
+    return after_poll, at_tick
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["fresh", "stored-by-0.8.0"])
+async def test_burst_source_keeps_gross_power_current(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    caplog: pytest.LogCaptureFixture,
+    stored: bool,
+) -> None:
+    """One source that writes in bursts: gross follows it and the grid is its 10 s poll."""
+    if stored:
+        hass_storage[PROFILE_STORE_KEY] = {
+            "version": PROFILE_STORE_VERSION,
+            "minor_version": 1,
+            "key": PROFILE_STORE_KEY,
+            "data": {
+                "sources": {
+                    "sensor.grid_power": {
+                        "median_s": 0.0055,
+                        "p90_s": 0.0095,
+                        "mode": "re_reporting",
+                    }
+                }
+            },
+        }
+    energy_manager.data = {
+        "energy_sources": [{"type": "grid", "stat_rate": "sensor.grid_power"}],
+        "device_consumption": [],
+    }
+    async_set_power(hass, "sensor.grid_power", 400.0)
+    entry = await async_setup_via_flow(hass)
+
+    after_poll, at_tick = await _write_burst_polls(hass, freezer, polls=30)
+
+    divided_by_zero = "ZeroDivisionError" in caplog.text
+    assert not divided_by_zero
+    assert after_poll == [str(500.0 + n) for n in range(30)]
+    assert at_tick == after_poll
+    hub = entry.runtime_data
+    assert hub.profilers["sensor.grid_power"].median_s == pytest.approx(10.0)
+    assert hub.profile_coordinator.data.effective_s == pytest.approx(10.0)
+    assert hub.devices._detector_grid_s == 10
+
+
+async def test_burst_source_next_to_a_slow_source_keeps_gross_available(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """With a second source at 30 s the burst source must not go stale between its polls."""
+    hass_storage[PROFILE_STORE_KEY] = {
+        "version": PROFILE_STORE_VERSION,
+        "minor_version": 1,
+        "key": PROFILE_STORE_KEY,
+        "data": {
+            "sources": {
+                "sensor.battery_power": {
+                    "median_s": 30.0,
+                    "p90_s": 31.0,
+                    "mode": "re_reporting",
+                }
+            }
+        },
+    }
+    energy_manager.data = {
+        "energy_sources": [
+            {"type": "grid", "stat_rate": "sensor.grid_power"},
+            {"type": "battery", "stat_rate": "sensor.battery_power"},
+        ],
+        "device_consumption": [],
+    }
+    async_set_power(hass, "sensor.grid_power", 400.0)
+    async_set_power(hass, "sensor.battery_power", 100.0)
+    entry = await async_setup_via_flow(hass)
+
+    after_poll, at_tick = await _write_burst_polls(
+        hass, freezer, polls=30, battery_every=3
+    )
+
+    assert "unavailable" not in after_poll + at_tick
+    hub = entry.runtime_data
+    assert hub.profilers["sensor.grid_power"].median_s == pytest.approx(10.0)
+    assert hub.profile_coordinator.data.effective_s == 30.0
+
+
+async def test_phase_sensors_written_in_bursts_get_no_gap_markers(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    freezer: Any,
+) -> None:
+    """Three mapped phase sensors, each value written 20 times 5 ms apart every 10 s.
+
+    The phases of the second report on GitHub issue #1 (waltastic1): 0.8.0 measured
+    them at 5 ms, timed them out 12.5 ms after each burst and wrote a gap marker into
+    the buffer after every poll. Phase channels are not gross sources, so only the
+    buffer and the phase profiles show it.
+    """
+    phases = ("sensor.l1_power", "sensor.l2_power", "sensor.l3_power")
+    energy_manager.data = {
+        "energy_sources": [{"type": "grid", "stat_rate": "sensor.grid_power"}],
+        "device_consumption": [],
+    }
+    async_set_power(hass, "sensor.grid_power", 400.0)
+    for eid in phases:
+        async_set_power(hass, eid, 100.0)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options={
+            CONF_PHASE_L1: phases[0],
+            CONF_PHASE_L2: phases[1],
+            CONF_PHASE_L3: phases[2],
+        },
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    setup_ms = round(dt_util.utcnow().timestamp() * 1000)
+
+    for n in range(40):
+        async_set_power(hass, "sensor.grid_power", 400.0 + n)
+        for i, eid in enumerate(phases):
+            for _ in range(20):
+                async_set_power(hass, eid, 100.0 + 10.0 * i + n)
+                freezer.tick(timedelta(milliseconds=5))
+        await hass.async_block_till_done()
+        freezer.tick(timedelta(seconds=5))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+        freezer.tick(timedelta(seconds=4.7))
+
+    await async_flush_buffer(hass, entry)
+    rows, _ = await async_read_buffer(hass)
+    hub = entry.runtime_data
+    for i, eid in enumerate(phases):
+        channel_rows = rows[(eid, f"l{i + 1}")]
+        gap_rows = [r for r in channel_rows if r[0] > setup_ms and r[1] is None]
+        assert gap_rows == [], eid
+        assert hub.profilers[eid].median_s == pytest.approx(10.0)
+        assert hub.profilers[eid].stale_after_s() >= 25.0
+
+
+# A grid sensor that writes only when its value changes, three times each, 5 ms apart.
+# Changes come 20 s apart, with one quiet period of 120 s: longer than every timeout.
+QUIET_CHANGE_GAPS_S = [20.0] * 5 + [120.0] + [20.0] * 16
+CLEARED = "no longer classified as a re-reporting source"
+FLIPPED = "now classified as a re-reporting source"
+
+
+async def _write_change(
+    hass: HomeAssistant, freezer: Any, value: float, writes: int = 3
+) -> None:
+    """One change of the grid sensor, written `writes` times 5 ms apart."""
+    for _ in range(writes):
+        async_set_power(hass, "sensor.grid_power", value)
+        freezer.tick(timedelta(milliseconds=5))
+    await hass.async_block_till_done()
+
+
+async def _quiet(hass: HomeAssistant, freezer: Any, seconds: float) -> list[str]:
+    """Let `seconds` pass in 10 s ticks; returns the gross state after each tick."""
+    states: list[str] = []
+    left = seconds
+    while left > 0:
+        step = min(10.0, left)
+        freezer.tick(timedelta(seconds=step))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+        states.append(hass.states.get("sensor.powerguesser_gross_power").state)
+        left -= step
+    return states
+
+
+def _class_records(caplog: pytest.LogCaptureFixture, text: str) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.name == "custom_components.powerguesser.hub"
+        and text in r.getMessage()
+    ]
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["fresh", "stored-by-0.8.0"])
+async def test_quiet_source_with_several_writes_per_change_stays_available(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    caplog: pytest.LogCaptureFixture,
+    stored: bool,
+) -> None:
+    """D-24 as amended (GitHub issue #1): three writes per change are one change.
+
+    The quiet source is held, so gross power stays available. A re_reporting class
+    that 0.8.0 stored for it is on trial: its first quiet period still times it out,
+    the next change clears it with an INFO line, and a reload keeps it cleared.
+    """
+    caplog.set_level(logging.INFO)
+    if stored:
+        hass_storage[PROFILE_STORE_KEY] = {
+            "version": PROFILE_STORE_VERSION,
+            "minor_version": 1,
+            "key": PROFILE_STORE_KEY,
+            "data": {
+                "sources": {
+                    "sensor.grid_power": {
+                        "median_s": 0.0055,
+                        "p90_s": 0.0095,
+                        "mode": "re_reporting",
+                    }
+                }
+            },
+        }
+    energy_manager.data = {
+        "energy_sources": [{"type": "grid", "stat_rate": "sensor.grid_power"}],
+        "device_consumption": [],
+    }
+    async_set_power(hass, "sensor.grid_power", 400.0)
+    entry = await async_setup_via_flow(hass)
+
+    segments: list[list[str]] = []
+    value = 500.0
+    for gap in QUIET_CHANGE_GAPS_S:
+        await _write_change(hass, freezer, value)
+        segments.append(await _quiet(hass, freezer, gap))
+        value += 1.0
+    await _write_change(hass, freezer, value)
+
+    unavailable = {
+        i: seg.count("unavailable") for i, seg in enumerate(segments) if "unavailable" in seg
+    }
+    if stored:
+        # Only the first quiet period: its ticks 90 s or more after the last write,
+        # the timeout while the dropped median is relearned.
+        assert unavailable == {5: 4}
+        cleared = _class_records(caplog, CLEARED)
+        assert len(cleared) == 1
+        message = cleared[0].getMessage()
+        assert "sensor.grid_power" in message
+        assert not any(char.isdigit() for char in message), "never log a power value"
+    else:
+        assert unavailable == {}
+        assert _class_records(caplog, CLEARED) == []
+    assert _class_records(caplog, FLIPPED) == []
+    hub = entry.runtime_data
+    assert hub.modes["sensor.grid_power"].re_reporting is False
+    assert hub.profilers["sensor.grid_power"].median_s == pytest.approx(20.0, abs=0.1)
+
+    # The profile store is written after PROFILE_SAVE_DELAY_S; the source stays held.
+    assert "unavailable" not in await _quiet(hass, freezer, 610.0)
+    saved = hass_storage[PROFILE_STORE_KEY]["data"]["sources"]["sensor.grid_power"]
+    assert saved["mode"] == "on_change"
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    after_reload: list[str] = []
+    for _ in range(3):
+        value += 1.0
+        await _write_change(hass, freezer, value)
+        after_reload += await _quiet(hass, freezer, 120.0)
+    assert "unavailable" not in after_reload
+    hub = entry.runtime_data
+    assert hub.modes["sensor.grid_power"].re_reporting is False
+    assert hub.profilers["sensor.grid_power"].mode == "on_change"

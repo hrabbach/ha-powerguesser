@@ -24,19 +24,41 @@ def _stage_template(payload: Mapping[str, object]) -> str:
     )
 
 
+def _grid_s(artefact: Mapping[str, object]) -> int:
+    """The detection grid an artefact was learned on, read as the detector reads it.
+
+    Whole seconds; a missing or unreadable ``extraction.grid_s`` is 0, which never
+    matches a detector grid (devices.DeviceRuntime._compile_models).
+    """
+    extraction = artefact.get("extraction")
+    if not isinstance(extraction, Mapping):
+        return 0
+    try:
+        return int(round(float(extraction.get("grid_s") or 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
 def detection_differs(
     active: Mapping[str, object] | None, new: Mapping[str, object]
 ) -> bool:
     """Return True when ``new`` differs from the active version's detection template.
 
-    A switched pair compares its ``states`` only — exactly the Phase 4 rule. A
-    program pair also compares the stage template (``session["stages"]`` and
-    ``session["terminal"]``): a re-learned program whose stage levels or
-    durations moved is a differing proposal even though its degenerate session
-    states are unchanged (RESEARCH Pitfall 1). Without a usable active version
-    everything differs (a device confirmed while a run was in flight).
+    The detection grid (``extraction["grid_s"]``) counts first: a device whose
+    active version was learned on another grid than the detector runs on is not
+    modelled (grid_mismatch), so a relearn on the current grid is a differing
+    proposal even with the same states (GitHub issue #1). The other extraction
+    settings decide nothing. On one grid a switched pair compares its ``states``
+    only — exactly the Phase 4 rule. A program pair also compares the stage
+    template (``session["stages"]`` and ``session["terminal"]``): a re-learned
+    program whose stage levels or durations moved is a differing proposal even
+    though its degenerate session states are unchanged (RESEARCH Pitfall 1).
+    Without a usable active version everything differs (a device confirmed while
+    a run was in flight).
     """
     if not isinstance(active, Mapping):
+        return True
+    if _grid_s(active) != _grid_s(new):
         return True
     if json.dumps(active.get("states"), sort_keys=True, default=str) != json.dumps(
         new.get("states"), sort_keys=True, default=str

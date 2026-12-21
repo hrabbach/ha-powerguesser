@@ -336,6 +336,15 @@ function markLine(when: string): void {
   pgState().lineMarks?.push({ when, sample: sampleGridLine() });
 }
 
+/** Clear the deep-link frame recorders' state before a scenario runs. A helper
+ *  (not an inline assignment) so TypeScript does not narrow `state.frames` to
+ *  `undefined` for the rest of `__pgRunAll`'s loop body. */
+function resetFrameState(): void {
+  const state = pgState();
+  state.frames = undefined;
+  state.routeFrame = undefined;
+}
+
 function clickable(el: Element): HTMLElement {
   if (el.shadowRoot) {
     const inner = el.shadowRoot.querySelector("button, a, [role=button], [role=radio]");
@@ -594,6 +603,7 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
     state.presses = [];
     state.lineFrames = undefined;
     state.lineMarks = undefined;
+    resetFrameState();
     Reflect.deleteProperty(navigator, "clipboard");
     // An offline scenario mounts with hass.connected false, so the panel's write
     // controls render aria-disabled (UI-SPEC Banners Offline).
@@ -604,52 +614,61 @@ window.__pgRunAll = async (surfaceName: string): Promise<string[]> => {
     clearResidual();
     scenario.before?.();
     const deep = scenario.route !== undefined || scenario.routeAfter !== undefined;
-    if (deep) {
-      startFrames();
-    }
     const line = scenario.gridLine === true;
-    if (line) {
-      startLineFrames();
-    }
-    await mountPanel(scenario.route);
-    for (const click of surface.open) {
-      await clickSpec(click);
-    }
-    await delay(delayMs + 60);
-    if (line) {
-      markLine("before the steps");
-    }
-    for (const click of scenario.steps ?? []) {
-      await pressStep(click);
+    // A throw anywhere in the scenario body (a mount or a step) must not leak the
+    // recorders into the next scenario of the same headless browser, so the whole
+    // body from the first recorder start runs in try/finally and the finally stops
+    // both frame recorders (both stops are idempotent).
+    try {
+      if (deep) {
+        startFrames();
+      }
       if (line) {
-        markLine(`after ${pressedKey(click) ?? click.key ?? click.tag}`);
+        startLineFrames();
       }
-    }
-    if (scenario.routeAfter !== undefined) {
-      // A route arriving while the panel is open: HA forwards the changed `route`.
-      const panel = document.querySelector("powerguesser-panel") as
-        | (HTMLElement & { route?: unknown })
-        | null;
-      // One sample taken here, not left to an animation frame: the state just
-      // before the route is what "exactly one change" is counted from, and a frame
-      // that the browser dropped must not hide it.
-      state.frames?.push(sampleDeepFrame());
-      state.routeFrame = state.frames?.length ?? 0;
-      if (panel !== null) {
-        panel.route = scenario.routeAfter;
+      await mountPanel(scenario.route);
+      for (const click of surface.open) {
+        await clickSpec(click);
       }
-    }
-    await delay(delayMs + 120 + (scenario.settle ?? 0));
-    if (line) {
+      await delay(delayMs + 60);
+      if (line) {
+        markLine("before the steps");
+      }
+      for (const click of scenario.steps ?? []) {
+        await pressStep(click);
+        if (line) {
+          markLine(`after ${pressedKey(click) ?? click.key ?? click.tag}`);
+        }
+      }
+      if (scenario.routeAfter !== undefined) {
+        // A route arriving while the panel is open: HA forwards the changed `route`.
+        const panel = document.querySelector("powerguesser-panel") as
+          | (HTMLElement & { route?: unknown })
+          | null;
+        // One sample taken here, not left to an animation frame: the state just
+        // before the route is what "exactly one change" is counted from, and a frame
+        // that the browser dropped must not hide it.
+        state.frames?.push(sampleDeepFrame());
+        state.routeFrame = state.frames?.length ?? 0;
+        if (panel !== null) {
+          panel.route = scenario.routeAfter;
+        }
+      }
+      await delay(delayMs + 120 + (scenario.settle ?? 0));
+      if (line) {
+        stopLineFrames();
+        markLine("the end");
+      }
+      if (deep) {
+        stopFrames();
+        // The state the probes read is the last sample.
+        state.frames?.push(sampleDeepFrame());
+      }
+      lines.push(window.__pgAudit());
+    } finally {
       stopLineFrames();
-      markLine("the end");
-    }
-    if (deep) {
       stopFrames();
-      // The state the probes read is the last sample.
-      state.frames?.push(sampleDeepFrame());
     }
-    lines.push(window.__pgAudit());
   }
   return lines;
 };

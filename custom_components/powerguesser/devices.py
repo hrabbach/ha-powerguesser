@@ -177,10 +177,11 @@ def _artefact_states_differ(
 ) -> bool:
     """Return True when the candidate differs from the active version's template.
 
-    Delegates to the engine's ``detection_differs``: a switched pair compares
-    its states, a program pair also compares the stage template (stages count
-    for program devices, RESEARCH Pitfall 1), and no usable active version
-    always differs.
+    Delegates to the engine's ``detection_differs``: another detection grid
+    always differs (GitHub issue #1), on one grid a switched pair compares its
+    states, a program pair also compares the stage template (stages count for
+    program devices, RESEARCH Pitfall 1), and no usable active version always
+    differs.
     """
     return detection_differs(active, new)
 
@@ -1208,7 +1209,7 @@ class DeviceRuntime:
     # -- update proposals and versioned activation (D-11, D-25) ------------
 
     def active_version_differs(self, uuid: str, artefact: Mapping[str, Any]) -> bool:
-        """True when the artefact's states differ from the device's active version."""
+        """True when the artefact's detection (grid, states) differs from the active version."""
         rec = self._devices.get(uuid)
         if rec is None:
             return False

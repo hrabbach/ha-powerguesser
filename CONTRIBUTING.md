@@ -17,7 +17,8 @@ tag only, leaving the public `main` at the last stable release.
 
 - **Code changes land through GitLab merge requests (MRs).** A version-controlled
   pre-commit hook (`.githooks/pre-commit`) keeps direct commits to `main`
-  docs-only.
+  docs-only and, on every branch, runs the maintainer's local leak check against
+  the real data, so real names, entity ids and samples cannot enter history.
 - **CI runs on the merge request and must be green to merge.** Plain branch
   pushes — including direct commits to `main` — create no pipeline at all, so a
   change that skips the MR has no CI to gate on.
@@ -109,7 +110,8 @@ Snapshot tests use syrupy; mark long-running tests `@pytest.mark.slow`.
   findings like a human reviewer's.
 - **Direct commits to `main` are docs-only** — anything under `docs/`, a
   top-level README/LICENSE/NOTICE, or any `*.md`. The
-  `.githooks/pre-commit` hook refuses everything else. `ALLOW_MAIN_COMMIT=1` (or
+  `.githooks/pre-commit` hook refuses everything else, and it also runs the
+  maintainer's local leak check on every commit. `ALLOW_MAIN_COMMIT=1` (or
   `git commit --no-verify`) is a deliberate one-time escape hatch, not the normal
   flow; merge commits landing an MR are always allowed.
 - Write commit messages that explain *why* the change is needed; no formal

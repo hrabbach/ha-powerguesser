@@ -14,6 +14,7 @@ import threading
 import time
 
 from .coverage import ChannelCoverage, channel_coverage, segments, usable_days
+from .gap_cleanup import CUTOFF_KEY, DONE_KEY, FalseGapScanner
 from .model import SourceModel
 from .reader import read_range
 
@@ -23,6 +24,8 @@ SCHEMA_VERSION = 1
 JOURNAL_SIZE_LIMIT_BYTES = 4_194_304
 RETENTION_DAYS = 90
 RETENTION_CHUNK_MS = 3_600_000
+# Rows per lock hold of the one-off cleanup of false gap rows (remove_false_gaps)
+CLEANUP_CHUNK_MS = 600_000
 KIND_GROSS = "gross"
 KIND_METERED = "metered"
 KIND_PHASE = "phase"
@@ -208,6 +211,12 @@ class BufferDB:
             "INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
             ("schema_version", str(SCHEMA_VERSION)),
         )
+        # Written once, at the first open by 0.8.1: the one-off cleanup of false gap
+        # rows (remove_false_gaps) only looks at older rows.
+        self._conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
+            (CUTOFF_KEY, str(int(time.time() * 1000))),
+        )
 
         # Hard-cut recovery (D-03): schema exists first, then check clean_stop and last_flush_ms
         cursor = self._conn.execute(
@@ -258,6 +267,100 @@ class BufferDB:
                 deleted += res.rowcount
             lo = step
         return deleted
+
+    def _live_conn(self) -> sqlite3.Connection:
+        """The open connection; raises once close_clean ran (HA stopping mid-run)."""
+        if self._conn is None:
+            raise sqlite3.ProgrammingError("BufferDB is closed")
+        return self._conn
+
+    def remove_false_gaps(
+        self, chunk_ms: int = CLEANUP_CHUNK_MS
+    ) -> dict[int, int] | None:
+        """Delete the false gap rows written before 0.8.1, once per buffer (GitHub issue #1).
+
+        The rule is in engine/gap_cleanup.py. Only gross and phase channels are scanned
+        (metered plug and session channels never got stale or import markers), and only
+        rows older than the cutoff written at the first open by 0.8.1. The lock is taken
+        per time chunk, so flushes interleave. Returns None if the cleanup already ran
+        on this buffer, else the rows removed per scanned channel that has rows before
+        the cutoff. A close during the run raises sqlite3.ProgrammingError and leaves
+        the done marker unset; the next run removes the rest (the rule is idempotent).
+        """
+        _assert_off_loop()
+        with self._lock:
+            conn = self._live_conn()
+            meta = dict(
+                conn.execute(
+                    "SELECT key, value FROM meta WHERE key IN (?, ?) "
+                    "OR key LIKE 'live_start_ms:%'",
+                    (DONE_KEY, CUTOFF_KEY),
+                ).fetchall()
+            )
+            if DONE_KEY in meta:
+                return None
+            cutoff_ms = int(meta.get(CUTOFF_KEY) or int(time.time() * 1000))
+            channels = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM channels WHERE kind IN (?, ?) ORDER BY id",
+                    (KIND_GROSS, KIND_PHASE),
+                ).fetchall()
+            ]
+            in_channels = ",".join("?" * len(channels))
+            next_ts_sql = (
+                "SELECT MIN(ts) FROM samples WHERE ts >= ? AND ts < ? "
+                f"AND ch IN ({in_channels})"
+            )
+            lo = conn.execute(next_ts_sql, (0, cutoff_ms, *channels)).fetchone()[0]
+        live_start = {
+            int(key.split(":", 1)[1]): int(value)
+            for key, value in meta.items()
+            if key.startswith("live_start_ms:")
+        }
+        scanner = FalseGapScanner(live_start)
+        removed: dict[int, int] = {}
+        chunk_sql = (
+            "SELECT ts, ch, w FROM samples WHERE ts >= ? AND ts < ? "
+            f"AND ch IN ({in_channels}) ORDER BY ts, ch"
+        )
+
+        while lo is not None:
+            hi = min(lo + chunk_ms, cutoff_ms)
+            with self._lock:
+                rows = (
+                    self._live_conn()
+                    .execute(chunk_sql, (lo, hi, *channels))
+                    .fetchall()
+                )
+            false_rows = scanner.feed(rows)
+            by_channel: dict[int, list[tuple[int, int]]] = {}
+            for ts, ch in false_rows:
+                by_channel.setdefault(ch, []).append((ts, ch))
+            with self._lock:
+                conn = self._live_conn()
+                if by_channel:
+                    conn.execute("BEGIN")
+                    try:
+                        for ch, keys in by_channel.items():
+                            res = conn.executemany(
+                                "DELETE FROM samples WHERE ts = ? AND ch = ? "
+                                "AND w IS NULL",
+                                keys,
+                            )
+                            removed[ch] = removed.get(ch, 0) + res.rowcount
+                        conn.execute("COMMIT")
+                    except Exception:
+                        conn.execute("ROLLBACK")
+                        raise
+                lo = conn.execute(next_ts_sql, (hi, cutoff_ms, *channels)).fetchone()[0]
+
+        with self._lock:
+            self._live_conn().execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                (DONE_KEY, "1"),
+            )
+        return {ch: removed.get(ch, 0) for ch in scanner.channels}
 
     def ensure_channels(
         self,

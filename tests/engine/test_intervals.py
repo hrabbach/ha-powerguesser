@@ -1,8 +1,11 @@
 """Unit tests for the interval profiling and event gating engine."""
 
 from collections import deque
+from collections.abc import Sequence
+from itertools import accumulate
 import pytest
 
+from custom_components.powerguesser.engine.bootstrap import rows_from_history
 from custom_components.powerguesser.engine.intervals import (
     EVENT_TYPE_MIN_S,
     FALLBACK_INTERVAL_S,
@@ -19,7 +22,12 @@ from custom_components.powerguesser.engine.intervals import (
     effective_interval,
     gate,
 )
-from custom_components.powerguesser.engine.settle import STALE_AFTER_S, ReReportDetector
+from custom_components.powerguesser.engine.model import Role
+from custom_components.powerguesser.engine.settle import (
+    STALE_AFTER_S,
+    ReReportDetector,
+    SettleAligner,
+)
 
 
 def test_constants() -> None:
@@ -292,3 +300,498 @@ def test_gate() -> None:
     # Assumed suffix
     _, dis_assumed = gate(30.0, True)
     assert dis_assumed[EventType.SHORT_EVENT] == "short_event disabled: needs ≤5 s interval, effective is 30 s (assumed)"
+
+
+# Bursts: one poll that writes the same entity several times (GitHub issue #1).
+# The burst, staleness and minimum tests are adapted from Styx85's patch there.
+
+# 19 gaps of 2 to 10 ms: the first write of a poll and 19 more.
+BURST_GAPS_S = [0.002 * (1 + i % 5) for i in range(19)]
+
+
+def _write_poll(
+    profiler: IntervalProfiler,
+    t: float,
+    values: Sequence[float | None],
+    gaps_s: Sequence[float],
+) -> bool:
+    """Write the values of one poll from t on; an unchanged value is a re-report, as in HA."""
+    changed = False
+    for offset, w in zip(accumulate(gaps_s, initial=0.0), values, strict=True):
+        reported = profiler.prev_ts is not None and w == profiler.prev_w
+        changed |= profiler.observe(t + offset, reported=reported, w=w)
+    return changed
+
+
+def test_burst_of_re_reports_counts_as_one_sample() -> None:
+    """A new value every 10 s, each written 20 times within 0.11 s, is a 10 s source."""
+    profiler = IntervalProfiler()
+    for n in range(60):
+        _write_poll(profiler, 10.0 * n, [100.0 + n] * 20, BURST_GAPS_S)
+        assert profiler.stale_after_s() >= 25.0
+    assert profiler.delta_count == 59
+    assert profiler.mode == Mode.ON_CHANGE
+    assert profiler.median_s == 10.0
+    assert profiler.p90_s == 10.0
+    assert profiler.stale_after_s() == STALE_AFTER_S
+    # last_ts is the last write, not the start of the burst
+    assert profiler.last_ts == pytest.approx(590.0 + sum(BURST_GAPS_S))
+
+
+@pytest.mark.parametrize(
+    ("steps_w", "mode"),
+    [
+        pytest.param([0] * 10 + [1] * 10, Mode.ON_CHANGE, id="change-inside"),
+        pytest.param([i // 5 for i in range(20)], Mode.ON_CHANGE, id="four-values"),
+        pytest.param([0, 1, 2], Mode.ON_CHANGE, id="three-changes-no-re-report"),
+    ],
+)
+def test_value_changes_inside_a_burst_count_as_one_sample(
+    steps_w: list[int], mode: Mode
+) -> None:
+    """The value may change inside a burst, e.g. a template that adds up three phases."""
+    profiler = IntervalProfiler()
+    for n in range(60):
+        values = [100.0 + 10 * n + step for step in steps_w]
+        _write_poll(profiler, 10.0 * n, values, BURST_GAPS_S[: len(values) - 1])
+    assert profiler.mode == mode
+    assert profiler.delta_count == 59
+    assert profiler.median_s == 10.0
+
+
+def test_wide_burst_counts_as_one_sample() -> None:
+    """21 writes spread over 1.2 s: each is close to the one before, not to the first."""
+    profiler = IntervalProfiler()
+    for n in range(60):
+        _write_poll(profiler, 10.0 * n, [100.0 + n] * 21, [0.06] * 20)
+    assert profiler.delta_count == 59
+    assert profiler.median_s == 10.0
+    assert profiler.stale_after_s() == STALE_AFTER_S
+
+
+@pytest.mark.parametrize("writes", [1, 2, 3])
+def test_a_poll_written_twice_publishes_the_poll_interval(writes: int) -> None:
+    """A new value, then the same value 10 ms later; every 10.021 s, one poll 14 s late.
+
+    The grid meter of the second report on GitHub issue #1 (waltastic1): 0.8.0 counted
+    the 10 ms as an interval, so the window held as many ~0 s deltas as ~10 s ones, the
+    published median flipped between 0.01 s and 5 s while it filled, and the source
+    timed out 25 ms after each poll. One and three writes per poll are the neighbours.
+    """
+    profiler = IntervalProfiler()
+    published: set[float] = set()
+    timeouts: list[float] = []
+    t = 0.0
+    for n in range(80):
+        _write_poll(profiler, t, [400.0 + n] * writes, [0.010] * (writes - 1))
+        if profiler.median_s is not None:
+            published.add(round(profiler.median_s, 3))
+            timeouts.append(profiler.stale_after_s())
+        t += 14.0 if n == 69 else 10.021
+    assert published == {10.021}
+    assert profiler.histogram() == {10: 78, 14: 1}
+    assert profiler.p90_s == pytest.approx(10.021)
+    assert min(timeouts) >= STALE_FACTOR * 10.0
+
+
+@pytest.mark.parametrize(("gap_s", "deltas"), [(0.499, 0), (0.5, 1)])
+def test_burst_gap_boundary(gap_s: float, deltas: int) -> None:
+    """Writes less than 0.5 s apart are one sample, 0.5 s apart are two."""
+    profiler = IntervalProfiler()
+    profiler.observe(0.0, reported=False, w=100.0)
+    profiler.observe(gap_s, reported=False, w=101.0)
+    assert profiler.delta_count == deltas
+
+
+def test_fast_source_is_not_one_endless_burst() -> None:
+    """A burst ends after 2 s, so a real 0.25 s source is measured at 2 s."""
+    profiler = IntervalProfiler()
+    for i in range(200):
+        profiler.observe(0.25 * i, reported=False, w=100.0 + i)
+    assert profiler.histogram() == {2: 24}
+    assert profiler.median_s == 2.0
+
+
+@pytest.mark.parametrize(
+    ("values", "deltas"),
+    [
+        # The gap between two polls borders on an unavailable write: not counted.
+        pytest.param([None, 1.0, 1.0, 1.0], 0, id="start"),
+        pytest.param([1.0, 1.0, 1.0, None], 0, id="end"),
+        # The gap from the last available write to the next poll is a real one.
+        pytest.param([1.0, 1.0, None, 1.0, 1.0], 29, id="inside"),
+    ],
+)
+def test_unavailable_write_ends_a_burst(
+    values: list[float | None], deltas: int
+) -> None:
+    """Unavailable is never part of a burst and never adds a delta of milliseconds."""
+    profiler = IntervalProfiler()
+    for n in range(30):
+        poll = [None if v is None else 100.0 + n for v in values]
+        _write_poll(profiler, 10.0 * n, poll, [0.005] * (len(poll) - 1))
+    assert profiler.delta_count == deltas
+    assert profiler.median_s == (pytest.approx(9.985) if deltas else None)
+
+
+@pytest.mark.parametrize(
+    ("values", "deltas"),
+    [([0.0, 50.0], 29), ([50.0, 0.0, 50.0], 29), ([50.0, 0.0], 0)],
+)
+def test_on_change_zero_w_rule_uses_the_last_write_of_a_burst(
+    values: list[float], deltas: int
+) -> None:
+    """D-23: the value held until the next poll is the last one; only that one can be 0 W."""
+    profiler = IntervalProfiler()
+    for n in range(30):
+        poll = [v + n if v else 0.0 for v in values]
+        _write_poll(profiler, 10.0 * n, poll, [0.005] * (len(poll) - 1))
+    assert profiler.mode == Mode.ON_CHANGE
+    assert profiler.delta_count == deltas
+    assert profiler.median_s == (10.0 if deltas else None)
+
+
+def test_equal_or_older_timestamp_leaves_the_burst_unchanged() -> None:
+    """A write that is not newer than the last one moves neither the time, value nor burst."""
+    profiler = IntervalProfiler()
+    profiler.observe(100.0, reported=False, w=50.0)
+    profiler.observe(100.005, reported=False, w=51.0)
+    profiler.observe(100.005, reported=False, w=None)
+    profiler.observe(99.0, reported=False, w=0.0)
+    assert profiler.last_ts == 100.005
+    profiler.observe(110.0, reported=False, w=52.0)
+    assert profiler.histogram() == {10: 1}
+
+
+@pytest.mark.parametrize("median_s", [0.0055, 0.499])
+@pytest.mark.parametrize("mode", list(Mode))
+def test_restore_drops_a_median_no_source_can_have(median_s: float, mode: Mode) -> None:
+    """0.8.0 stored medians of milliseconds: the mode stays, the first live median replaces it."""
+    profiler = IntervalProfiler()
+    profiler.restore(median_s, 0.6, mode.value)
+    assert profiler.median_s is None
+    assert profiler.p90_s is None
+    assert profiler.restored is False
+    assert profiler.mode == mode
+    assert profiler.stale_after_s() == STALE_AFTER_S
+
+    changed = [
+        _write_poll(profiler, 10.0 * n, [100.0 + n] * 20, BURST_GAPS_S)
+        for n in range(21)
+    ]
+    assert changed[-1] is True
+    assert profiler.median_s == 10.0
+    assert profiler.restored is False
+    expected = 25.0 if mode == Mode.RE_REPORTING else STALE_AFTER_S
+    assert profiler.stale_after_s() == expected
+
+
+def test_restore_keeps_the_smallest_median_a_source_can_have() -> None:
+    """Writes 0.5 s apart are samples, so a stored 0.5 s is a real median."""
+    profiler = IntervalProfiler()
+    profiler.restore(0.5, 0.6, "re_reporting")
+    assert profiler.median_s == 0.5
+    assert profiler.restored is True
+
+
+def test_effective_interval_is_at_least_one_second() -> None:
+    """The detection grid rounds this value and divides by it, so it must never round to 0."""
+    burst = SourceProfile("burst", Mode.RE_REPORTING, 0.003, 0.6, 120, False)
+    fast = SourceProfile("fast", Mode.RE_REPORTING, 0.5, 0.6, 120, False)
+    real = SourceProfile("real", Mode.RE_REPORTING, 1.2, 1.4, 120, False)
+    assert effective_interval([burst]) == (1.0, False)
+    assert effective_interval([burst, fast]) == (1.0, False)
+    assert effective_interval([fast, real]) == (1.2, False)
+
+
+def test_burst_source_history_imports_without_false_gaps() -> None:
+    """The recorder import marks a gap after 3 published intervals: 30 s here, not 15 ms."""
+    profiler = IntervalProfiler()
+    # The value repeats at every second poll, so the source re-reports (D-24).
+    for n in range(60):
+        _write_poll(profiler, 10.0 * n, [100.0 + n // 2] * 20, BURST_GAPS_S)
+    assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.median_s is not None
+
+    # One recorder row per value, last reported at the end of its burst; 60 s are missing.
+    starts = [10.0 * n for n in range(60)] + [10.0 * n + 60.0 for n in range(60, 120)]
+    states = [(str(100 + n), t, t + 0.11) for n, t in enumerate(starts)]
+    rows = rows_from_history(
+        states,
+        ch=1,
+        unit_factor=1.0,
+        mode=profiler.mode.value,
+        interval_s=profiler.median_s,
+    )
+    assert [ts for ts, _ch, w in rows if w is None] == [590_110 + 30_000]
+
+
+@pytest.mark.parametrize("reported", [True, False])
+@pytest.mark.parametrize("interval_s", [1.0, 30.0])
+def test_single_writes_are_all_counted(interval_s: float, reported: bool) -> None:
+    """A source that writes once per poll is measured as before, also with 10 % jitter."""
+    profiler = IntervalProfiler()
+    jitter = [0.0, 0.1, -0.1, 0.05, -0.05]
+    for i in range(101):
+        t = interval_s * (i + jitter[i % 5])
+        profiler.observe(t, reported=reported, w=100.0 if reported else 100.0 + i)
+    assert profiler.delta_count == 100
+    assert profiler.median_s == pytest.approx(interval_s, rel=0.11)
+    expected = 2.5 * profiler.median_s if reported else STALE_AFTER_S
+    assert profiler.stale_after_s() == expected
+
+
+def test_rare_value_changes_keep_the_report_interval() -> None:
+    """A 10 s re-reporter whose value changes every 300 s still times out after 25 s (D-15)."""
+    profiler = IntervalProfiler()
+    for n in range(21 * 30):
+        profiler.observe(10.0 * n, reported=n % 30 != 0, w=100.0 + n // 30)
+    assert profiler.median_s == 10.0
+    assert profiler.stale_after_s() == 25.0
+
+
+# D-24 as amended on 2026-12-20 (GitHub issue #1, debug session
+# burst-reports-stale-source): a re-report is a sample whose value did not change,
+# grouped by the burst rule; a class restored from the store is on trial.
+
+SOURCE = "sensor.grid_power"
+# Changes 5 to 300 s apart: quiet periods on both sides of every timeout.
+QUIET_GAPS_S = (5.0, 40.0, 120.0, 300.0, 15.0, 200.0, 60.0, 280.0, 95.0, 150.0)
+STORED = (10.0, 11.0, "re_reporting")
+
+
+class _Wired:
+    """A profiler and an aligner over one shared detector, fed as the hub feeds them.
+
+    The hub's 10 s tick runs between the writes. An unchanged value is a re-report,
+    as in Home Assistant.
+    """
+
+    def __init__(self, stored: tuple[float, float, str] | None = None) -> None:
+        self.detector = ReReportDetector()
+        self.profiler = IntervalProfiler(self.detector)
+        if stored is not None:
+            self.profiler.restore(*stored)
+        self.aligner = SettleAligner(
+            {SOURCE: Role.GRID},
+            detectors={SOURCE: self.detector},
+            stale_after=lambda _eid: self.profiler.stale_after_s(),
+        )
+        self.next_tick: float | None = None
+        self.stale_ticks: list[float] = []
+        self.modes: set[Mode] = set()
+        self.first_re_reporting_ts: float | None = None
+
+    def tick_until(self, ts: float) -> None:
+        """Run every 10 s tick before ts and note the ticks with the source stale."""
+        if self.next_tick is None:
+            self.next_tick = 10.0 * (ts // 10.0 + 1)
+        while self.next_tick < ts:
+            self.aligner.on_tick(self.next_tick)
+            if SOURCE in self.aligner.status(self.next_tick).stale_sources:
+                self.stale_ticks.append(self.next_tick)
+            self.next_tick += 10.0
+
+    def write(self, ts: float, w: float | None) -> bool:
+        """One write; returns True when the aligner publishes at once."""
+        self.tick_until(ts)
+        reported = self.profiler.prev_ts is not None and w == self.profiler.prev_w
+        self.profiler.observe(ts, reported=reported, w=w)
+        published = self.aligner.on_sample(SOURCE, w, ts, reported=reported)
+        self.modes.add(self.profiler.mode)
+        if self.profiler.mode == Mode.RE_REPORTING and self.first_re_reporting_ts is None:
+            self.first_re_reporting_ts = ts
+        return published
+
+    def poll(self, ts: float, w: float | None, writes: int = 1) -> float:
+        """One poll that writes w `writes` times, 2 to 10 ms apart; returns the last time."""
+        offsets = list(accumulate(BURST_GAPS_S[: writes - 1], initial=0.0))
+        for offset in offsets:
+            self.write(ts + offset, w)
+        return ts + offsets[-1]
+
+
+@pytest.mark.parametrize("writes", [1, 2, 3, 4, 20])
+def test_quiet_source_writing_several_times_per_change_stays_on_change(
+    writes: int,
+) -> None:
+    """A source that writes only when its value changes is held, however often it writes."""
+    src = _Wired()
+    t = 1000.0
+    for n in range(60):
+        src.poll(t, 100.0 + n, writes)
+        t += QUIET_GAPS_S[n % len(QUIET_GAPS_S)]
+    src.tick_until(t + 600.0)
+
+    assert len(src.stale_ticks) == 0, f"stale on {len(src.stale_ticks)} ticks"
+    assert src.modes == {Mode.ON_CHANGE}
+    assert src.profiler.stale_after_s() == STALE_AFTER_S
+
+
+@pytest.mark.parametrize(
+    ("interval_s", "unchanged", "polls", "flip_poll"),
+    [
+        pytest.param(10.0, {2, 5, 7}, 20, 7, id="10s"),
+        pytest.param(30.0, {1, 15, 25, 30}, 40, 30, id="30s-window-600s"),
+        pytest.param(10.0, set(range(1, 40)), 40, 3, id="10s-constant"),
+        pytest.param(1.0, {3, 8, 13}, 30, 13, id="1s"),
+    ],
+)
+def test_polled_source_with_one_write_per_poll_is_classed_as_before(
+    interval_s: float, unchanged: set[int], polls: int, flip_poll: int
+) -> None:
+    """The third unchanged poll within 600 s sets the class, at the same write as before."""
+    src = _Wired()
+    w = 100.0
+    for n in range(polls):
+        if n not in unchanged:
+            w += 1.0
+        src.poll(1000.0 + interval_s * n, w)
+    assert src.first_re_reporting_ts == 1000.0 + interval_s * flip_poll
+
+
+def test_re_reports_inside_one_poll_are_one_unchanged_sample() -> None:
+    """A change written four times is no re-report; three unchanged polls are."""
+    profiler = IntervalProfiler()
+    profiler.observe(0.0, reported=False, w=100.0)
+    for i in range(1, 4):
+        profiler.observe(0.005 * i, reported=True, w=100.0)
+    assert profiler.mode == Mode.ON_CHANGE
+    for poll in (10.0, 20.0):
+        for i in range(3):
+            profiler.observe(poll + 0.005 * i, reported=True, w=100.0)
+    assert profiler.mode == Mode.ON_CHANGE
+    profiler.observe(30.0, reported=True, w=100.0)
+    assert profiler.mode == Mode.RE_REPORTING
+
+
+def test_a_value_change_later_in_a_poll_cancels_its_unchanged_count() -> None:
+    """The old value again, then the new one 5 ms later: the poll changed the value."""
+    profiler = IntervalProfiler()
+    w = 100.0
+    profiler.observe(0.0, reported=False, w=w)
+    for poll in range(1, 6):
+        profiler.observe(10.0 * poll, reported=True, w=w)
+        w += 1.0
+        profiler.observe(10.0 * poll + 0.005, reported=False, w=w)
+    assert profiler.mode == Mode.ON_CHANGE
+
+
+def test_a_burst_of_unavailable_writes_is_one_sample() -> None:
+    """A quiet source that goes unavailable with 20 writes and comes back stays held."""
+    src = _Wired()
+    t = 1000.0
+    for n in range(6):
+        src.poll(t, 100.0 + n, 3)
+        t += 120.0
+        if n == 2:
+            src.poll(t, None, 20)
+            t += 120.0
+    assert src.modes == {Mode.ON_CHANGE}
+    assert src.stale_ticks == []
+
+
+def test_repeats_that_change_only_an_attribute_never_count() -> None:
+    """An attribute-only change arrives as state_changed with the same watts."""
+    profiler = IntervalProfiler()
+    for poll in range(10):
+        for i in range(3):
+            profiler.observe(10.0 * poll + 0.005 * i, reported=False, w=100.0)
+    assert profiler.mode == Mode.ON_CHANGE
+
+
+def test_a_stored_class_is_confirmed_by_three_unchanged_samples() -> None:
+    """Three unchanged polls confirm a stored class: a later stall is noticed every time."""
+    src = _Wired(stored=STORED)
+    t = 1000.0
+    for w in (100.0, 101.0, 101.0, 102.0, 102.0, 102.0):
+        last = src.poll(t, w, 20)
+        t += 10.0
+    for stall in range(2):
+        stale_before = len(src.stale_ticks)
+        src.tick_until(last + 60.0)
+        assert len(src.stale_ticks) > stale_before, f"stall {stall} was not noticed"
+        last = src.poll(last + 60.0, 200.0 + stall, 20)
+        assert src.profiler.mode == Mode.RE_REPORTING
+
+
+@pytest.mark.parametrize(
+    ("ending", "cleared"),
+    [("new value", True), ("same value", False), ("unavailable", False)],
+)
+def test_a_stored_class_is_cleared_by_a_silence_that_ends_in_a_new_value(
+    ending: str, cleared: bool
+) -> None:
+    """The issue's source with a class 0.8.0 stored: noticed at its first stall only.
+
+    It writes 20 times per 10 s poll and changes at every poll. Its first stall is
+    still noticed; it comes back with a new value, so the class is cleared and its
+    last value is held in the next stall (0.8.1 release note).
+    """
+    src = _Wired(stored=STORED)
+    t = 1000.0
+    for n in range(10):
+        last = src.poll(t, 100.0 + n, 20)
+        t += 10.0
+    src.tick_until(last + 60.0)
+    first_stall = len(src.stale_ticks)
+    assert first_stall > 0, "the first stall must be noticed while the class is on trial"
+
+    w = {"new value": 200.0, "same value": 109.0, "unavailable": None}[ending]
+    last = src.poll(last + 60.0, w, 20)
+    assert (src.profiler.mode == Mode.ON_CHANGE) is cleared
+
+    last = src.poll(last + 10.0, 201.0, 20)
+    src.tick_until(last + 300.0)
+    second_stall = len(src.stale_ticks) - first_stall
+    assert (second_stall == 0) is cleared
+
+
+@pytest.mark.parametrize(
+    ("silence_s", "cleared"), [(24.5, False), (25.0, False), (25.5, True)]
+)
+def test_only_a_silence_longer_than_the_timeout_clears_a_stored_class(
+    silence_s: float, cleared: bool
+) -> None:
+    """The timeout of the stored class is 2.5 x 10 s; the aligner times out after it too."""
+    src = _Wired(stored=STORED)
+    for n in range(5):
+        src.poll(1000.0 + 10.0 * n, 100.0 + n)
+    src.poll(1040.0 + silence_s, 200.0)
+    assert (src.profiler.mode == Mode.ON_CHANGE) is cleared
+
+
+@pytest.mark.parametrize("writes", [1, 3])
+@pytest.mark.parametrize("stop_after", [1, 2, 4, 9, 30])
+def test_a_correctly_classed_source_keeps_its_failure_detection(
+    stop_after: int, writes: int
+) -> None:
+    """A 10 s source whose value repeats at every 4th poll, with a stored class.
+
+    Wherever it stops, on trial or confirmed, it is noticed within its 25 s timeout.
+    """
+    src = _Wired(stored=STORED)
+    w = 100.0
+    for n in range(stop_after):
+        if n % 4 != 3:
+            w += 1.0
+        last = src.poll(1000.0 + 10.0 * n, w, writes)
+    src.tick_until(last + 40.0)
+    assert src.modes == {Mode.RE_REPORTING}
+    assert src.stale_ticks, "the stopped source was not noticed"
+    assert src.stale_ticks[0] <= last + 25.0 + 10.0
+
+
+@pytest.mark.parametrize("stored", [None, STORED], ids=["fresh", "stored"])
+@pytest.mark.parametrize("writes", [1, 3, 20])
+def test_unavailable_is_noticed_at_once_in_either_class(
+    stored: tuple[float, float, str] | None, writes: int
+) -> None:
+    """A write of unavailable publishes at once and blocks gross power (P1 D-06)."""
+    src = _Wired(stored=stored)
+    t = 1000.0
+    for n in range(10):
+        src.poll(t, 100.0 + n, writes)
+        t += QUIET_GAPS_S[n]
+    assert src.write(t, None) is True
+    assert src.aligner.status(t).blocking == (SOURCE,)

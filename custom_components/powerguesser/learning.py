@@ -2216,14 +2216,14 @@ class LearningSupervisor:
 
         Runs right after _apply_first_labels at every library save: a run
         artefact whose signature id belongs to a confirmed device and whose
-        states differ from the device's active version becomes the device's
-        pending_proposal only when its D-17 proposal_gate passed (the worker
-        replayed it no worse than the frozen active version on the run's
-        validation block). A differing artefact with a failing gate, or with
-        no gate (a device confirmed while the run was in flight), is not
+        detection (grid or states) differs from the device's active version
+        becomes the device's pending_proposal only when its D-17 proposal_gate
+        passed (the worker replayed it no worse than the frozen active version
+        on the run's validation block). A differing artefact with a failing gate,
+        or with no gate (a device confirmed while the run was in flight), is not
         offered: learning records validation.last_rejected_proposal with both
-        scores, the basis and the reason for diagnosis only. Identical states
-        store nothing. Retired and unconfirmed devices never get proposals
+        scores, the basis and the reason for diagnosis only. Identical states on
+        the same grid store nothing. Retired and unconfirmed devices never get proposals
         (device_for_signature only resolves confirmed records), and a matched
         artefact never changes the device's parameters — only the user's
         explicit Accept does (T-04-20). The artefact stays in the stored

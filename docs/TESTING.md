@@ -186,7 +186,11 @@ sh ci/pytest.sh
 `ci/pytest.sh` installs its dependencies, then runs pytest with a 600-second
 per-test timeout (`--timeout=600`), which turns a hung test into a named failure
 with a traceback instead of a silent stalled job. Without `CI_NODE_TOTAL` it runs
-everything as a single shard.
+everything as a single shard. It also writes the timings it measured to
+`ci/.test_durations.part.<group>` (git-ignored build output) instead of to
+`ci/.test_durations`; `python3 ci/merge_durations.py --parts 'ci/.test_durations.part.*'`
+merges such parts into one file, which is how the `pytest-durations` job below
+produces the committed one.
 
 Frontend commands are listed under "Frontend suites" above.
 
@@ -239,21 +243,33 @@ of path areas, and `tests/scripts/test_release_ci.py` pins that each job's merge
 changes list matches it; the advisory `code-review` job keeps its own path list and is not
 part of the printed selection. A docs-only merge request runs `pytest-docs` — the tests
 that read docs, README, CONTRIBUTING, NOTICE, LICENSE, `.github` or frontend files,
-through `sh ci/pytest.sh <paths>` on one runner — and `export-dry-run` instead of the six
-shards. Tag, web, schedule and `RELEASE_VALIDATE=1` pipelines are not scoped.
+through `sh ci/pytest.sh <paths>` on one AWS runner (`tags: [aws, x86-64]`) — and
+`export-dry-run` instead of the six shards. Tag, web, schedule and `RELEASE_VALIDATE=1`
+pipelines are not scoped.
 
 The `pytest` job (stage `validate`, image `python:3.14`) runs `sh ci/pytest.sh`
 with **`parallel: 6`**: GitLab sets `CI_NODE_TOTAL=6` / `CI_NODE_INDEX=1..6` and
 pytest-split executes that shard using the committed `ci/.test_durations`
-timings and `--snapshot-warn-unused`. A single failed shard can be retried on its
+timings and `--snapshot-warn-unused`. It is pinned to the AWS runners
+(`tags: [aws, x86-64]`), so all six shards run on the same kind of fast host and
+the recorded durations balance them. A single failed shard can be retried on its
 own. The job has a 30-minute timeout, sized to leave headroom for a hung shard;
 the per-shard timings drift as the suite grows, so rebalance them with the
 `pytest-durations` job below rather than trusting an old figure.
 
 After any large change to the suite's shape, run the manual `pytest-durations`
-job (`STORE_DURATIONS=1`, 90-minute timeout): it does one full unsplit pass,
-writes a fresh `ci/.test_durations` artifact (kept for one week), which you then
-download and commit so the six shards stay balanced.
+job: it merges the six `ci/.test_durations.part.<shard>` artifacts the `pytest`
+shards uploaded into a fresh `ci/.test_durations` (kept for one week), which you
+then download and commit so the six shards stay balanced. Each shard measures
+only the tests it ran, and it finishes in 12-17 minutes on the AWS runner — the
+older design, one unsplit pass of the whole suite on a docker host, needed about
+2-3 hours there and wrote nothing when the 90-minute cap killed it. The merge is
+a stdlib script, so the job has a 10-minute timeout and stays on the persistent
+docker hosts (`tags: [docker]`); the durations only set the relative balance, so
+timings from another kind of host are fine as long as all six shards run on the
+same kind of instance. A merge request that changes any of this writes to
+`ci/.test_durations.part.*` locally too — those files are git-ignored and are
+never committed.
 
 Sibling validation jobs also gate merges: `hassfest` (HA integration lint),
 `musl-gate` (verifies the manifest stays limited to `numpy`/`scipy` and that both

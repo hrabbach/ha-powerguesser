@@ -25,6 +25,9 @@ from custom_components.powerguesser.const import (
     BOOTSTRAP_START_TIMEOUT_S,
     BUFFER_DIR,
     BUFFER_FILE,
+    CONF_PHASE_L1,
+    PROFILE_STORE_KEY,
+    PROFILE_STORE_VERSION,
 )
 from custom_components.powerguesser.engine.reader import open_readonly
 from tests.conftest import async_set_power, async_setup_via_flow
@@ -834,3 +837,78 @@ async def test_newest_recorder_row_extended_to_live_last_reported(
     expected_lr_ms = int(round(state.last_reported_timestamp * 1000))
     ts_list = [r[0] for r in rows]
     assert expected_lr_ms in ts_list
+
+
+@pytest.mark.bootstrap_enabled
+async def test_phase_imported_after_the_update_ignores_a_stored_median_of_milliseconds(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """A 10 s phase sensor imported after the update gets no false gap markers.
+
+    The phases of the second report on GitHub issue #1 (waltastic1) were stored by 0.8.0
+    with medians of about 5 ms. Phase channels are not part of the bootstrap gate, so a
+    phase mapped after the gate opened is imported at once, before its profiler has a
+    live median. With the stored median that put a gap marker 16.5 ms after every row.
+    """
+    hass_storage[PROFILE_STORE_KEY] = {
+        "version": PROFILE_STORE_VERSION,
+        "minor_version": 1,
+        "key": PROFILE_STORE_KEY,
+        "data": {
+            "sources": {
+                "sensor.l1_power": {
+                    "median_s": 0.0055,
+                    "p90_s": 10.04,
+                    "mode": "re_reporting",
+                }
+            }
+        },
+    }
+    energy_manager.data = {
+        "energy_sources": [{"type": "grid", "stat_rate": "sensor.grid_power"}],
+        "device_consumption": [],
+    }
+    now = dt_util.utcnow()
+    freezer.move_to(now - timedelta(seconds=3000))
+    for n in range(300):
+        async_set_power(hass, "sensor.l1_power", 100 + n % 7)
+        freezer.tick(timedelta(seconds=10))
+    await async_wait_recording_done(hass)
+
+    freezer.move_to(now)
+    async_set_power(hass, "sensor.grid_power", 500)
+    entry = await async_setup_via_flow(hass)
+    hub = entry.runtime_data
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=BOOTSTRAP_START_TIMEOUT_S + 1)
+    )
+    await hub.bootstrap_task
+
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_PHASE_L1: "sensor.l1_power"}
+    )
+    await hass.async_block_till_done()
+    await hub.bootstrap_task
+
+    conn = open_readonly(hass.config.path(BUFFER_DIR, BUFFER_FILE))
+    cursor = conn.execute("SELECT id FROM channels WHERE entity_id = 'sensor.l1_power'")
+    l1_ch = cursor.fetchone()[0]
+    assert (
+        await hass.async_add_executor_job(
+            hub.writer.db.get_meta, f"bootstrap_done:{l1_ch}"
+        )
+        == DONE_IMPORTED
+    )
+    live_start_str = await hass.async_add_executor_job(
+        hub.writer.db.get_meta, f"live_start_ms:{l1_ch}"
+    )
+    rows = conn.execute(
+        "SELECT ts, w FROM samples WHERE ch = ? AND ts < ? ORDER BY ts ASC",
+        (l1_ch, int(live_start_str)),
+    ).fetchall()
+    assert len(rows) == 300
+    assert [r for r in rows if r[1] is None] == []

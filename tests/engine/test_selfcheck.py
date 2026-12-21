@@ -1,8 +1,4 @@
-"""Tests for windowed sign self-check, hysteresis, and reference day dataset validation."""
-
-import csv
-import os
-from pathlib import Path
+"""Tests for windowed sign self-check, hysteresis, and the synthetic reference day."""
 
 from custom_components.powerguesser.engine.selfcheck import (
     CLEAR_AFTER_S,
@@ -14,25 +10,17 @@ from custom_components.powerguesser.engine.selfcheck import (
     SignSelfCheck,
     evaluate_plausibility,
 )
-
-FIXTURE_PATH = Path(__file__).parent.parent / "fixtures" / "reference_day.csv"
+from tests.fixtures.reference_day import reference_day
 
 
 def test_fixture_hygiene() -> None:
-    """Fixture hygiene: header is exactly t_s,grid_w,solar_w,battery_w,metered_w and all cells parse as float."""
-    assert FIXTURE_PATH.is_file()
-    with open(FIXTURE_PATH, "r", encoding="utf-8") as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        assert header == ["t_s", "grid_w", "solar_w", "battery_w", "metered_w"]
-        row_count = 0
-        for row in reader:
-            row_count += 1
-            assert len(row) == 5
-            for cell in row:
-                val = float(cell)
-                assert isinstance(val, float)
-        assert row_count >= 2880
+    """Fixture hygiene: the synthetic day holds >= 2880 rows of five float cells each."""
+    rows = reference_day()
+    assert len(rows) >= 2880
+    for row in rows:
+        assert len(row) == 5
+        for cell in row:
+            assert isinstance(cell, float)
 
 
 def test_evaluate_plausibility_tolerances() -> None:
@@ -105,50 +93,28 @@ def test_reset_clears_state() -> None:
 
 
 def test_reference_day_as_configured() -> None:
-    """Recorded reference day as configured is quiet throughout all 24 hours.
-
-    Quote from 01-04 SUMMARY:
-    grid_charging_day: no
-    """
+    """Synthetic reference day as configured is quiet throughout all 24 hours."""
     checker = SignSelfCheck()
 
-    with open(FIXTURE_PATH, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            t_s = float(row["t_s"])
-            grid_w = float(row["grid_w"])
-            solar_w = max(float(row["solar_w"]), 0.0)
-            battery_w = float(row["battery_w"])
-            metered_w = float(row["metered_w"])
-
-            gross = grid_w + solar_w + battery_w
-            failing = evaluate_plausibility(gross, metered_w)
-            active = checker.observe(t_s, failing, gross_w=gross, metered_w=metered_w)
-
-            assert len(active) == 0, f"Unexpected active check at t_s={t_s}: {active}"
+    for t_s, grid_w, solar_w, battery_w, metered_w in reference_day():
+        gross = grid_w + max(solar_w, 0.0) + battery_w
+        failing = evaluate_plausibility(gross, metered_w)
+        active = checker.observe(t_s, failing, gross_w=gross, metered_w=metered_w)
+        assert len(active) == 0, f"Unexpected active check at t_s={t_s}: {active}"
 
 
 def test_reference_day_with_flipped_battery_sign() -> None:
-    """Flipping battery sign on reference day trips negative_gross during battery discharge."""
+    """Flipping the battery sign on the synthetic day trips negative_gross during discharge."""
     checker = SignSelfCheck()
     tripped = False
 
-    with open(FIXTURE_PATH, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            t_s = float(row["t_s"])
-            grid_w = float(row["grid_w"])
-            solar_w = max(float(row["solar_w"]), 0.0)
-            battery_w = -float(row["battery_w"])  # Flipped sign!
-            metered_w = float(row["metered_w"])
-
-            gross = grid_w + solar_w + battery_w
-            failing = evaluate_plausibility(gross, metered_w)
-            active = checker.observe(t_s, failing, gross_w=gross, metered_w=metered_w)
-
-            if "negative_gross" in active:
-                tripped = True
-                break
+    for t_s, grid_w, solar_w, battery_w, metered_w in reference_day():
+        gross = grid_w + max(solar_w, 0.0) - battery_w  # Flipped sign!
+        failing = evaluate_plausibility(gross, metered_w)
+        active = checker.observe(t_s, failing, gross_w=gross, metered_w=metered_w)
+        if "negative_gross" in active:
+            tripped = True
+            break
 
     assert tripped is True, "Flipped battery sign should have tripped negative_gross"
 
