@@ -539,6 +539,9 @@
     "cap_reached": {
       "message": "The monthly PowerGuesser token or cost limit is already reached; learning can start again next month or after the limit is raised in the PowerGuesser panel (Training tab, Token and cost limits card)."
     },
+    "interval_assumed": {
+      "message": "Learning waits until the sample interval of the Energy dashboard power sources has been measured; the PowerGuesser Effective sample interval sensor still shows an assumed value. This normally takes a few minutes after setup."
+    },
     "preview_unavailable": {
       "message": "The preview cannot be built yet: {reason}."
     },
@@ -567,7 +570,7 @@
       "message": "The window is outside the buffered history ({buffer_start} to {buffer_end})."
     },
     "capture_across_gap": {
-      "message": "The window crosses a gap in the buffer ({gap_start} to {gap_end}); pick a window without the gap."
+      "message": "The window or the 2 minutes around it contain missing power data from {entity_id} ({gap_start} to {gap_end}); pick a window that stays more than 2 minutes away from it."
     },
     "capture_ambiguous_local_time": {
       "message": "The start or end time is ambiguous in the Home Assistant time zone ({value}); it falls in a repeated hour. Provide a time with an explicit offset."

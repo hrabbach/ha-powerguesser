@@ -2668,6 +2668,18 @@ export const surfaces: Record<string, Surface> = {
         cells: { "S10.aged-out": "cap.err.outside_buffer" },
       },
       {
+        // S10 across-gap: the server refuses the preview with across_gap, so the
+        // window selection shows cap.err.across_gap (S10; quick 261222-d5d,
+        // GitHub #5). The panel gets the code only, never the sensor or times.
+        name: "s10-across-gap",
+        answers: captureAnswers({
+          preview: { ok: false, refused: { code: "across_gap", details: {} } },
+        }),
+        before: () => seedPreview(),
+        steps: [{ tag: "button", key: "win.preview" }],
+        cells: { "S10.across-gap": "cap.err.across_gap" },
+      },
+      {
         // S10 partial: a target is chosen but there is no valid draft yet, so
         // Preview stays disabled with its reason (S10).
         name: "s10-preview-disabled",
@@ -5362,6 +5374,7 @@ function trainingScenarios(): Scenario[] {
       ["refuse-insufficient-5", "insufficient_data", 5, null],
       ["refuse-already-running", "already_running", undefined, "training.refused.already_running"],
       ["refuse-cap", "cap_reached", undefined, "training.refused.cap_reached"],
+      ["refuse-interval-assumed", "interval_assumed", undefined, "training.refused.interval_assumed"],
       ["refuse-unknown", "mystery", undefined, null],
       ["refuse-xss", XSS_NAME, undefined, null],
     ] as [string, string, number | undefined, StringKey | null][]

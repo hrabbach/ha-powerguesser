@@ -169,6 +169,38 @@ test("the preview copy states the const.py VALIDATED_DAYS number", () => {
   }
 });
 
+test("the across_gap copy is the approved text and states the SNAP_MARGIN_S minutes", () => {
+  const constants = readFileSync(
+    new URL(
+      "../../custom_components/powerguesser/engine/capture/constants.py",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const match = constants.match(/^SNAP_MARGIN_S\s*=\s*([0-9]+)/m);
+  assert.ok(match, "SNAP_MARGIN_S not found in constants.py");
+  const seconds = Number(match[1]);
+  assert.equal(seconds % 60, 0, "SNAP_MARGIN_S must be a whole number of minutes");
+  const minutes = seconds / 60;
+
+  const approvedEn = `The window or the ${minutes} minutes around it contain missing power data.`;
+  const approvedDe = `Das Fenster oder die ${minutes} Minuten davor und danach enthalten fehlende Leistungsdaten.`;
+  assert.equal(en["cap.err.across_gap"], approvedEn);
+  assert.equal(de["cap.err.across_gap"], approvedDe);
+  assert.ok(en["cap.err.across_gap"].includes(`${minutes} minutes`));
+  assert.ok(de["cap.err.across_gap"].includes(`${minutes} Minuten`));
+
+  const strings = JSON.parse(
+    readFileSync(
+      new URL("../../custom_components/powerguesser/strings.json", import.meta.url),
+      "utf8",
+    ),
+  ) as { exceptions: Record<string, { message: string }> };
+  const server = strings.exceptions["capture_across_gap"].message;
+  assert.ok(server.includes(`${minutes} minutes`), "server text must state the margin");
+  assert.ok(server.includes("{entity_id}"), "server text must name the sensor");
+});
+
 // ---------------------------------------------------------------------------
 // Phase 16 Share strings (UI-SPEC "Full string table" plus the OQ3 phase line).
 

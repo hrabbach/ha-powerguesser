@@ -257,12 +257,15 @@ SHARE_CODES = frozenset(
 # month-cap pre-flight adds ``cap_reached`` in 20-02); any other key answers
 # ``invalid_request``. Only an integer ``days_remaining`` is ever forwarded (T-20-04),
 # and messages are fixed text, never ``str(exception)``. The vocabulary is a costly
-# panel/API contract Phase 22 retargets without changing (D-10).
+# panel/API contract Phase 22 retargets without changing (D-10). Quick 261221-pbe
+# (GitHub #4a) adds ``interval_assumed``, raised by the shared gate while the
+# effective sample interval is assumed; it carries no details.
 LEARN_CODES = frozenset(
     {
         "no_endpoint",
         "no_consent",
         "insufficient_data",
+        "interval_assumed",
         "already_running",
         "cap_reached",
         "invalid_request",

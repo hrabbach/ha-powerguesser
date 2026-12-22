@@ -16,6 +16,7 @@ class CaptureConfig:
     """Tuning parameters for the capture snap and preview fit."""
 
     snap_margin_s: int = c.SNAP_MARGIN_S
+    gap_tolerance_s: int = c.GAP_TOLERANCE_S
     context_before_s: int = c.CONTEXT_BEFORE_S
     context_after_s: int = c.CONTEXT_AFTER_S
     ambiguity_ratio: float = c.AMBIGUITY_RATIO

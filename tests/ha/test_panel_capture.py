@@ -1329,7 +1329,7 @@ async def test_create_lands_in_review(
 
 
 async def _insert_grid_anomaly(hass: HomeAssistant, entry: Any, ts_ms: int) -> None:
-    """Write the NULL marker an outage leaves into the grid channel."""
+    """Write a 90 s grid outage: the NULL marker plus no real reading for 90 s (C1)."""
     from tests.fixtures.learning.synth import ENTITY_GRID
 
     def _do() -> None:
@@ -1338,6 +1338,10 @@ async def _insert_grid_anomaly(hass: HomeAssistant, entry: Any, ts_ms: int) -> N
         grid_ch = next(ch for ch, eid, _role, _kind in rows if eid == ENTITY_GRID)
         conn = sqlite3.connect(db.path)
         try:
+            conn.execute(
+                "DELETE FROM samples WHERE ch = ? AND ts > ? AND ts <= ?",
+                (grid_ch, ts_ms, ts_ms + 90_000),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)",
                 (ts_ms, grid_ch),

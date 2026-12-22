@@ -7,13 +7,29 @@ from enum import StrEnum
 import math
 import statistics
 
-from .settle import BURST_GAP_S, STALE_AFTER_S, ReReportDetector, same_sample
+from .settle import (
+    BURST_GAP_S,
+    ON_CHANGE_AFTER_S,
+    STALE_AFTER_S,
+    ZERO_W_EPS,
+    ReReportDetector,
+    same_sample,
+)
 
 WINDOW = 120
 MIN_DELTAS = 20
 STALE_FACTOR = 2.5
+# A source written in several clusters per poll has a median of a fraction of its
+# poll; its p90 measures the longest regular gap (D-15 as amended on 2026-12-21).
+P90_STALE_FACTOR = 1.5
+# A meter with a regular tail of long gaps rarer than one in ten (GitHub issue #5)
+# times out only after 1.2 x its longest counted gap; an outage in the window raises
+# that term to at most the cap (D-15 as amended on 2026-12-22).
+MAX_GAP_STALE_FACTOR = 1.2
+MAX_GAP_STALE_CAP_S = 45.0
+# Settle wait without a p90 (a restored profile that has none): 1.5 x median.
+SETTLE_WAIT_MEDIAN_FACTOR = 1.5
 FALLBACK_INTERVAL_S = 30.0
-ZERO_W_EPS = 0.5
 PUBLISH_HYSTERESIS_S = 1.0
 # The burst rule (BURST_GAP_S, BURST_MAX_S, same_sample) lives in settle.py, so the
 # shared ReReportDetector groups writes into the same samples as this profiler.
@@ -107,6 +123,10 @@ class IntervalProfiler:
             detector if detector is not None else ReReportDetector()
         )
         self._deltas: deque[float] = deque(maxlen=WINDOW)
+        # p90 and longest delta of the window, recomputed when a delta is counted: the
+        # timeout reads them at every write.
+        self._live_p90: float | None = None
+        self._max_delta: float | None = None
         self.prev_ts: float | None = None
         self.prev_w: float | None = None
         self._burst_start_ts: float = 0.0
@@ -129,7 +149,7 @@ class IntervalProfiler:
     def p90_s(self) -> float | None:
         """90th percentile interval once MIN_DELTAS deltas exist, or restored p90."""
         if len(self._deltas) >= MIN_DELTAS:
-            return float(statistics.quantiles(self._deltas, n=10)[8])
+            return self._live_p90
         return self._restored_p90
 
     @property
@@ -148,10 +168,40 @@ class IntervalProfiler:
         return self.prev_ts
 
     def stale_after_s(self) -> float:
-        """Staleness timeout: 2.5x median for re-reporting channels, else STALE_AFTER_S (D-15)."""
+        """Staleness timeout (D-15 as amended on 2026-12-22), else STALE_AFTER_S.
+
+        A re-reporting channel with a median times out after max(2.5 x median,
+        1.5 x p90, min(1.2 x longest counted gap, 45 s)): a source written in several
+        clusters per poll is not timed out between its polls, a meter with a regular
+        tail of long gaps is not timed out inside that tail, and a regular meter keeps 2.5 x median.
+        After a restore the longest-gap term covers the gaps counted so far.
+        """
         if self.mode == Mode.RE_REPORTING and self._published_median is not None:
-            return STALE_FACTOR * self._published_median
+            timeout = STALE_FACTOR * self._published_median
+            p90 = self.p90_s
+            if p90 is not None:
+                timeout = max(timeout, P90_STALE_FACTOR * p90)
+            if self._max_delta is not None:
+                timeout = max(
+                    timeout,
+                    min(MAX_GAP_STALE_FACTOR * self._max_delta, MAX_GAP_STALE_CAP_S),
+                )
+            return timeout
         return STALE_AFTER_S
+
+    def settle_wait_s(self) -> float | None:
+        """Settle wait for a late sample (D-15 as amended on 2026-12-22), or None.
+
+        The p90 of the counted gaps (the restored p90 until 20 live deltas exist), else
+        1.5 x median; None for a source that does not time out (no median, or not
+        re-reporting), which keeps the on-change hold. Always below stale_after_s().
+        """
+        if self.mode != Mode.RE_REPORTING or self._published_median is None:
+            return None
+        p90 = self.p90_s
+        if p90 is not None:
+            return p90
+        return SETTLE_WAIT_MEDIAN_FACTOR * self._published_median
 
     def histogram(self) -> dict[int, int]:
         """Distribution of rounded deltas in the window."""
@@ -221,6 +271,11 @@ class IntervalProfiler:
                 at_zero = abs(self.prev_w) <= ZERO_W_EPS
                 if not (current_mode == Mode.ON_CHANGE and at_zero):
                     self._deltas.append(ts_s - self._burst_start_ts)
+                    self._max_delta = max(self._deltas)
+                    if len(self._deltas) >= MIN_DELTAS:
+                        self._live_p90 = float(
+                            statistics.quantiles(self._deltas, n=10)[8]
+                        )
             if not same_burst:
                 self._burst_start_ts = ts_s
             self.prev_ts = ts_s
@@ -271,12 +326,22 @@ class IntervalProfiler:
 def effective_interval(gross_profiles: Iterable[SourceProfile]) -> tuple[float, bool]:
     """Calculate effective gross sample interval (D-13, D-23), at least MIN_EFFECTIVE_S.
 
+    The largest median that counts (D-23 as amended on 2026-12-21): a re-reporting
+    median always counts, an on-change median (its change cadence) only up to
+    ON_CHANGE_AFTER_S, after which the settle aligner holds the source at its last
+    value. If no median counts, the largest median of all is used.
+
     Returns (interval_s, assumed).
     """
-    medians = [p.median_s for p in gross_profiles if p.median_s is not None]
-    if medians:
-        return (max(MIN_EFFECTIVE_S, *medians), False)
-    return (FALLBACK_INTERVAL_S, True)
+    medians = [(p.mode, p.median_s) for p in gross_profiles if p.median_s is not None]
+    if not medians:
+        return (FALLBACK_INTERVAL_S, True)
+    counted = [
+        median_s
+        for mode, median_s in medians
+        if mode == Mode.RE_REPORTING or median_s <= ON_CHANGE_AFTER_S
+    ] or [median_s for _mode, median_s in medians]
+    return (max(MIN_EFFECTIVE_S, *counted), False)
 
 
 def gate(

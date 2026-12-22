@@ -6,6 +6,7 @@ import logging
 from unittest.mock import patch
 import pytest
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
@@ -25,6 +26,7 @@ from custom_components.powerguesser.const import (
     ISSUE_LEARNING_CAPPED,
     SERVICE_LEARN,
 )
+from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from custom_components.powerguesser.engine.learning.budget import month_key
 from custom_components.powerguesser.panel_views import learning_state_view
 from tests.conftest import (
@@ -609,3 +611,195 @@ async def test_rollover_then_start(
     assert stored["month"]["key"] == this_month
     assert ir.async_get(hass).async_get_issue(DOMAIN, ISSUE_LEARNING_CAPPED) is None
     await supervisor.run_task
+
+
+def _publish_profile(entry: ConfigEntry, *, assumed: bool) -> None:
+    """Publish a profile snapshot with the given assumed flag (the _pin_grid shape)."""
+    enabled, disabled = gate(30.0, assumed)
+    entry.runtime_data.profile_coordinator.async_set_updated_data(
+        ProfileSnapshot(
+            sources={},
+            effective_s=30.0,
+            assumed=assumed,
+            enabled=enabled,
+            disabled=disabled,
+        )
+    )
+
+
+@pytest.mark.interval_gate_enabled
+async def test_interval_assumed_refuses_learning(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict,
+    aioclient_mock: object,
+    inprocess_worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An assumed interval refuses Start before any request, worker stage, run or status change."""
+    entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
+    supervisor = entry.runtime_data.learning
+    _publish_profile(entry, assumed=True)
+
+    status_before = supervisor.coordinator.data["status"]
+    blocked_before = supervisor.coordinator.data["blocked_reason"]
+    issues_before = {
+        issue_id
+        for (domain, issue_id) in ir.async_get(hass).issues
+        if domain == DOMAIN
+    }
+    stages: list[str] = []
+    inner = supervisor._async_run_stage
+
+    async def _stage(stage: str, job_path: object) -> dict:
+        stages.append(stage)
+        return await inner(stage, job_path)
+
+    monkeypatch.setattr(supervisor, "_async_run_stage", _stage)
+
+    with pytest.raises(ServiceValidationError) as exc:
+        await hass.services.async_call(DOMAIN, SERVICE_LEARN, blocking=True)
+
+    assert exc.value.translation_key == "interval_assumed"
+    assert len(aioclient_mock.mock_calls) == 0
+    assert supervisor.run_task is None
+    assert stages == []
+    assert supervisor.coordinator.data["status"] == status_before
+    assert supervisor.coordinator.data["blocked_reason"] == blocked_before
+    issues_after = {
+        issue_id
+        for (domain, issue_id) in ir.async_get(hass).issues
+        if domain == DOMAIN
+    }
+    assert issues_after == issues_before
+
+    # A missing snapshot counts as assumed (the Learn button path).
+    entry.runtime_data.profile_coordinator.async_set_updated_data(None)
+    with pytest.raises(ServiceValidationError) as exc2:
+        await supervisor.async_request_run("button")
+    assert exc2.value.translation_key == "interval_assumed"
+    assert supervisor.run_task is None
+    assert len(aioclient_mock.mock_calls) == 0
+
+
+@pytest.mark.interval_gate_enabled
+async def test_measured_interval_lets_learning_start(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict,
+    aioclient_mock: object,
+    inprocess_worker: None,
+) -> None:
+    """A measured interval lets the same Start proceed exactly as before."""
+    entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
+    supervisor = entry.runtime_data.learning
+    _publish_profile(entry, assumed=False)
+    mock_llm(aioclient_mock, "http://llm.test/v1", proposal_responder(1))
+
+    await supervisor.async_request_run("service")
+    assert supervisor.run_task is not None
+    await supervisor.run_task
+
+
+@pytest.mark.interval_gate_enabled
+async def test_schedule_skips_on_interval_assumed(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict,
+    aioclient_mock: object,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The weekly schedule logs the skip and starts nothing while the interval is assumed."""
+    caplog.set_level(logging.INFO)
+    entry = await _setup_ready_supervisor(hass, energy_manager, std_prefs)
+    supervisor = entry.runtime_data.learning
+    _publish_profile(entry, assumed=True)
+
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            CONF_SCHEDULE: "weekly",
+            CONF_SCHEDULE_WEEKDAY: "tue",
+            CONF_SCHEDULE_TIME: "02:30:00",
+        },
+    )
+    await hass.async_block_till_done()
+
+    calls: list[str] = []
+    refusals: list[str | None] = []
+    real = supervisor.async_request_run
+
+    async def _spy(trigger: str) -> None:
+        calls.append(trigger)
+        try:
+            await real(trigger)
+        except ServiceValidationError as err:
+            refusals.append(err.translation_key)
+            raise
+
+    monkeypatch.setattr(supervisor, "async_request_run", _spy)
+
+    now = dt_util.now()
+    days_to_tue = (1 - now.weekday()) % 7 or 7
+    tue_230 = (now + timedelta(days=days_to_tue)).replace(
+        hour=2, minute=30, second=0, microsecond=0
+    )
+    await supervisor._async_on_schedule(tue_230)
+
+    assert calls == ["schedule"]
+    assert refusals == ["interval_assumed"]
+    assert aioclient_mock.call_count == 0
+    assert supervisor.run_task is None
+    assert "Scheduled learning run skipped by gate" in caplog.text
+
+
+@pytest.mark.interval_gate_enabled
+async def test_interval_gate_order(
+    hass: HomeAssistant,
+    energy_manager: object,
+    std_prefs: dict,
+    aioclient_mock: object,
+    inprocess_worker: None,
+) -> None:
+    """interval_assumed comes after the endpoint, consent and data gates and before cap_reached."""
+    energy_manager.data = std_prefs
+    _set_std_powers(hass)
+    entry = await async_setup_via_flow(hass)
+    await async_fill_synth_buffer(hass, entry, spec=SynthSpec(days=22, washer=True))
+    supervisor = entry.runtime_data.learning
+    _publish_profile(entry, assumed=True)
+
+    # No endpoint + assumed: the endpoint gate answers first.
+    with pytest.raises(ServiceValidationError) as exc1:
+        await supervisor.async_request_run("service")
+    assert exc1.value.translation_key == "no_endpoint"
+
+    await async_seed_llm(hass, entry, base_url="http://llm.test/v1")
+    await async_seed_consent(hass, host="llm.test", names=False)
+
+    # 6.99 usable days + assumed: insufficient_data answers first.
+    supervisor.invalidate_usable_days_cache()
+    with patch.object(
+        supervisor,
+        "_async_compute_usable_days",
+        lambda: asyncio.sleep(0, result=6.99),
+    ):
+        with pytest.raises(ServiceValidationError) as exc2:
+            await supervisor.async_request_run("service")
+    assert exc2.value.translation_key == "insufficient_data"
+
+    # Enough days, the month cap reached + assumed: interval_assumed answers first.
+    supervisor.invalidate_usable_days_cache()
+    caps = supervisor._build_caps()
+    _seed_month(supervisor, input=caps.month_input)
+    with pytest.raises(ServiceValidationError) as exc3:
+        await supervisor.async_request_run("service")
+    assert exc3.value.translation_key == "interval_assumed"
+
+    # The month cap reached + measured: cap_reached.
+    _publish_profile(entry, assumed=False)
+    with pytest.raises(ServiceValidationError) as exc4:
+        await supervisor.async_request_run("service")
+    assert exc4.value.translation_key == "cap_reached"
