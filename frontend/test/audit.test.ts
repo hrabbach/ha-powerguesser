@@ -383,6 +383,7 @@ test("every UI-SPEC training fixture state is a scenario with cell probes", () =
     "refuse-insufficient-5",
     "refuse-already-running",
     "refuse-cap",
+    "refuse-interval-assumed",
     "refuse-unknown",
     "refuse-xss",
     "start-pending",

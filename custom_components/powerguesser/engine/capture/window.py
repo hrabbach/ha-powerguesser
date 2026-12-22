@@ -4,11 +4,13 @@ A retroactive window is validated before any snap runs (CAP-01 success criterion
 1: a window outside the buffer, across a sample gap or too short for the meter's
 grid is refused with its stated reason, never snapped to some nearby run). This
 module is HA-free: stdlib ``zoneinfo`` for DST handling (RESEARCH Pitfall 1) and
-``sqlite3`` through :mod:`..reader` for the buffer bounds and gap scan.
+``sqlite3`` through :mod:`..reader` for the buffer bounds and gap scan, plus two
+read-only lookups on the same connection for the refusal details.
 """
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
+import sqlite3
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -48,6 +50,61 @@ class CaptureRefused(Exception):
 def _iso(ms: int) -> str:
     """Format a millisecond epoch as an ISO-8601 UTC string."""
     return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat()
+
+
+def _channel_entity_id(conn: sqlite3.Connection, ch: int) -> str:
+    """Return the entity_id of buffer channel ``ch`` (its number as text if unknown)."""
+    row = conn.execute("SELECT entity_id FROM channels WHERE id = ?", (ch,)).fetchone()
+    return str(row[0]) if row is not None else str(ch)
+
+
+def _next_reading_ms(conn: sqlite3.Connection, ch: int, after_ms: int) -> int | None:
+    """Return the time of ``ch``'s first real (non-NULL) row after ``after_ms``, or None."""
+    row = conn.execute(
+        "SELECT ts FROM samples WHERE ch = ? AND ts > ? AND w IS NOT NULL "
+        "ORDER BY ts ASC LIMIT 1",
+        (ch, after_ms),
+    ).fetchone()
+    return int(row[0]) if row is not None else None
+
+
+def _first_long_gap(
+    rows: Sequence[tuple[int, int | None]],
+    win_lo: int,
+    win_hi: int,
+    tolerance_ms: int,
+) -> int | None:
+    """Return the NULL row inside [win_lo, win_hi) that refuses the window, or None.
+
+    ``rows`` are one channel's ``read_range`` rows (the seed plus the in-window
+    rows). A silence runs from the last real (non-NULL) reading before a NULL row
+    to the next real reading after it and counts only inside [win_lo, win_hi]: no
+    real reading since win_lo starts it at win_lo, none before win_hi ends it at
+    win_hi. The first NULL row of a silence refuses when the counted part is
+    longer than ``tolerance_ms`` (C1, GitHub issue #5). A NULL seed is not refused
+    on its own (it may legitimately sit in an earlier gap, outside the window).
+    """
+    last_real: int | None = None
+    i = 0
+    n = len(rows)
+    while i < n:
+        ts, w = rows[i]
+        if w is not None:
+            last_real = ts
+            i += 1
+            continue
+        if ts < win_lo:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and rows[j][1] is None:
+            j += 1
+        silence_start = win_lo if last_real is None else max(last_real, win_lo)
+        silence_end = win_hi if j >= n else min(rows[j][0], win_hi)
+        if silence_end - silence_start > tolerance_ms:
+            return ts
+        i = j
+    return None
 
 
 def _as_datetime(value: Any) -> datetime:
@@ -113,7 +170,11 @@ def resolve_window(
     own read-only buffer connection, closed before returning — ``outside_buffer``
     (the window starts before the first or ends after the last buffered gross row
     plus one grid step) and ``across_gap`` (a NULL gross row inside the window
-    plus the snap margin).
+    plus the snap margin whose sensor had no real reading for longer than
+    ``config.gap_tolerance_s`` there; a lone stale marker between closer readings
+    is accepted, C1 for GitHub issue #5). The ``across_gap`` details name the gap
+    channel's ``entity_id``; ``gap_start`` is the NULL row and ``gap_end`` is that
+    channel's next real reading, or ``now_ms`` for a gap that is still open.
 
     A gap is a NULL row, never a spacing between two rows. The buffer stores one
     row per state change, so a quiet stretch — a constant-load run is two rows far
@@ -177,19 +238,29 @@ def resolve_window(
 
         win_lo = max(first_ms, start_ms - margin_ms)
         win_hi = min(last_ms + grid_ms, end_ms + margin_ms)
+        tolerance_ms = config.gap_tolerance_s * 1000
         for ch in gap_channels:
             # A gap is a NULL row, never a spacing between two rows: read_range
             # returns the in-window rows plus the last sample before win_lo (the
-            # seed), and only a NULL row inside the window refuses. The seed's own
-            # NULL weight is not refused (it may legitimately sit in an earlier
-            # gap, outside the window).
-            for ts, w in read_range(conn, [ch], win_lo, win_hi).get(ch, []):
-                if ts < win_lo:
-                    continue
-                if w is None:
-                    raise CaptureRefused(
-                        "across_gap", {"gap_start": _iso(ts), "gap_end": _iso(ts)}
-                    )
+            # seed), and only a NULL row inside the window can refuse, when its
+            # sensor had no real reading for longer than the tolerance there (C1).
+            gap_ts = _first_long_gap(
+                read_range(conn, [ch], win_lo, win_hi).get(ch, []),
+                win_lo,
+                win_hi,
+                tolerance_ms,
+            )
+            if gap_ts is not None:
+                next_ms = _next_reading_ms(conn, ch, gap_ts)
+                gap_end = _iso(next_ms if next_ms is not None else now_ms)
+                raise CaptureRefused(
+                    "across_gap",
+                    {
+                        "entity_id": _channel_entity_id(conn, ch),
+                        "gap_start": _iso(gap_ts),
+                        "gap_end": gap_end,
+                    },
+                )
     finally:
         conn.close()
 

@@ -11,6 +11,11 @@ tuning can vary it without editing modules. Sources are the Phase 8 spike
 # user's start/end (Spike S2: 120 s keeps >= 98 % correct at +-120 s timing
 # error while ambiguity stays ~2 %).
 SNAP_MARGIN_S = 120
+# INITIAL VALUE: a gap (NULL row) of a grid or battery sensor refuses a capture
+# only when that sensor had no real reading for longer than this inside the
+# window +- SNAP_MARGIN_S; a lone stale marker between closer readings does not
+# (C1, GitHub issue #5), and the capture snap holds such a marker (H1).
+GAP_TOLERANCE_S = 60
 # INITIAL VALUE: the residual context loaded before the window start (24 h) so
 # edge_threshold and the pairing see the same neighbourhood the learner does.
 CONTEXT_BEFORE_S = 86400

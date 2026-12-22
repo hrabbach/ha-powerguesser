@@ -238,6 +238,7 @@ class LiveChain:
             detectors=self.modes,
             stale_after=lambda eid: self.profilers[eid].stale_after_s(),
             profiled_interval=lambda eid: self.profilers[eid].median_s,
+            settle_wait=lambda eid: self.profilers[eid].settle_wait_s(),
         )
         self.over_attribution = OverAttribution()
         self.resampler = GridResampler(self.grid_s, guard_s=self.guard_s)

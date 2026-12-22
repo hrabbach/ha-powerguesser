@@ -33,6 +33,10 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "evidence_enabled: run the background evidence refresh in this test",
     )
+    config.addinivalue_line(
+        "markers",
+        "interval_gate_enabled: run the assumed-interval learning gate in this test",
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +71,27 @@ def disable_evidence_refresh(
         monkeypatch.setattr(
             "custom_components.powerguesser.learning.LearningSupervisor._async_maybe_evidence",
             _noop_maybe_evidence,
+        )
+
+
+@pytest.fixture(autouse=True)
+def disable_interval_gate(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bypass the assumed-interval learning gate unless marked with interval_gate_enabled.
+
+    The hub publishes an assumed ProfileSnapshot at setup and the learning tests fill
+    the buffer directly (async_fill_synth_buffer), so no profiler ever measures and
+    about 26 test files that start runs would otherwise be refused. A bypass is used
+    instead of publishing a measured snapshot in every setup because the snapshot also
+    drives device detection (devices.py reads profile_coordinator.data) and would
+    change unrelated tests. The monkeypatch keeps raising=True, so a rename of the
+    predicate fails loudly instead of silently re-enabling the gate.
+    """
+    if request.node.get_closest_marker("interval_gate_enabled") is None:
+        monkeypatch.setattr(
+            "custom_components.powerguesser.learning.LearningSupervisor._learning_interval_assumed",
+            lambda self: False,
         )
 
 

@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from custom_components.powerguesser.engine.capture import constants as cap_constants
 from custom_components.powerguesser.engine.capture import window as cap_window
+from custom_components.powerguesser.engine.capture.config import DEFAULT_CONFIG
 from custom_components.powerguesser.engine.capture.window import (
     REFUSAL_CODES,
     CaptureRefused,
@@ -141,20 +143,19 @@ def test_window_refusal_order_and_codes(tmp_path: Path) -> None:
         _resolve(path, end - 5 * 60_000, end)
     assert e7.value.code == "outside_buffer"
 
-    # A NULL gross row inside a window -> across_gap: a gap is the NULL marker the
-    # writer leaves for an outage, never a spacing between two rows.
+    # A NULL gross row inside a window, with more than 60 s without a real reading
+    # around it -> across_gap: a gap is the NULL marker the writer leaves for an
+    # outage, never a spacing between two rows (C1: a lone marker between close
+    # readings does not refuse).
     grid_ch = data.channel_ids[ENTITY_GRID]
     slot2 = first_ms + 12 * HOUR_MS
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)",
-        (slot2 + 150_000, grid_ch),
-    )
-    conn.commit()
-    conn.close()
+    _silence(path, grid_ch, slot2 + 120_000, slot2 + 150_000, slot2 + 240_000)
     with pytest.raises(CaptureRefused) as e9:
         _resolve(path, slot2 + 10_000, slot2 + 300_000)
     assert e9.value.code == "across_gap"
+    assert set(e9.value.details) == {"entity_id", "gap_start", "gap_end"}
+    assert e9.value.details["entity_id"] == ENTITY_GRID
+    assert e9.value.details["gap_end"] != e9.value.details["gap_start"]
 
 
 def test_window_accepts_edge_values(tmp_path: Path) -> None:
@@ -197,10 +198,11 @@ def test_window_accepts_edge_values(tmp_path: Path) -> None:
 
 
 def test_window_refuses_null_marker_at_either_scan_edge(tmp_path: Path) -> None:
-    """A NULL marker near the window's leading or trailing scan edge is refused.
+    """An outage marker near the window's leading or trailing scan edge is refused.
 
-    The scan range is [win_lo, win_hi) — the window plus its snap margin — so a
-    marker just inside either bound must refuse the window (CAP-01). A marker just
+    The scan range is [win_lo, win_hi) — the window plus its snap margin — so the
+    marker of an outage just inside either bound must refuse the window (CAP-01;
+    C1: more than 60 s without a real reading inside the scan range). A marker just
     before win_lo is the ``read_range`` seed and is deliberately tolerated: it may
     legitimately sit in an earlier gap, outside the window.
     """
@@ -218,20 +220,23 @@ def test_window_refuses_null_marker_at_either_scan_edge(tmp_path: Path) -> None:
         conn.commit()
         conn.close()
 
-    # Trailing edge: a marker one millisecond inside the scan's upper bound.
+    # Trailing edge: the marker one millisecond inside the scan's upper bound, the
+    # last real reading 90 s before that bound.
     base = first_ms + 14 * HOUR_MS
     win_hi = min(
         max(data.rows[ENTITY_GRID][-1][0], data.rows[ENTITY_BATTERY][-1][0]) + GRID_MS,
         base + 300_000 + margin_ms,
     )
-    _insert_null(win_hi - 1)
+    _silence(path, grid_ch, win_hi - 90_000, win_hi - 1, win_hi + 600_000)
     with pytest.raises(CaptureRefused) as trail:
         _resolve(path, base, base + 300_000)
     assert trail.value.code == "across_gap"
 
-    # Leading edge: a marker one millisecond inside the scan's lower bound.
+    # Leading edge: the marker one millisecond inside the scan's lower bound, the
+    # next real reading 90 s after that bound.
     base2 = first_ms + 16 * HOUR_MS
-    _insert_null(base2 - margin_ms + 1)
+    win_lo2 = base2 - margin_ms
+    _silence(path, grid_ch, win_lo2 - 600_000, win_lo2 + 1, win_lo2 + 90_000)
     with pytest.raises(CaptureRefused) as lead:
         _resolve(path, base2, base2 + 300_000)
     assert lead.value.code == "across_gap"
@@ -279,3 +284,288 @@ def test_window_accepts_constant_load_plateau(tmp_path: Path) -> None:
 
     s, e = _resolve(path, base, base + plateau_ms)
     assert (s, e) == (base, base + plateau_ms)
+
+
+# --- across_gap details: the sensor and the next real reading ---------------
+
+
+def _sql(path: str, statements: list[tuple[str, tuple[Any, ...]]]) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        for sql, params in statements:
+            conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_across_gap_names_sensor_and_next_reading(tmp_path: Path) -> None:
+    """across_gap names the grid sensor and ends at that sensor's next real reading."""
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    first_ms = min(data.rows[ENTITY_GRID][0][0], data.rows[ENTITY_BATTERY][0][0])
+    t = first_ms + 20 * HOUR_MS
+    real_ms = t + 600_000
+    _sql(
+        path,
+        [
+            ("DELETE FROM samples WHERE ch = ? AND ts > ? AND ts < ?", (grid_ch, t, real_ms)),
+            ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)", (t, grid_ch)),
+            ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)", (t + 60_000, grid_ch)),
+            ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, ?)", (real_ms, grid_ch, 1234)),
+        ],
+    )
+    with pytest.raises(CaptureRefused) as err:
+        _resolve(path, t + 10_000, t + 300_000)
+    assert err.value.code == "across_gap"
+    # The second NULL row (t + 60 s) is skipped: the gap ends at the real reading.
+    assert err.value.details == {
+        "entity_id": ENTITY_GRID,
+        "gap_start": _utc(t).isoformat(),
+        "gap_end": _utc(real_ms).isoformat(),
+    }
+
+
+def test_across_gap_names_the_battery_sensor(tmp_path: Path) -> None:
+    """A battery outage refuses with the battery's entity_id and its next reading."""
+    path, data = _build(tmp_path)
+    battery_ch = data.channel_ids[ENTITY_BATTERY]
+    first_ms = min(data.rows[ENTITY_GRID][0][0], data.rows[ENTITY_BATTERY][0][0])
+    s = first_ms + 22 * HOUR_MS
+    _sql(
+        path,
+        [
+            # 90 s without a real battery reading after the marker (C1).
+            (
+                "DELETE FROM samples WHERE ch = ? AND ts > ? AND ts < ?",
+                (battery_ch, s, s + 90_000),
+            ),
+            ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)", (s, battery_ch)),
+        ],
+    )
+    expected_end = next(
+        ts for ts, w in data.rows[ENTITY_BATTERY] if ts >= s + 90_000 and w is not None
+    )
+    with pytest.raises(CaptureRefused) as err:
+        _resolve(path, s - 10_000, s + 290_000)
+    assert err.value.code == "across_gap"
+    assert err.value.details == {
+        "entity_id": ENTITY_BATTERY,
+        "gap_start": _utc(s).isoformat(),
+        "gap_end": _utc(expected_end).isoformat(),
+    }
+
+
+def test_across_gap_open_gap_end(tmp_path: Path) -> None:
+    """A gap with no later real reading ends at the request time (OD-1 A)."""
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    newest_battery = data.rows[ENTITY_BATTERY][-1][0]
+    t = newest_battery - 3 * HOUR_MS
+    now_ms = END_MS + 5 * HOUR_MS
+    _sql(
+        path,
+        [
+            ("DELETE FROM samples WHERE ch = ? AND ts > ?", (grid_ch, t)),
+            ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)", (t, grid_ch)),
+        ],
+    )
+    with pytest.raises(CaptureRefused) as err:
+        _resolve(path, t + 10_000, t + 300_000, now_ms=now_ms)
+    assert err.value.code == "across_gap"
+    assert err.value.details == {
+        "entity_id": ENTITY_GRID,
+        "gap_start": _utc(t).isoformat(),
+        "gap_end": _utc(now_ms).isoformat(),
+    }
+
+
+# --- C1: a gap refuses only after 60 s without a real reading (GitHub #5) -----
+
+
+def _silence(
+    path: str, ch: int, last_real_ms: int, null_ms: int, next_real_ms: int | None
+) -> None:
+    """Make ``ch`` silent from ``last_real_ms`` to ``next_real_ms`` with one NULL marker.
+
+    Real rows (500 W) at both ends and no row between them but the NULL marker at
+    ``null_ms``; ``next_real_ms=None`` deletes every later row (an open gap).
+    """
+    statements: list[tuple[str, tuple[Any, ...]]] = []
+    if next_real_ms is None:
+        statements.append(
+            ("DELETE FROM samples WHERE ch = ? AND ts > ?", (ch, last_real_ms))
+        )
+    else:
+        statements.append(
+            (
+                "DELETE FROM samples WHERE ch = ? AND ts > ? AND ts < ?",
+                (ch, last_real_ms, next_real_ms),
+            )
+        )
+        statements.append(
+            ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, ?)", (next_real_ms, ch, 500))
+        )
+    statements.append(
+        ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, ?)", (last_real_ms, ch, 500))
+    )
+    statements.append(
+        ("INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)", (null_ms, ch))
+    )
+    _sql(path, statements)
+
+
+def _first_ms(data: Any) -> int:
+    return min(data.rows[ENTITY_GRID][0][0], data.rows[ENTITY_BATTERY][0][0])
+
+
+def test_gap_tolerance_is_a_named_capture_constant() -> None:
+    """The 60 s tolerance is a named constant beside SNAP_MARGIN_S, carried by CaptureConfig."""
+    assert cap_constants.GAP_TOLERANCE_S == 60
+    assert DEFAULT_CONFIG.gap_tolerance_s == cap_constants.GAP_TOLERANCE_S
+    assert cap_constants.SNAP_MARGIN_S == 120
+
+
+def test_lone_marker_between_close_readings_is_accepted(tmp_path: Path) -> None:
+    """GitHub #5: a stale marker 13.0 s into a 15.9 s report gap no longer refuses."""
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    base = _first_ms(data) + 10 * HOUR_MS
+    last_real = base + 150_000
+    _silence(path, grid_ch, last_real, last_real + 13_000, last_real + 15_900)
+
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)
+
+
+def test_lone_markers_on_grid_and_battery_are_accepted(tmp_path: Path) -> None:
+    """Several lone markers (grid and battery) in one window each stand alone."""
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    battery_ch = data.channel_ids[ENTITY_BATTERY]
+    base = _first_ms(data) + 11 * HOUR_MS
+    _silence(path, grid_ch, base + 60_000, base + 80_000, base + 100_000)
+    _silence(path, grid_ch, base + 200_000, base + 230_000, base + 250_000)
+    _silence(path, battery_ch, base + 120_000, base + 160_000, base + 170_000)
+
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)
+
+
+def test_silence_of_exactly_the_tolerance_is_accepted(tmp_path: Path) -> None:
+    """Exactly 60 s between the real readings around a marker is accepted."""
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    base = _first_ms(data) + 12 * HOUR_MS
+    last_real = base + 100_000
+    _silence(path, grid_ch, last_real, last_real + 20_000, last_real + 60_000)
+
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)
+
+
+def test_silence_just_over_the_tolerance_refuses_with_details(tmp_path: Path) -> None:
+    """60.001 s without a real reading refuses with the G2 details (marker to next reading)."""
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    base = _first_ms(data) + 13 * HOUR_MS
+    last_real = base + 100_000
+    null_ms = last_real + 20_000
+    next_real = last_real + 60_001
+    _silence(path, grid_ch, last_real, null_ms, next_real)
+
+    with pytest.raises(CaptureRefused) as err:
+        _resolve(path, base, base + 300_000)
+    assert err.value.code == "across_gap"
+    assert err.value.details == {
+        "entity_id": ENTITY_GRID,
+        "gap_start": _utc(null_ms).isoformat(),
+        "gap_end": _utc(next_real).isoformat(),
+    }
+
+
+def test_silence_counts_only_inside_the_scan_range(tmp_path: Path) -> None:
+    """Only the part of a silence inside the window +- SNAP_MARGIN_S counts.
+
+    Leading: silent for 5 min before the scan starts, the marker 10 s and the next
+    reading 50 s into the scan (50 s counted, accepted; 70 s refused). Trailing:
+    the last reading 50 s before the scan ends and the next one 10 min later
+    (50 s counted, accepted; 70 s refused, gap_end is the reading after the scan).
+    """
+    margin_ms = 120_000
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    first_ms = _first_ms(data)
+
+    base = first_ms + 14 * HOUR_MS
+    win_lo = base - margin_ms
+    _silence(path, grid_ch, win_lo - 300_000, win_lo + 10_000, win_lo + 50_000)
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)
+
+    base = first_ms + 15 * HOUR_MS
+    win_lo = base - margin_ms
+    _silence(path, grid_ch, win_lo - 300_000, win_lo + 10_000, win_lo + 70_000)
+    with pytest.raises(CaptureRefused) as lead:
+        _resolve(path, base, base + 300_000)
+    assert lead.value.code == "across_gap"
+    assert lead.value.details["gap_start"] == _utc(win_lo + 10_000).isoformat()
+    assert lead.value.details["gap_end"] == _utc(win_lo + 70_000).isoformat()
+
+    base = first_ms + 16 * HOUR_MS
+    win_hi = base + 300_000 + margin_ms
+    _silence(path, grid_ch, win_hi - 50_000, win_hi - 20_000, win_hi + 600_000)
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)
+
+    base = first_ms + 17 * HOUR_MS
+    win_hi = base + 300_000 + margin_ms
+    _silence(path, grid_ch, win_hi - 70_000, win_hi - 20_000, win_hi + 600_000)
+    with pytest.raises(CaptureRefused) as trail:
+        _resolve(path, base, base + 300_000)
+    assert trail.value.code == "across_gap"
+    assert trail.value.details["gap_start"] == _utc(win_hi - 20_000).isoformat()
+    assert trail.value.details["gap_end"] == _utc(win_hi + 600_000).isoformat()
+
+
+def test_open_gap_counts_up_to_the_scan_end(tmp_path: Path) -> None:
+    """A gap still open at the request time counts from its last reading to the scan end.
+
+    The grid's last reading 40 s before the scan ends, no reading after it: 40 s
+    counted, accepted. 80 s before the scan ends: refused, gap_end = the request
+    time (OD-1 A).
+    """
+    margin_ms = 120_000
+    now_ms = END_MS + 5 * HOUR_MS
+    path, data = _build(tmp_path / "short")
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    base = data.rows[ENTITY_BATTERY][-1][0] - 3 * HOUR_MS
+    win_hi = base + 300_000 + margin_ms
+    _silence(path, grid_ch, win_hi - 40_000, win_hi - 15_000, None)
+    assert _resolve(path, base, base + 300_000, now_ms=now_ms) == (base, base + 300_000)
+
+    path, data = _build(tmp_path / "long")
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    base = data.rows[ENTITY_BATTERY][-1][0] - 3 * HOUR_MS
+    win_hi = base + 300_000 + margin_ms
+    _silence(path, grid_ch, win_hi - 80_000, win_hi - 15_000, None)
+    with pytest.raises(CaptureRefused) as err:
+        _resolve(path, base, base + 300_000, now_ms=now_ms)
+    assert err.value.details == {
+        "entity_id": ENTITY_GRID,
+        "gap_start": _utc(win_hi - 15_000).isoformat(),
+        "gap_end": _utc(now_ms).isoformat(),
+    }
+
+
+def test_lone_marker_just_inside_either_scan_edge_is_accepted(tmp_path: Path) -> None:
+    """C1 counterpart of the scan-edge refusals: a lone marker at an edge does not refuse."""
+    margin_ms = 120_000
+    path, data = _build(tmp_path)
+    grid_ch = data.channel_ids[ENTITY_GRID]
+    first_ms = _first_ms(data)
+
+    base = first_ms + 19 * HOUR_MS
+    win_hi = base + 300_000 + margin_ms
+    _silence(path, grid_ch, win_hi - 20_000, win_hi - 1, win_hi + 10_000)
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)
+
+    base = first_ms + 20 * HOUR_MS
+    win_lo = base - margin_ms
+    _silence(path, grid_ch, win_lo - 10_000, win_lo + 1, win_lo + 20_000)
+    assert _resolve(path, base, base + 300_000) == (base, base + 300_000)

@@ -2,7 +2,9 @@
 
 The snap reuses the learner's own residual construction and pairing so a
 captured episode equals the row the extract stage would have produced for that
-run (Pattern 1). numpy only, no Home Assistant import.
+run (Pattern 1). The one exception is a lone stale marker inside the capture's
+scan, which only the snap holds (H1, GitHub issue #5; see
+``_hold_lone_markers``). numpy only, no Home Assistant import.
 """
 
 from collections.abc import Mapping, Sequence
@@ -15,7 +17,13 @@ import numpy as np
 
 from ..learning import episodes
 from ..learning.worker import _load_job_residual
-from ..reader import load_gross_layout, open_readonly, read_range
+from ..reader import (
+    gross_on_read,
+    load_gross_layout,
+    open_readonly,
+    read_range,
+    resample_zoh,
+)
 from .config import DEFAULT_CONFIG, CaptureConfig
 from .grid import align_down, align_up
 
@@ -334,6 +342,123 @@ def _native_max_gap_s(
         conn.close()
 
 
+def _held_markers(
+    rows: Sequence[tuple[int, int | None]],
+    lo_ms: int,
+    hi_ms: int,
+    tolerance_ms: int,
+) -> set[int]:
+    """Return the timestamps of the NULL rows the capture snap holds (H1, GitHub #5).
+
+    ``rows`` are one channel's rows in time order. A run of consecutive NULL rows
+    is held when a real (non-NULL) reading comes before it, its span [first NULL
+    row, next real reading or hi_ms) overlaps the scan [lo_ms, hi_ms), and the
+    silence counted inside the scan (from the last real reading or lo_ms, to the
+    next real reading or hi_ms) is at most ``tolerance_ms`` (the C1 window rule's
+    GAP_TOLERANCE_S, inclusive). The silence is clipped exactly as the window rule
+    clips it, and the scan equals the window, so every window C1 accepts has its
+    markers held (MR !89 review). A run with no real reading before it is never
+    held: there is no value to hold.
+    """
+    held: set[int] = set()
+    last_real: int | None = None
+    i = 0
+    n = len(rows)
+    while i < n:
+        ts, w = rows[i]
+        if w is not None:
+            last_real = ts
+            i += 1
+            continue
+        j = i + 1
+        while j < n and rows[j][1] is None:
+            j += 1
+        if last_real is not None:
+            span_end = rows[j][0] if j < n else hi_ms
+            silence = min(span_end, hi_ms) - max(last_real, lo_ms)
+            if silence <= tolerance_ms and ts < hi_ms and span_end > lo_ms:
+                held.update(row[0] for row in rows[i:j])
+        i = j
+    return held
+
+
+def _hold_lone_markers(
+    series: Any,
+    buffer_path: str,
+    ctx_start: int,
+    ctx_end: int,
+    step_ms: int,
+    scan_lo_ms: int,
+    scan_hi_ms: int,
+    tolerance_ms: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the snap's (residual, gross) with lone stale markers held (H1, GitHub #5).
+
+    The C1 window rule accepts a window whose grid or battery sensor left a lone
+    stale marker (a NULL row) between real readings at most GAP_TOLERANCE_S
+    apart. The shared residual loader holds a reading only until the next row of
+    any kind, so a grid point inside such a marker's span is NaN and
+    pair_switched never pairs across it: the run would snap none / no_off_edge.
+    For the capture snap only, such a marker is held: the gross channels are
+    resampled again with the held NULL rows left out (the last real reading
+    carries over, as if the marker had never been written) and the residual is
+    rebuilt from that gross minus the loader's own plug and session series, in
+    the loader's order.
+
+    Only the markers ``_held_markers`` picks for a non-solar gross channel inside
+    the capture's scan [scan_lo_ms, scan_hi_ms) are held (a NULL solar row already
+    counts as 0 W, D-20), and only points where the loader's gross is NaN are
+    replaced, so every other point, the 24 h context included, keeps the loader's
+    value byte for byte. The shared loader, the learner, export, trace and the
+    replays are unchanged (holding there is H2, planned for 0.9.0), so a run
+    snapped across a held marker maps to no extract row (anchors_unmapped,
+    accepted for 0.8.2). Returns the loader's own arrays when nothing is held.
+    """
+    conn = open_readonly(buffer_path)
+    try:
+        layout = load_gross_layout(conn)
+        roles: dict[int, str] = {}
+        for role, _transform, channels in layout:
+            for ch in channels:
+                roles[ch] = role
+        held_by_ch: dict[int, set[int]] = {}
+        for ch, role in roles.items():
+            if role == "solar":
+                continue
+            rows = read_range(
+                conn, [ch], scan_lo_ms - tolerance_ms, scan_hi_ms + tolerance_ms
+            ).get(ch, [])
+            held = _held_markers(rows, scan_lo_ms, scan_hi_ms, tolerance_ms)
+            if held:
+                held_by_ch[ch] = held
+        if not held_by_ch:
+            return series.residual, series.gross
+        channel_series: dict[int, np.ndarray] = {}
+        for ch in roles:
+            # One tolerance early, so a held NULL seed still finds its real reading;
+            # the resample over [ctx_start, ctx_end) is unchanged by the extra rows.
+            rows = read_range(conn, [ch], ctx_start - tolerance_ms, ctx_end).get(ch, [])
+            held = held_by_ch.get(ch)
+            if held:
+                rows = [row for row in rows if not (row[1] is None and row[0] in held)]
+            channel_series[ch] = resample_zoh(rows, ctx_start, ctx_end, step_ms)
+        gross_held = gross_on_read(channel_series, layout)
+    finally:
+        conn.close()
+
+    fill = np.isnan(series.gross) & np.isfinite(gross_held)
+    if not fill.any():
+        return series.residual, series.gross
+    value = gross_held
+    for plug in series.plugs.values():
+        value = value - np.where(np.isnan(plug), 0.0, plug)
+    for session in series.sessions.values():
+        value = value - np.where(np.isnan(session), 0.0, session)
+    residual = np.where(fill, value, series.residual)
+    gross = np.where(fill, gross_held, series.gross)
+    return residual, gross
+
+
 def _day_bounds_ms(ctx_start_ms: int, ctx_end_ms: int, tz_name: str) -> tuple[list[int], int]:
     """Local-midnight day bounds covering the context, and the first weekday."""
     tz = ZoneInfo(tz_name)
@@ -392,7 +517,9 @@ def snap_run(
 
     Builds the residual through the learner's own ``_load_job_residual`` over a
     context window ([min rise - context_before, max fall + context_after]
-    aligned to the grid), then selects the pair and computes features and trace.
+    aligned to the grid), holds a lone stale marker inside the scan [min rise,
+    max fall) (``_hold_lone_markers``, H1), then selects the pair and computes
+    features and trace.
     """
     grid_s = int(context.get("grid_s", 30))
     step_ms = grid_s * 1000
@@ -404,7 +531,16 @@ def snap_run(
 
     job = {**dict(context), "day_bounds_ms": [ctx_start, ctx_end]}
     series, _window_by_key = _load_job_residual(job)
-    r = series.residual
+    r, gross = _hold_lone_markers(
+        series,
+        str(context.get("buffer_path") or ""),
+        ctx_start,
+        ctx_end,
+        step_ms,
+        min(rise_range_ms),
+        max(fall_range_ms),
+        config.gap_tolerance_s * 1000,
+    )
     phases = series.phases
 
     finite_d = np.diff(r[np.isfinite(r)])
@@ -423,7 +559,7 @@ def snap_run(
         ref_end_ms=ref_end_ms,
         enabled_event_types=enabled_event_types,
         config=config,
-        gross=series.gross,
+        gross=gross,
     )
 
     # The native sample spacing can only be measured once a pair is known
@@ -449,7 +585,7 @@ def snap_run(
                 ref_end_ms=ref_end_ms,
                 enabled_event_types=enabled_event_types,
                 config=config,
-                gross=series.gross,
+                gross=gross,
                 native_gap_s=native_gap_s,
             )
 

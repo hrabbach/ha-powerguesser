@@ -24,6 +24,7 @@ from custom_components.powerguesser.engine.intervals import (
 )
 from custom_components.powerguesser.engine.model import Role
 from custom_components.powerguesser.engine.settle import (
+    ON_CHANGE_AFTER_S,
     STALE_AFTER_S,
     ReReportDetector,
     SettleAligner,
@@ -269,16 +270,144 @@ def test_restored_flag() -> None:
 
 
 def test_effective_interval() -> None:
-    """D-13/D-23: Effective interval takes max of published medians, or (30.0, True)."""
+    """D-13/D-23 as amended on 2026-12-21: the largest median that counts, or (30.0, True).
+
+    Every re-reporting median counts; an on-change median counts only up to
+    ON_CHANGE_AFTER_S. When no median counts, the largest median of all is used.
+    """
     p1 = SourceProfile("s1", Mode.RE_REPORTING, 30.2, 31.0, 50, False)
     p2 = SourceProfile("s2", Mode.ON_CHANGE, 31.0, 32.0, 50, False)
     assert effective_interval([p1, p2]) == (31.0, False)
     assert effective_interval([p2, p1]) == (31.0, False)
 
+    slow = SourceProfile("s3", Mode.ON_CHANGE, 305.3, 327.0, 50, False)
+    assert effective_interval([p1, slow]) == (30.2, False)
+    assert effective_interval([slow, p1]) == (30.2, False)
+    assert effective_interval([p1, p2, slow]) == (31.0, False)
+    assert effective_interval([slow]) == (305.3, False)
+
     p_none1 = SourceProfile("s1", Mode.ON_CHANGE, None, None, 5, False)
     p_none2 = SourceProfile("s2", Mode.RE_REPORTING, None, None, 10, False)
     assert effective_interval([p_none1, p_none2]) == (30.0, True)
+    assert effective_interval([p_none2, slow]) == (305.3, False)
     assert effective_interval([]) == (30.0, True)
+
+
+# D-23 as amended on 2026-12-21 (GitHub issue #5, debug session
+# on-change-effective-interval): a slow on-change source is held, not the interval.
+
+RR = Mode.RE_REPORTING
+OC = Mode.ON_CHANGE
+
+
+def _profiles(medians: dict[str, tuple[Mode, float]]) -> list[SourceProfile]:
+    return [
+        SourceProfile(eid, mode, median_s, median_s, 50, False)
+        for eid, (mode, median_s) in medians.items()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("medians", "expected_s"),
+    [
+        pytest.param(
+            {"grid": (RR, 7.0), "solar": (RR, 30.1), "battery": (OC, 305.3)},
+            30.1,
+            id="S1-issue-5-cloud-battery",
+        ),
+        pytest.param(
+            {"grid": (RR, 7.0), "solar": (RR, 30.1), "battery": (OC, 31.3)},
+            31.3,
+            id="S2-issue-5-mqtt-battery",
+        ),
+        pytest.param(
+            {"grid": (OC, 31.6), "solar": (OC, 31.7), "battery": (OC, 32.5)},
+            32.5,
+            id="S3-reference-install-all-on-change",
+        ),
+        pytest.param(
+            {"grid": (OC, 10.0), "solar": (RR, 10.0)},
+            10.0,
+            id="S4-issue-1-grid-changes-every-poll",
+        ),
+        pytest.param(
+            {"grid": (OC, 29.9), "solar": (RR, 5.0)},
+            29.9,
+            id="S5-on-change-load-meter",
+        ),
+        pytest.param(
+            {"grid": (RR, 30.0), "battery": (OC, 50.5)},
+            30.0,
+            id="S6-on-change-just-above-45",
+        ),
+        pytest.param(
+            {"grid": (OC, 10.0), "battery": (OC, 299.7)},
+            10.0,
+            id="S7-all-on-change-slow-battery",
+        ),
+        pytest.param(
+            {"grid": (OC, 60.0), "battery": (OC, 299.7)},
+            299.7,
+            id="no-median-counts-largest-of-all",
+        ),
+        pytest.param(
+            {"grid": (RR, 7.0), "battery": (RR, 300.0)},
+            300.0,
+            id="slow-re-reporting-counts",
+        ),
+    ],
+)
+def test_a_slow_on_change_source_does_not_set_the_interval(
+    medians: dict[str, tuple[Mode, float]], expected_s: float
+) -> None:
+    """Re-reporting medians count; an on-change median only up to 45 s; else all."""
+    profiles = _profiles(medians)
+    assert effective_interval(profiles) == (expected_s, False)
+    assert effective_interval(reversed(profiles)) == (expected_s, False)
+
+
+@pytest.mark.parametrize(
+    ("on_change_s", "expected_s"),
+    [(45.0, 45.0), (45.001, 7.0)],
+)
+def test_an_on_change_median_counts_up_to_45_s(
+    on_change_s: float, expected_s: float
+) -> None:
+    """ON_CHANGE_AFTER_S is the inclusive limit: the aligner holds a source after it."""
+    assert ON_CHANGE_AFTER_S == 45.0
+    profiles = _profiles({"grid": (RR, 7.0), "battery": (OC, on_change_s)})
+    assert effective_interval(profiles) == (expected_s, False)
+
+
+def test_issue_5_writes_keep_step_and_cycle_shape_enabled() -> None:
+    """GitHub issue #5: grid re-reports every 7 s, solar every 30 s, battery changes at 300 s.
+
+    Before 0.8.2 the battery's change cadence was the effective interval and
+    only `continuous` was enabled.
+    """
+    grid, solar, battery = IntervalProfiler(), IntervalProfiler(), IntervalProfiler()
+    end_s = 21 * 300.0
+    for n in range(int(end_s // 7.0) + 1):
+        grid.observe(7.0 * n, reported=n > 0, w=500.0)
+    for n in range(int(end_s // 30.0) + 1):
+        solar.observe(30.0 * n, reported=n > 0, w=1200.0)
+    for n in range(21):
+        battery.observe(300.0 * n, reported=False, w=-300.0 - n)
+
+    profiles = [
+        grid.snapshot("grid"),
+        solar.snapshot("solar"),
+        battery.snapshot("battery"),
+    ]
+    assert [(p.mode, p.median_s) for p in profiles] == [
+        (RR, 7.0),
+        (RR, 30.0),
+        (OC, 300.0),
+    ]
+    effective_s, assumed = effective_interval(profiles)
+    assert (effective_s, assumed) == (30.0, False)
+    enabled, _disabled = gate(effective_s, assumed)
+    assert enabled == (EventType.STEP, EventType.CYCLE_SHAPE, EventType.CONTINUOUS)
 
 
 def test_gate() -> None:
@@ -795,3 +924,251 @@ def test_unavailable_is_noticed_at_once_in_either_class(
         t += QUIET_GAPS_S[n]
     assert src.write(t, None) is True
     assert src.aligner.status(t).blocking == (SOURCE,)
+
+
+# D-15 as amended on 2026-12-21 (GitHub issue #1 follow-up, debug session
+# interval-stale-reporting-srcs): a re-reporting source times out after
+# max(2.5 x median, 1.5 x p90), so a source written in several clusters per poll is
+# not timed out between its polls. Regular meters keep 2.5 x median.
+
+# Write clusters of the battery on GitHub issue #1, seconds after its 10 s poll, as
+# (first write, last write, writes); the four polls quoted there.
+ISSUE_POLLS = (
+    # poll A
+    ((0.00, 0.00, 1), (8.95, 9.41, 125)),
+    # poll B
+    ((0.00, 0.00, 1), (3.46, 3.46, 1), (4.00, 4.05, 15), (8.09, 8.59, 2), (9.09, 9.27, 55)),
+    # poll C
+    ((0.01, 0.01, 1), (3.66, 4.15, 43), (7.42, 7.42, 1)),
+    # poll D
+    ((0.00, 0.00, 1), (2.35, 2.62, 86), (6.94, 6.94, 1), (9.19, 9.40, 62), (10.00, 10.00, 1)),
+)
+# In the reporter's log two in three polls are written like the first one: a quarter
+# of the gaps between samples are 8 to 10 s long and their p90 is 9.1 s.
+ISSUE_POLL_ORDER = (0, 1, 0, 0, 2, 0, 0, 3, 0)
+ISSUE_PERIOD_S = 10.02
+
+
+def _issue_poll_writes(t0: float, poll: int) -> list[float]:
+    """The write times of one poll of the issue's battery, from t0 on."""
+    shape = ISSUE_POLLS[ISSUE_POLL_ORDER[poll % len(ISSUE_POLL_ORDER)]]
+    times: list[float] = []
+    for first, last, writes in shape:
+        step = (last - first) / (writes - 1) if writes > 1 else 0.0
+        times.extend(t0 + first + step * i for i in range(writes))
+    return times
+
+
+@pytest.mark.parametrize("polls", [89, 272])
+def test_a_source_written_in_clusters_is_not_timed_out_between_its_polls(
+    polls: int,
+) -> None:
+    """The battery of GitHub issue #1: 1 to 6 write clusters per 10 s poll, at 0 W.
+
+    0.8.1 measured a 2 to 3 s median and timed it out after 6 s, inside its own poll.
+    When it stops writing it is still noticed within 1.5 x p90 and one tick.
+    """
+    src = _Wired()
+    last = 0.0
+    for poll in range(polls):
+        for ts in _issue_poll_writes(1000.0 + ISSUE_PERIOD_S * poll, poll):
+            src.write(ts, 0.0)
+            last = ts
+    assert src.profiler.mode == Mode.RE_REPORTING
+    assert src.stale_ticks == [], f"stale on {len(src.stale_ticks)} ticks while writing"
+    p90_s = src.profiler.p90_s
+    assert p90_s is not None
+    assert src.profiler.stale_after_s() == pytest.approx(1.5 * p90_s)
+    assert src.profiler.stale_after_s() > ISSUE_PERIOD_S
+
+    src.tick_until(last + 60.0)
+    assert src.stale_ticks, "the stopped source was not noticed"
+    assert src.stale_ticks[0] <= last + 1.5 * p90_s + 10.0
+
+
+@pytest.mark.parametrize("interval_s", [1.0, 2.0, 10.0, 30.0])
+def test_regular_meters_keep_two_and_a_half_medians(interval_s: float) -> None:
+    """A re-reporting meter with up to 10 % jitter: its p90 never sets the timeout."""
+    profiler = IntervalProfiler()
+    jitter = [0.0, 0.1, -0.1, 0.05, -0.05]
+    for i in range(121):
+        profiler.observe(
+            interval_s * (i + jitter[i % 5]), reported=i > 0, w=100.0
+        )
+    assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.median_s is not None
+    assert profiler.stale_after_s() == STALE_FACTOR * profiler.median_s
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["live", "restored"])
+@pytest.mark.parametrize(("p90_s", "timeout_s"), [(16.0, 25.0), (17.0, 25.5)])
+def test_the_p90_sets_the_timeout_once_it_exceeds_the_median_timeout(
+    p90_s: float, timeout_s: float, restored: bool
+) -> None:
+    """Median 10 s: 1.5 x p90 is the timeout once it is above 2.5 x 10 s."""
+    profiler = IntervalProfiler()
+    if restored:
+        profiler.restore(10.0, p90_s, "re_reporting")
+    else:
+        t = 0.0
+        profiler.observe(t, reported=False, w=100.0)
+        for delta in [10.0] * 16 + [p90_s] * 4:
+            t += delta
+            profiler.observe(t, reported=True, w=100.0)
+        assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.median_s == 10.0
+    assert profiler.p90_s == p90_s
+    assert profiler.stale_after_s() == pytest.approx(timeout_s)
+
+
+def test_a_source_that_re_reports_every_minute_between_ramps_keeps_its_timeout() -> None:
+    """Changes 1 s apart while a load ramps, else the same value again every 60 s.
+
+    0.8.1 measured the 1 s ramps and timed the source out 2.5 s after each write.
+    """
+    src = _Wired()
+    t = 1000.0
+    w = 100.0
+    for _ in range(12):
+        for _ in range(8):
+            w += 5.0
+            src.write(t, w)
+            t += 1.0
+        t += 59.0
+        for _ in range(3):
+            src.write(t, w)
+            t += 60.0
+    last = t - 60.0
+    assert src.profiler.mode == Mode.RE_REPORTING
+    assert src.stale_ticks == [], f"stale on {len(src.stale_ticks)} ticks while writing"
+    assert src.profiler.stale_after_s() >= 60.0
+
+    src.tick_until(last + 200.0)
+    assert src.stale_ticks, "the stopped source was not noticed"
+    assert src.stale_ticks[0] <= last + src.profiler.stale_after_s() + 10.0
+
+
+# D-15 as amended on 2026-12-22 (owner, GitHub issue #5, debug session tail-gap-timeout):
+# the timeout of a re-reporting source also covers 1.2 x its longest counted gap, that
+# term capped at 45 s, and the settle aligner waits for a late source only up to its
+# settle wait (the p90 of its gaps, else 1.5 x median).
+
+# The Shelly Pro 3EM of GitHub issue #5: 6 s median, p90 9 s, one gap in twenty 15 to
+# 17 s long (None marks it). Its value changes at every third write.
+TAIL_GAPS_S = (6.0, 6.0, 6.0, 9.0, 6.0, 6.0, 6.0, 6.0, None, 6.0) + (
+    6.0, 9.0, 6.0, 6.0, 6.0, 6.0, 9.0, 6.0, 6.0, 6.0
+)
+TAIL_LONG_S = (15.0, 16.0, 17.0)
+
+
+def _tail_gap_meter(src: _Wired, cycles: int) -> float:
+    """Write the issue's meter for `cycles` x 20 gaps; returns the last write time."""
+    t = 1000.0
+    w = 100.0
+    writes = 0
+    for cycle in range(cycles):
+        for gap in TAIL_GAPS_S:
+            if writes % 3 == 0:
+                w += 1.0
+            src.write(t, w)
+            writes += 1
+            t += TAIL_LONG_S[cycle % len(TAIL_LONG_S)] if gap is None else gap
+    src.write(t, w)
+    return t
+
+
+def test_a_meter_with_a_regular_tail_of_long_gaps_is_not_timed_out() -> None:
+    """GitHub issue #5: max(2.5 x 6 s, 1.5 x 9 s) = 15 s timed out the 15 to 17 s gaps.
+
+    1.2 x its longest counted gap (17 s) covers them; a stop is still noticed within
+    that timeout and one tick.
+    """
+    src = _Wired()
+    last = _tail_gap_meter(src, 30)
+    assert src.profiler.mode == Mode.RE_REPORTING
+    assert src.profiler.median_s == 6.0
+    assert src.profiler.p90_s == 9.0
+    assert src.stale_ticks == [], f"stale on {len(src.stale_ticks)} ticks while writing"
+    assert src.profiler.stale_after_s() == pytest.approx(1.2 * 17.0)
+
+    src.tick_until(last + 60.0)
+    assert src.stale_ticks, "the stopped source was not noticed"
+    assert src.stale_ticks[0] <= last + 1.2 * 17.0 + 10.0
+
+
+def test_the_longest_gap_term_is_capped_and_leaves_with_the_window() -> None:
+    """A 200 s outage of a 10 s meter raises its timeout to the 45 s cap, not 240 s.
+
+    The outage stays in the window for its next 120 deltas; then 2.5 x 10 s is back.
+    """
+    profiler = IntervalProfiler()
+    t = 0.0
+    profiler.observe(t, reported=False, w=100.0)
+    for delta in [10.0] * 30 + [200.0]:
+        t += delta
+        profiler.observe(t, reported=True, w=100.0)
+    assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.median_s == 10.0
+    assert profiler.stale_after_s() == 45.0
+
+    for _ in range(WINDOW - 1):
+        t += 10.0
+        profiler.observe(t, reported=True, w=100.0)
+    assert profiler.stale_after_s() == 45.0
+    t += 10.0
+    profiler.observe(t, reported=True, w=100.0)
+    assert profiler.stale_after_s() == pytest.approx(25.0)
+
+
+def test_the_longest_gap_term_counts_the_gaps_since_a_restore() -> None:
+    """After a restart the stored median and p90 hold until 20 deltas; the gaps counted
+    so far already feed the longest-gap term (owner, 2026-12-22)."""
+    profiler = IntervalProfiler()
+    profiler.restore(6.0, 9.0, "re_reporting")
+    assert profiler.stale_after_s() == pytest.approx(15.0)
+    t = 0.0
+    profiler.observe(t, reported=True, w=100.0)
+    for delta in (6.0, 6.0, 17.0):
+        t += delta
+        profiler.observe(t, reported=True, w=100.0)
+    assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.restored is True
+    assert (profiler.median_s, profiler.p90_s) == (6.0, 9.0)
+    assert profiler.stale_after_s() == pytest.approx(1.2 * 17.0)
+
+
+@pytest.mark.parametrize(
+    ("case", "wait_s"),
+    [
+        pytest.param("live", 9.0, id="live-p90"),
+        pytest.param("restored", 9.0, id="restored-p90"),
+        pytest.param("restored-without-p90", 9.0, id="restored-1.5-median"),
+        pytest.param("unmeasured", None, id="unmeasured"),
+        pytest.param("on-change", None, id="on-change"),
+    ],
+)
+def test_the_settle_wait_is_the_p90_of_a_source_that_times_out(
+    case: str, wait_s: float | None
+) -> None:
+    """The settle wait is the p90, else 1.5 x median; none where nothing times out."""
+    if case == "live":
+        src = _Wired()
+        _tail_gap_meter(src, 6)
+        profiler = src.profiler
+    else:
+        profiler = IntervalProfiler()
+        if case == "restored":
+            profiler.restore(6.0, 9.0, "re_reporting")
+        elif case == "restored-without-p90":
+            profiler.restore(6.0, None, "re_reporting")
+        elif case == "on-change":
+            profiler.restore(6.0, 9.0, "on_change")
+        else:
+            for n in range(5):
+                profiler.observe(6.0 * n, reported=n > 0, w=100.0)
+            assert profiler.mode == Mode.RE_REPORTING
+    assert profiler.settle_wait_s() == (
+        None if wait_s is None else pytest.approx(wait_s)
+    )
+    if wait_s is not None:
+        assert profiler.settle_wait_s() < profiler.stale_after_s()

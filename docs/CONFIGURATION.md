@@ -121,7 +121,7 @@ When on, a profile built afterwards also contains a window of the last 28 days o
 
 ## Required vs optional at a glance
 
-- **Required for learning to run**: an LLM endpoint (base URL + model), a granted consent for that endpoint origin, and at least 7 days of usable history (`MIN_LEARNING_DAYS`). A missing LLM endpoint surfaces as the `llm_auth` repairs issue, and a missing consent as the `learning_consent` repairs prompt; insufficient history creates no repairs issue — it only blocks the run with the `insufficient_data` reason.
+- **Required for learning to run**: an LLM endpoint (base URL + model), a granted consent for that endpoint origin, at least 7 days of usable history (`MIN_LEARNING_DAYS`) and a measured sample interval (the Effective sample interval sensor's `interval_assumed` attribute is `false`; this normally happens within minutes of setup and a measured interval is kept across restarts). A missing LLM endpoint surfaces as the `llm_auth` repairs issue, and a missing consent as the `learning_consent` repairs prompt; insufficient history creates no repairs issue — it only blocks the run with the `insufficient_data` reason. While the interval is still assumed, a start is refused with the `interval_assumed` reason; the learning status is not changed and no repairs issue is raised.
 - **Optional**: phase mapping, API key (for auth-less local endpoints), prices and cost limit, weekly schedule (default off), name sharing (default off), validation-after-learning (default off).
 
 ## Defaults
@@ -152,7 +152,7 @@ Besides the panel, PowerGuesser registers these actions (call them from *Develop
 
 | Action | Purpose |
 | --- | --- |
-| `learn` | Start a learning run in the background. Needs an LLM endpoint, a granted consent and at least 7 days of usable history. |
+| `learn` | Start a learning run in the background. Needs an LLM endpoint, a granted consent, at least 7 days of usable history and a measured sample interval. |
 | `preview_learning_payload` | Return the exact request body the next learning run would send to the LLM endpoint, without sending anything. The API key and headers are never included. |
 | `run_validation` | Measure each plug-metered device's estimate against its own plug readings over the most recent holdout window. Runs locally; optional `synthetic_overlap` (default `false`) adds a clearly labelled synthetic overlap block. |
 | `backfill_device` | Back-fill one confirmed device's past energy statistics (see [Admin back-fill action](#admin-back-fill-action)). |
@@ -417,8 +417,11 @@ actions (call them as services, or from *Developer tools → Actions*).
 fold) is refused with `capture_ambiguous_local_time` and a time in a skipped hour with
 `capture_nonexistent_local_time`; a window can also be refused for `capture_invalid_window`,
 `capture_future_end`, `capture_window_too_long`, `capture_too_short_for_rate`,
-`capture_interval_too_coarse`, `capture_outside_buffer` or `capture_across_gap` (a gap in the
-buffer inside the window). Every refusal names its reason and changes nothing.
+`capture_interval_too_coarse`, `capture_outside_buffer` or `capture_across_gap` (a grid or
+battery sensor sent no reading for more than a minute inside the window or the 2 minutes
+around it; a shorter pause, such as one late report, does not refuse; the message names the
+sensor and when the gap starts and ends). Every refusal names its reason
+and changes nothing.
 
 `target_type` is one of:
 

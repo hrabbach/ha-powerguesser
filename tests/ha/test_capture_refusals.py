@@ -10,6 +10,7 @@ import copy
 import json
 from datetime import datetime
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -95,12 +96,14 @@ def DOMAIN_CALL() -> str:
 
 
 async def _insert_grid_anomaly(
-    hass: HomeAssistant, entry: Any, ts_ms: int
+    hass: HomeAssistant, entry: Any, ts_ms: int, silence_s: int = 90
 ) -> None:
-    """Write the NULL marker an outage leaves - which is what a gap is.
+    """Write a grid outage: the NULL marker plus no real reading for ``silence_s``.
 
     Rows are written per state change, so deleting rows is *not* a gap (a quiet
-    stretch is ordinary zero-order-hold data); only a NULL marker refuses.
+    stretch is ordinary zero-order-hold data); only a NULL marker refuses, and
+    only when its sensor had no real reading for more than 60 s around it (C1).
+    ``silence_s=0`` writes a lone stale marker and deletes nothing.
     """
 
     def _do() -> None:
@@ -109,6 +112,10 @@ async def _insert_grid_anomaly(
         grid_ch = next(ch for ch, eid, _role, _kind in rows if eid == ENTITY_GRID)
         conn = sqlite3.connect(db.path)
         try:
+            conn.execute(
+                "DELETE FROM samples WHERE ch = ? AND ts > ? AND ts <= ?",
+                (grid_ch, ts_ms, ts_ms + silence_s * 1000),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO samples(ts, ch, w) VALUES(?, ?, NULL)",
                 (ts_ms, grid_ch),
@@ -181,6 +188,19 @@ async def _run_refusal_list(
         await _capture(hass, _iso_utc(slot - 300_000), _iso_utc(slot + 300_000))
     assert gap.value.translation_key == "capture_across_gap"
     assert json.dumps(_stored_captures(hass_storage), sort_keys=True) == before
+    # The placeholders name the sensor and bound the gap: it starts at the NULL
+    # row and ends at that sensor's next real reading, which lies inside the buffer.
+    placeholders = gap.value.translation_placeholders
+    assert placeholders["entity_id"] == ENTITY_GRID
+    gap_start_ms = int(datetime.fromisoformat(placeholders["gap_start"]).timestamp() * 1000)
+    gap_end_ms = int(datetime.fromisoformat(placeholders["gap_end"]).timestamp() * 1000)
+    assert gap_start_ms == slot
+    assert slot < gap_end_ms <= on_ms
+    strings = json.loads(
+        (REPO_ROOT / "custom_components/powerguesser/strings.json").read_text(encoding="utf-8")
+    )
+    message = strings["exceptions"]["capture_across_gap"]["message"]
+    assert set(re.findall(r"\{(\w+)\}", message)) == set(placeholders)
 
 
 async def test_refused_window_creates_no_record(
@@ -263,6 +283,53 @@ async def test_naive_window_uses_ha_time_zone(
     assert res["window"]["tz"] == "Europe/Berlin"
     assert res["window"]["start_local"].endswith("+01:00")
     assert res["window"]["start_utc"].endswith("+00:00")
+
+
+async def test_capture_with_a_lone_marker_in_the_run_snaps_clean(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """C1 + H1 (GitHub #5): one lone stale marker inside a run neither refuses the
+    capture nor breaks the snap.
+
+    The marker sits between two real grid readings about 30 s apart and its span
+    covers a grid point, so the shared residual loader leaves that point NaN. The
+    window rule accepts it (no real reading missing for > 60 s) and the capture
+    snap holds the marker (H1): the run snaps clean, with the rise, fall and
+    energy of the same run captured before the marker was written.
+    """
+    entry, data = await _setup(hass, energy_manager, std_prefs)
+    on_ms, off_ms = data.kettle_runs[-1]
+    step_ms = GRID_S * 1000
+    real = [ts for ts, w in data.rows[ENTITY_GRID] if w is not None]
+    null_ms = None
+    for prev, nxt in zip(real, real[1:]):
+        grid_point = (prev // step_ms + 1) * step_ms
+        if on_ms < prev and nxt < off_ms and prev < grid_point - 1000 and grid_point < nxt:
+            null_ms = grid_point - 1000
+            break
+    assert null_ms is not None, "no reading pair inside the run straddles a grid point"
+    start, end = _iso_utc(on_ms - 45_000), _iso_utc(off_ms + 50_000)
+    unmarked = (
+        await hass.services.async_call(
+            DOMAIN_CALL(),
+            "capture_window",
+            {"start": start, "end": end, "label": "k", "target_type": "new_device", "target": "K0"},
+            blocking=True,
+            return_response=True,
+        )
+    )["result"]
+    assert unmarked["verdict"] == "clean", unmarked
+    await _insert_grid_anomaly(hass, entry, null_ms, silence_s=0)
+
+    result = (await _capture(hass, start, end))["result"]
+    assert result["verdict"] == "clean", result
+    assert abs(result["rise_ms"] - on_ms) <= 33_000
+    assert abs(result["fall_ms"] - off_ms) <= 33_000
+    for key in ("rise_ms", "fall_ms", "energy_wh", "step_w", "plateau_w"):
+        assert result[key] == unmarked[key], (key, result, unmarked)
 
 
 # ---------------------------------------------------------------------------
@@ -372,6 +439,10 @@ async def test_capture_across_overflow_marker_refused(
         with pytest.raises(ServiceValidationError) as err:
             await _capture(hass, _iso_utc(start), _iso_utc(end))
         assert err.value.translation_key == "capture_across_gap"
+        assert err.value.translation_placeholders["entity_id"] in (
+            ENTITY_GRID,
+            ENTITY_BATTERY,
+        )
         assert json.dumps(_stored_captures(hass_storage), sort_keys=True) == before
 
 
