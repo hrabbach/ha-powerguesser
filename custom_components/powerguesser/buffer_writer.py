@@ -63,9 +63,12 @@ class BufferWriter:
         # leaves solar out of its gap scan); their kept row is written like any
         # other channel's. A channel id keeps its role for good (channels rows are
         # never deleted), so this set only grows — a solar channel that left the
-        # Energy preferences still writes no marker. mark_stale also reads it: a
-        # solar channel silent at 0 W gets no stale marker (P1 D-20 as amended).
+        # Energy preferences still writes no marker.
         self.gap_exempt_channels: frozenset[int] = frozenset()
+        # Solar and battery channels (settle.ZERO_HELD_ROLES): one silent at 0 W
+        # gets no stale marker, because the settle aligner holds it at 0 W instead
+        # of timing it out (P1 D-20 as amended on 2026-12-21 and, F2, 2026-12-22).
+        self.zero_held_channels: frozenset[int] = frozenset()
         # Overflow loss records, in memory only, outside ``_pending``: channel id ->
         # (oldest dropped timestamp, newest dropped row). At most two rows per
         # channel (one for solar). A NULL marker at the oldest dropped timestamp is
@@ -159,11 +162,12 @@ class BufferWriter:
     def mark_stale(self, now_ms: int) -> None:
         """Record a NULL stale marker for any silent re-reporting non-metered channel.
 
-        A solar channel whose last value is 0 W (within ZERO_W_EPS) is skipped: the
-        settle aligner holds it like an on-change source instead of timing it out
-        (P1 D-20 as amended on 2026-12-21), and a replay of the buffer must see the
-        same held value, not a gap. A gross channel whose interval is not measured
-        yet is skipped for the same reason (P2 D-15 as amended by F1 on 2026-12-21).
+        A solar or battery channel whose last value is 0 W (within ZERO_W_EPS) is
+        skipped: the settle aligner holds it like an on-change source instead of
+        timing it out (P1 D-20 as amended on 2026-12-21 and, F2, on 2026-12-22), and a
+        replay of the buffer must see the same held value, not a gap. A gross channel
+        whose interval is not measured yet is skipped for the same reason (P2 D-15 as
+        amended by F1 on 2026-12-21).
         """
         if self._active_channels is None:
             return
@@ -176,7 +180,7 @@ class BufferWriter:
             if state is None or state.last_ts_ms is None or state.last_null or state.stale_marked:
                 continue
             if (
-                ch in self.gap_exempt_channels
+                ch in self.zero_held_channels
                 and state.last_w is not None
                 and abs(state.last_w) <= ZERO_W_EPS
             ):

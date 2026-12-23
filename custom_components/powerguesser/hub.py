@@ -74,7 +74,12 @@ from .engine.intervals import (
 from .engine.model import Problem, Role, Severity, Snapshot, SourceModel
 from .engine.prefs import build_source_model
 from .engine.selfcheck import SignSelfCheck, evaluate_plausibility
-from .engine.settle import STALE_AFTER_S, ReReportDetector, SettleAligner
+from .engine.settle import (
+    STALE_AFTER_S,
+    ZERO_HELD_ROLES,
+    ReReportDetector,
+    SettleAligner,
+)
 from .issues import IssueReconciler
 from .review_store import (
     SESSION_END_DATE,
@@ -402,6 +407,7 @@ class PowerGuesserHub:
         metered_channels: set[int] = set()
         session_channels: set[int] = set()
         solar_channels: set[int] = set()
+        zero_held_channels: set[int] = set()
         for spec in specs:
             key = (spec.entity_id, spec.role)
             if key in id_map:
@@ -416,6 +422,8 @@ class PowerGuesserHub:
                     session_channels.add(ch_id)
                 if spec.role == Role.SOLAR:
                     solar_channels.add(ch_id)
+                if spec.role in ZERO_HELD_ROLES:
+                    zero_held_channels.add(ch_id)
 
         self._entity_channels = {e: tuple(ch_ids) for e, ch_ids in entity_channels.items()}
         self._channel_entities = channel_entities
@@ -433,6 +441,9 @@ class PowerGuesserHub:
         self.writer.gap_exempt_channels = self.writer.gap_exempt_channels | frozenset(
             solar_channels
         )
+        # The aligner holds a solar or battery source silent at 0 W instead of timing
+        # it out, so its channel gets no stale marker (D1 parity; F2 adds battery).
+        self.writer.zero_held_channels = frozenset(zero_held_channels)
         self.writer.re_reporting = lambda ch: (
             self.modes[self._channel_entities[ch]].re_reporting
             if ch in self._channel_entities and self._channel_entities[ch] in self.modes

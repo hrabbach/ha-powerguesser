@@ -18,6 +18,10 @@ BURST_MAX_S = 2.0
 # At most this far from 0 W a value is 0 W: solar at night (D-20 as amended on
 # 2026-12-21) and the profiler's on-change zero-delta rule (D-23).
 ZERO_W_EPS = 0.5
+# Roles whose re-reporting source, silent at 0 W past its timeout, is held at 0 W
+# instead of failing: solar (D-20 as amended on 2026-12-21) and battery (F2, D-20 as
+# amended on 2026-12-22). The buffer writer skips their stale marker the same way.
+ZERO_HELD_ROLES: frozenset[Role] = frozenset({Role.SOLAR, Role.BATTERY})
 
 
 def same_sample(
@@ -300,10 +304,10 @@ class SettleAligner:
                 behind.append(e)
         return behind
 
-    def _solar_at_zero(self, entity_id: str, state: EntityState) -> bool:
-        """True for a solar entity whose last value is 0 W (within ZERO_W_EPS)."""
+    def _held_at_zero(self, entity_id: str, state: EntityState) -> bool:
+        """True for a solar or battery entity whose last value is 0 W (ZERO_W_EPS)."""
         return (
-            self.entity_roles.get(entity_id) == Role.SOLAR
+            self.entity_roles.get(entity_id) in ZERO_HELD_ROLES
             and state.value_w is not None
             and abs(state.value_w) <= ZERO_W_EPS
         )
@@ -359,14 +363,14 @@ class SettleAligner:
             # Staleness check (D-06, D-15): only re-reporting entities time out, and
             # only once their interval is measured (D-15 as amended by F1 on
             # 2026-12-21): a startup burst sets the class long before 20 deltas
-            # publish a median. A solar entity silent at 0 W is held like an
-            # on-change one instead: some write nothing while they produce nothing
-            # (D-20 as amended on 2026-12-21).
+            # publish a median. A solar or battery entity silent at 0 W is held like
+            # an on-change one instead: some write nothing while they produce or
+            # store nothing (D-20 as amended on 2026-12-21 and, F2, on 2026-12-22).
             times_out = self.detectors[entity_id].re_reporting and self._measured(
                 entity_id
             )
             if times_out and (now - ref_ts) > self._timeout_s(entity_id):
-                if self._solar_at_zero(entity_id, state):
+                if self._held_at_zero(entity_id, state):
                     state.on_change = True
                 else:
                     # A failed entity gates again: nothing is published until it writes.

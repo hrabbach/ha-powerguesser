@@ -546,9 +546,9 @@ def test_only_a_solar_silent_at_zero_watts_is_held(value_w: float, held: bool) -
     assert (status.blocking == ()) is held
 
 
-@pytest.mark.parametrize("role", [Role.BATTERY, Role.GRID])
-def test_a_battery_or_grid_silent_at_zero_watts_still_times_out(role: Role) -> None:
-    """Only solar is held: a silent battery or grid at 0 W keeps its failure detection."""
+@pytest.mark.parametrize("role", [Role.GRID])
+def test_a_grid_silent_at_zero_watts_still_times_out(role: Role) -> None:
+    """Solar and battery are held (F2); a grid silent at 0 W still times out."""
     aligner = _re_reporting_aligner({_PV: Role.SOLAR, _BATTERY: role})
     aligner.on_sample(_BATTERY, 0.0, 100.0, reported=True)
     aligner.on_sample(_PV, 1500.0, 100.0, reported=True)
@@ -661,7 +661,7 @@ def test_the_timeout_starts_once_the_median_is_published() -> None:
     medians: dict[str, float | None] = {_G: 10.0, _BATTERY: None}
     aligner = _wired_aligner({_G: Role.GRID, _BATTERY: Role.BATTERY}, medians)
     aligner.on_sample(_G, 500.0, 100.0)
-    _startup_burst(aligner, _BATTERY, 0.0)
+    _startup_burst(aligner, _BATTERY, -300.0)
     aligner.on_sample(_G, 500.0, 110.0, reported=True)
     aligner.on_tick(205.0)
     status = aligner.status(205.0)
@@ -670,7 +670,7 @@ def test_the_timeout_starts_once_the_median_is_published() -> None:
 
     # 20 deltas publish its 10 s median; it writes again and gates again.
     medians[_BATTERY] = 10.0
-    aligner.on_sample(_BATTERY, 0.0, 210.0, reported=True)
+    aligner.on_sample(_BATTERY, -300.0, 210.0, reported=True)
     assert _BATTERY not in aligner.status(210.0).on_change_sources
     aligner.on_tick(235.0)
     assert aligner.status(235.0).stale_sources == ()
@@ -686,7 +686,7 @@ def test_a_re_reporting_source_with_a_median_keeps_its_timeout() -> None:
         {_G: Role.GRID, _BATTERY: Role.BATTERY}, {_G: 10.0, _BATTERY: 10.0}
     )
     aligner.on_sample(_G, 500.0, 100.0)
-    _startup_burst(aligner, _BATTERY, 0.0)
+    _startup_burst(aligner, _BATTERY, -300.0)
     aligner.on_sample(_G, 500.0, 110.0, reported=True)
     aligner.on_sample(_G, 500.0, 120.0, reported=True)
     aligner.on_tick(134.0)
@@ -876,3 +876,117 @@ def test_an_aligner_without_a_settle_wait_waits_until_the_timeout() -> None:
     assert aligner.on_tick(115.0) is False
     assert aligner.on_tick(120.5) is True
     assert aligner.status(120.5).stale_sources == (_G,)
+
+
+# --- P1 D-20 as amended on 2026-12-22 (F2, owner decision; GitHub issue #1 on 0.8.2,
+# debug session on-change-settle-stall): a re-reporting battery silent at 0 W (within
+# 0.5 W) is held at 0 W at its timeout, like a solar, instead of failing. The on-change
+# settle hold is unchanged (owner decision K, 2026-12-23).
+
+_CHARGE = "sensor.battery_charge"
+_DISCHARGE = "sensor.battery_discharge"
+
+
+def _hub_wired(
+    roles: dict[str, Role],
+    medians: dict[str, float | None],
+    re_reporting: tuple[str, ...] = (),
+) -> SettleAligner:
+    """The aligner as the hub wires it, with the settle wait.
+
+    A source in re_reporting is classed so; with a median it has a settle wait of
+    median + 0.2 s and a timeout of 2.5 x median, as the profiler gives a regular
+    meter. Every other source does not time out and has no settle wait.
+    """
+    detectors = {eid: ReReportDetector() for eid in roles}
+    for eid in re_reporting:
+        detectors[eid].mark_re_reporting()
+
+    def times_out(eid: str) -> bool:
+        return detectors[eid].re_reporting and medians.get(eid) is not None
+
+    return SettleAligner(
+        roles,
+        detectors=detectors,
+        stale_after=lambda eid: (
+            2.5 * medians[eid] if times_out(eid) else STALE_AFTER_S  # type: ignore[operator]
+        ),
+        profiled_interval=lambda eid: medians.get(eid),
+        settle_wait=lambda eid: (
+            medians[eid] + 0.2 if times_out(eid) else None  # type: ignore[operator]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("value_w", "held"),
+    [
+        pytest.param(0.0, True, id="0W"),
+        pytest.param(0.5, True, id="0.5W"),
+        pytest.param(-0.5, True, id="minus-0.5W"),
+        pytest.param(0.6, False, id="0.6W"),
+        pytest.param(1.0, False, id="1W-gap1"),
+        pytest.param(-300.0, False, id="minus-300W"),
+    ],
+)
+def test_a_battery_silent_at_zero_watts_is_held_at_its_timeout(
+    value_w: float, held: bool
+) -> None:
+    """F2: the charge channel silent at 0 W while the battery discharges (gaps 2-5).
+
+    It re-reports (a 10 s median, 25 s timeout) and is held at 0 W at its timeout
+    instead of failing, so gross power stays available. Above 0.5 W it still fails
+    there (the discharge of gap 1 at 1 W).
+    """
+    aligner = _hub_wired(
+        {_G: Role.GRID, _CHARGE: Role.BATTERY, _DISCHARGE: Role.BATTERY},
+        {_G: 10.0, _CHARGE: 10.0, _DISCHARGE: 10.0},
+        re_reporting=(_G, _CHARGE, _DISCHARGE),
+    )
+    aligner.on_sample(_CHARGE, value_w, 100.0, reported=True)
+    aligner.on_sample(_G, 500.0, 100.01, reported=True)
+    aligner.on_sample(_DISCHARGE, 551.0, 100.02, reported=True)
+    for t in (110.0, 120.0):
+        aligner.on_sample(_G, 500.0, t + 0.01, reported=True)
+        aligner.on_sample(_DISCHARGE, 551.0, t + 0.02, reported=True)
+    aligner.on_tick(125.0)
+    assert aligner.status(125.0).stale_sources == ()
+    assert aligner.on_tick(126.0) is not held
+    status = aligner.status(126.0)
+    assert (status.on_change_sources == (_CHARGE,)) is held
+    assert (status.stale_sources == (_CHARGE,)) is not held
+    assert (status.blocking == ()) is held
+    if held:
+        for n in range(1, 360):
+            t = 120.0 + 10.0 * n
+            aligner.on_sample(_G, 500.0, t + 0.01, reported=True)
+            assert aligner.on_sample(_DISCHARGE, 551.0 + n, t + 0.02) is True
+            aligner.on_tick(t + 5.0)
+            status = aligner.status(t + 5.0)
+            assert status.blocking == ()
+            assert status.values[_CHARGE] == value_w
+
+
+def test_the_next_write_of_a_held_battery_makes_it_gate_again() -> None:
+    """Held at 0 W like a solar until it writes; then it times out as before."""
+    aligner = _hub_wired(
+        {_G: Role.GRID, _BATTERY: Role.BATTERY},
+        {_G: 10.0, _BATTERY: 10.0},
+        re_reporting=(_G, _BATTERY),
+    )
+    aligner.on_sample(_BATTERY, 0.0, 100.0, reported=True)
+    for t in (100.01, 110.01, 120.01):
+        aligner.on_sample(_G, 500.0, t, reported=True)
+    aligner.on_tick(126.0)
+    assert aligner.status(126.0).on_change_sources == (_BATTERY,)
+
+    assert aligner.on_sample(_BATTERY, -400.0, 130.0) is False
+    assert aligner.status(130.0).on_change_sources == ()
+    assert aligner.on_sample(_G, 500.0, 130.01, reported=True) is True
+    for t in (140.01, 150.01):
+        aligner.on_sample(_G, 500.0, t, reported=True)
+    # Silent at -400 W past its 25 s timeout: stale and blocking.
+    assert aligner.on_tick(156.0) is True
+    status = aligner.status(156.0)
+    assert status.stale_sources == (_BATTERY,)
+    assert _BATTERY in status.blocking

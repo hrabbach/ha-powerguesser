@@ -872,6 +872,95 @@ async def test_a_buffer_replay_matches_the_hub_for_a_meter_with_a_tail_of_long_g
         )
 
 
+# 0.8.3, GitHub issue #1 on 0.8.2 (debug session on-change-settle-stall): F2 (P1 D-20
+# as amended on 2026-12-22) holds a re-reporting battery that is silent at 0 W at its
+# timeout like a solar; the buffer writes no stale marker for it (D1 parity).
+
+
+async def test_a_buffer_replay_matches_the_hub_through_a_silent_battery_night(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """A battery silent at 0 W all night is held by the hub and by a replay of the buffer.
+
+    The battery re-reports in 30 s cycles by day (its timeout is 75 s), then writes 0 W
+    and nothing more while the solar and the grid go on. The hub holds it at 0 W, so
+    gross power stays available; the buffer writer adds no stale marker, so the mirror
+    replaying the buffer holds it the same way at every tick.
+    """
+    candidate = make_switched_candidate("sig-washer", "Washer", rise_w=RUN_W)
+    entry = await _setup(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        [candidate],
+        phases=False,
+        invert=False,
+    )
+    hub = entry.runtime_data
+    chain = _build_chain(entry, phases=False, invert=False)
+    tick_times: list[float] = []
+    live: list[tuple[Any, ...]] = []
+
+    async def write(entity_id: str, value: float) -> None:
+        async_set_power(hass, entity_id, value)
+        await hass.async_block_till_done()
+
+    async def tick() -> None:
+        await _tick(hass, freezer, TICK_S)
+        tick_times.append(_now())
+        live.append(_alignment(hub.aligner, tick_times[-1]))
+
+    async def cycle(battery_w: float | None) -> None:
+        """A tick before each write: grid, solar, battery (None: silent)."""
+        await tick()
+        await write(ENTITY_GRID, BASE_GRID + 10.0)
+        await tick()
+        await write(ENTITY_SOLAR, BASE_SOLAR + 10.0)
+        await tick()
+        if battery_w is not None:
+            await write(ENTITY_BATTERY, battery_w)
+
+    for _ in range(DAY_CYCLES):
+        await cycle(BASE_BATTERY - 10.0)
+    assert hub.modes[ENTITY_BATTERY].re_reporting is True
+    assert hub.profilers[ENTITY_BATTERY].stale_after_s() == pytest.approx(75.0)
+    await cycle(0.0)
+    night_from = len(live)
+    for _ in range(NIGHT_CYCLES):
+        await cycle(None)
+    night = live[night_from:]
+    for _ in range(MORNING_CYCLES):
+        await cycle(BASE_BATTERY - 20.0)
+    await tick()
+
+    # The hub holds the silent battery: gross power is never blocked at night.
+    assert all(status[0] == () for status in night)
+    assert all(status[1] == () for status in night)
+    assert any(status[2] == (ENTITY_BATTERY,) for status in night)
+
+    await async_flush_buffer(hass, entry)
+    rows = await hass.async_add_executor_job(
+        _buffer_rows, hass.config.path(BUFFER_DIR, BUFFER_FILE), round(tick_times[0] * 1000)
+    )
+    assert rows, "the buffer holds no row of the drive"
+    assert [row for row in rows if row[1] == ENTITY_BATTERY and row[2] is None] == []
+    mirror = _replay_at_ticks(chain, rows, tick_times)
+
+    assert chain.modes[ENTITY_BATTERY].re_reporting is True
+    for index, (hub_status, mirror_status) in enumerate(zip(live, mirror, strict=True)):
+        assert mirror_status == hub_status, (
+            f"tick {index} (night from {night_from}): hub {hub_status} "
+            f"mirror {mirror_status}"
+        )
+
+
 async def test_compile_model_set_matches_the_live_compile(
     recorder_mock: Any,
     hass: HomeAssistant,

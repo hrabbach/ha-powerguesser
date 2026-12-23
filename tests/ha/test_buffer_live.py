@@ -470,7 +470,7 @@ async def test_off_loop_live_flush_no_blocking_warning(
         pytest.param("sensor.solar_power", "solar", -0.5, False, id="solar-minus-0.5W"),
         pytest.param("sensor.solar_power", "solar", 0.6, True, id="solar-0.6W"),
         pytest.param("sensor.solar_power", "solar", 150.0, True, id="solar-150W"),
-        pytest.param("sensor.battery_power", "battery", 0.0, True, id="battery-0W"),
+        pytest.param("sensor.battery_power", "battery", 0.0, False, id="battery-0W"),
     ],
 )
 async def test_gap_rereporting_solar_silent_at_zero_watts_writes_no_stale_row(
@@ -490,8 +490,9 @@ async def test_gap_rereporting_solar_silent_at_zero_watts_writes_no_stale_row(
     like an on-change source, so the buffer writes no stale marker for it either:
     a replay of the buffer (LiveChain) reads a marker as an unavailable solar and
     times it out one timeout later, where the live hub keeps gross power available
-    all night. A solar silent above 0.5 W and a battery silent at 0 W are timed out
-    and keep their stale row at last_ts + 90 s. The buffer marks a source exactly
+    all night. A battery silent at 0 W is held the same way (F2, P1 D-20 as amended
+    on 2026-12-22). A solar silent above 0.5 W is timed out and keeps its stale
+    row at last_ts + 90 s. The buffer marks a source exactly
     when the live aligner times it out. Each source's interval is measured first (a
     36 s median, so a 90 s timeout): one with no median is never timed out (D-15 as
     amended by F1 on 2026-12-21).
@@ -535,6 +536,78 @@ async def test_gap_rereporting_solar_silent_at_zero_watts_writes_no_stale_row(
     await async_flush_buffer(hass, entry)
     data, _ = await async_read_buffer(hass)
     rows = data[(entity_id, role)]
+    stale_rows = [r for r in rows if r[1] is None and r[0] > last_reported_ms]
+    if marked:
+        assert stale_rows == [(last_reported_ms + 90_000, None)]
+    else:
+        assert stale_rows == []
+        assert rows[-1] == (last_reported_ms, round(silent_w))
+
+
+@pytest.mark.parametrize(
+    ("silent_w", "marked"),
+    [
+        pytest.param(0.0, False, id="0W"),
+        pytest.param(-0.5, False, id="minus-0.5W"),
+        pytest.param(0.6, True, id="0.6W"),
+        pytest.param(-300.0, True, id="minus-300W"),
+    ],
+)
+async def test_gap_rereporting_battery_silent_at_zero_watts_writes_no_stale_row(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    silent_w: float,
+    marked: bool,
+) -> None:
+    """P1 D-20 as amended on 2026-12-22 (F2, GitHub issue #1 on 0.8.2): no stale row
+    for a battery silent at 0 W.
+
+    The aligner holds a re-reporting battery that is silent at 0 W (within 0.5 W) at
+    its timeout like a solar, so the buffer writes no stale marker for it either (D1
+    parity): a replay of the buffer (LiveChain) would read the marker as an
+    unavailable battery that blocks gross power where the live hub keeps it
+    available. A battery silent above 0.5 W keeps its stale row at last_ts + 90 s.
+    Its interval is measured first (a 36 s median, so a 90 s timeout).
+    """
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 1000)
+    async_set_power(hass, "sensor.battery_power", -300)
+    async_set_power(hass, "sensor.washer_power", 200)
+
+    entry = await async_setup_via_flow(hass)
+    hub = entry.runtime_data
+
+    for _ in range(23):
+        freezer.tick(timedelta(seconds=36))
+        async_set_power(hass, "sensor.battery_power", silent_w)
+        await hass.async_block_till_done()
+    assert hub.modes["sensor.battery_power"].re_reporting
+    assert hub.profilers["sensor.battery_power"].median_s == pytest.approx(36.0)
+    assert hub.profilers["sensor.battery_power"].stale_after_s() == pytest.approx(90.0)
+
+    state = hass.states.get("sensor.battery_power")
+    assert state is not None
+    last_reported_ms = round(state.last_reported_timestamp * 1000)
+
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+    await hass.async_block_till_done()
+    status = hub.aligner.status(dt_util.utcnow().timestamp())
+    assert ("sensor.battery_power" in status.stale_sources) is marked
+    assert ("sensor.battery_power" in status.on_change_sources) is not marked
+    assert (status.blocking == ()) is not marked
+    for _ in range(16):
+        freezer.tick(timedelta(hours=1))
+        async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
+        await hass.async_block_till_done()
+
+    await async_flush_buffer(hass, entry)
+    data, _ = await async_read_buffer(hass)
+    rows = data[("sensor.battery_power", "battery")]
     stale_rows = [r for r in rows if r[1] is None and r[0] > last_reported_ms]
     if marked:
         assert stale_rows == [(last_reported_ms + 90_000, None)]
