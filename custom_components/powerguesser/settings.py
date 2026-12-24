@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -38,6 +39,7 @@ from .const import (
     CONF_LLM_MODEL,
     CONF_LLM_PROBE,
     CONF_MAX_TOKENS,
+    CONF_MIN_EDGE_W,
     CONF_PHASE_L1,
     CONF_PHASE_L2,
     CONF_PHASE_L3,
@@ -55,6 +57,7 @@ from .const import (
     CONF_TRUNCATION_GUARD,
     CONF_VALIDATE_AFTER_LEARNING,
     DEFAULT_MAX_TOKENS,
+    DEFAULT_MIN_EDGE_W,
     DEFAULT_MONTH_INPUT_TOKENS,
     DEFAULT_MONTH_OUTPUT_TOKENS,
     DEFAULT_RUN_INPUT_TOKENS,
@@ -63,6 +66,8 @@ from .const import (
     DEFAULT_SCHEDULE_TIME,
     DEFAULT_SCHEDULE_WEEKDAY,
     DEFAULT_VALIDATE_AFTER_LEARNING,
+    MAX_MIN_EDGE_W,
+    MIN_MIN_EDGE_W,
 )
 
 # The length, in hex characters, of a section's stale-guard token. It is its own
@@ -91,6 +96,24 @@ def option(entry: ConfigEntry[Any], key: str, default: Any = None) -> Any:
 def data_value(entry: ConfigEntry[Any], key: str, default: Any = None) -> Any:
     """Return the stored data value ``key``, or ``default`` when the key is absent."""
     return entry.data.get(key, default)
+
+
+def min_edge_w(entry: ConfigEntry[Any]) -> float:
+    """Return the configured edge floor in W, clamped to the allowed range.
+
+    The floor is the smallest power step a learning run, a capture or the live
+    detector treats as an edge (``CONF_MIN_EDGE_W``). Absent or malformed values
+    fall back to :data:`DEFAULT_MIN_EDGE_W` (the historical 120 W), so an install
+    that never sets the option behaves exactly as before.
+    """
+    raw = option(entry, CONF_MIN_EDGE_W, DEFAULT_MIN_EDGE_W)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MIN_EDGE_W
+    if not math.isfinite(value):
+        return DEFAULT_MIN_EDGE_W
+    return min(MAX_MIN_EDGE_W, max(MIN_MIN_EDGE_W, value))
 
 
 # The Learning options section (S76, D-13): the three booleans the Learning

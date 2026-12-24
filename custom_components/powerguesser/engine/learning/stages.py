@@ -16,8 +16,6 @@ import math
 
 import numpy as np
 
-from .episodes import MIN_EDGE_W
-
 DTW_BAND_FRAC = 0.1  # initial value (D-22): Sakoe-Chiba band as a fraction of the reference
 STAGE_MIN_SAMPLES = 2  # initial value (D-22): segments shorter than this merge into a neighbour
 STAGE_OPTIONAL_FRACTION = 0.7  # initial value (D-22): below this member share a stage is optional
@@ -38,7 +36,7 @@ def _segment_reference(ref: np.ndarray, threshold_w: float) -> list[tuple[int, i
     STAGE_MIN_SAMPLES cannot be split and cannot be merged into a
     neighbour, so it keeps its single whole-array segment (CR-01).
     """
-    seg_min = max(threshold_w / 2.0, MIN_EDGE_W / 2.0)
+    seg_min = threshold_w / 2.0
     boundaries = [0]
     for i in range(1, len(ref)):
         if abs(ref[i] - ref[i - 1]) >= seg_min:

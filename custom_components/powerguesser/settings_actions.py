@@ -54,6 +54,7 @@ from .const import (
     CONF_LLM_MODEL,
     CONF_LLM_PROBE,
     CONF_MAX_TOKENS,
+    CONF_MIN_EDGE_W,
     CONF_MONTH_COST_LIMIT,
     CONF_MONTH_INPUT_TOKENS,
     CONF_MONTH_OUTPUT_TOKENS,
@@ -236,6 +237,28 @@ async def async_save_options(
         return _options_merge(options_view, values), None
 
     return await _async_guarded_write(hub, SECTION_OPTIONS, expect, build)
+
+
+async def async_save_min_edge_w(hub: Any, value: float) -> bool:
+    """Persist the edge floor (W) in the config entry options.
+
+    The option has no settings card of its own, so there is no section token to
+    compare; the write is an admin-only, idempotent value update under the
+    review lock. Returns the ``async_update_entry`` verdict (``False`` when the
+    stored value already equals ``value`` and nothing was written).
+    """
+    async with review_actions._review_lock(hub):
+        options_view = settings.options_view(hub.entry)
+        try:
+            current = float(options_view.get(CONF_MIN_EDGE_W, -1.0))
+        except (TypeError, ValueError):
+            current = -1.0
+        if current == float(value):
+            return False
+        return hub.hass.config_entries.async_update_entry(
+            hub.entry,
+            options={**options_view, CONF_MIN_EDGE_W: float(value)},
+        )
 
 
 # ---------------------------------------------------------------------------

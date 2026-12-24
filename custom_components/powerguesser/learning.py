@@ -1503,12 +1503,14 @@ class LearningSupervisor:
             "holdout_days": 0,
             "holdout_calendar_days": holdout_calendar_days,
             "session_windows": session_windows,
+            "min_edge_w": settings.min_edge_w(self.entry),
         }
 
         job_extract = {
             "buffer_path": self.hass.config.path(BUFFER_DIR, BUFFER_FILE),
             "stage_dir": str(stage_dir),
             "grid_s": grid_s,
+            "min_edge_w": settings.min_edge_w(self.entry),
             "day_bounds_ms": day_bounds_ms,
             "first_weekday": first_weekday,
             "holdout_days": 0,
@@ -1669,6 +1671,7 @@ class LearningSupervisor:
         return {
             "buffer_path": job_extract["buffer_path"],
             "grid_s": job_extract["grid_s"],
+            "min_edge_w": job_extract["min_edge_w"],
             "enabled_event_types": job_extract["enabled_event_types"],
             "metered_channels": job_extract["metered_channels"],
             "phase_channels": job_extract["phase_channels"],
@@ -1688,6 +1691,7 @@ class LearningSupervisor:
         return {
             "buffer_path": job_extract["buffer_path"],
             "grid_s": job_extract["grid_s"],
+            "min_edge_w": job_extract["min_edge_w"],
             "day_bounds_ms": job_extract["day_bounds_ms"],
             "enabled_event_types": job_extract["enabled_event_types"],
             "phase_channels": job_extract["phase_channels"],
@@ -4634,6 +4638,7 @@ class LearningSupervisor:
                     "buffer_path": self.hass.config.path(BUFFER_DIR, BUFFER_FILE),
                     "stage_dir": str(stage_dir),
                     "grid_s": grid_s,
+                    "min_edge_w": settings.min_edge_w(self.entry),
                     "day_bounds_ms": rescore_bounds_ms,
                     "first_weekday": first_weekday,
                     "enabled_event_types": enabled_types,

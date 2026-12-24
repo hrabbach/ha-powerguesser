@@ -29,6 +29,7 @@ from .digest import (
     switched_features,
 )
 from .episodes import (
+    MIN_EDGE_W,
     PLUG_GAP_S,
     PLUG_ON_W,
     compute_features,
@@ -184,6 +185,7 @@ def build_episode_table(
     day_bounds_ms: Sequence[int],
     first_weekday: int,
     enabled_event_types: Sequence[str],
+    floor_w: float = MIN_EDGE_W,
 ) -> tuple[dict[str, np.ndarray], list[list[list[int]]], float]:
     """Build the episode table shared by extract, rescore (and refit in Plan 04-12).
 
@@ -194,12 +196,13 @@ def build_episode_table(
     (table without "block", all_rle, threshold_w). The returned table transiently
     carries the session-only clustering columns peak_w and n_segments (switched
     rows hold zeros); each caller pops them, so the published episodes table is
-    unchanged.
+    unchanged. ``floor_w`` is the edge floor the job carried (``min_edge_w``);
+    its default keeps the historical 120 W floor.
     """
     step_s = step_ms / 1000.0
 
     finite_d = np.diff(r[np.isfinite(r)])
-    threshold = edge_threshold(finite_d)
+    threshold = edge_threshold(finite_d, floor_w)
     idx, delta = detect_edges(r, threshold)
     idx, delta = suppress_alignment_artefacts(
         idx, delta, enabled_event_types=enabled_event_types
@@ -360,6 +363,7 @@ def extract(job: Mapping) -> dict:
         day_bounds_ms,
         first_weekday,
         enabled_event_types,
+        floor_w=float(job.get("min_edge_w", MIN_EDGE_W)),
     )
     sess_peak_w = table.pop("peak_w").astype(np.float64)
     sess_n_segments = table.pop("n_segments").astype(np.int64)
@@ -1293,6 +1297,7 @@ def rescore(job: Mapping) -> dict:
         day_bounds_ms,
         first_weekday,
         enabled_event_types,
+        floor_w=float(job.get("min_edge_w", MIN_EDGE_W)),
     )
     table.pop("peak_w", None)
     table.pop("n_segments", None)
@@ -1518,6 +1523,7 @@ def evidence(job: Mapping) -> dict:
         day_bounds_ms,
         first_weekday,
         enabled_event_types,
+        floor_w=float(job.get("min_edge_w", MIN_EDGE_W)),
     )
     table.pop("peak_w", None)
     table.pop("n_segments", None)
@@ -2096,6 +2102,7 @@ def refit(job: Mapping) -> dict:
         day_bounds_ms,
         first_weekday,
         enabled_event_types,
+        floor_w=float(job.get("min_edge_w", MIN_EDGE_W)),
     )
     table.pop("peak_w", None)
     table.pop("n_segments", None)

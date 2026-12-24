@@ -550,7 +550,8 @@ def snap_run(
     phases = series.phases
 
     finite_d = np.diff(r[np.isfinite(r)])
-    threshold_w = episodes.edge_threshold(finite_d)
+    edge_floor_w = float(context.get("min_edge_w", episodes.MIN_EDGE_W))
+    threshold_w = episodes.edge_threshold(finite_d, edge_floor_w)
 
     enabled_event_types = context.get("enabled_event_types", []) or []
 

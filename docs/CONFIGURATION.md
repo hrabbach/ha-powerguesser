@@ -87,6 +87,10 @@ The options below are edited on the panel's Training tab: the token, price and c
 | `truncation_guard` | Yes | `true` | Guards against truncated LLM JSON responses. |
 | `validate_after_learning` | Yes | `false` | After each successful learning run, run the local holdout validation automatically. Sends nothing to the LLM. |
 
+### Edge floor (`min_edge_w`)
+
+`min_edge_w` (40–300 W, default 120 W) is the smallest power step that a learning run, a capture and the live detector treat as an edge. It has no card of its own; set it with the websocket commands `powerguesser/settings/edge_floor/state` and `powerguesser/settings/edge_floor/save` (for example `{"min_edge_w": 60}`) or leave it unset. Lowering the floor lets small but clean loads (a fridge compressor that steps ~90 W for 30 min every 90 min) be captured and tracked; the default keeps the historical 120 W floor. The floor takes effect on the next capture, learning run or detector rebuild — no reload is needed.
+
 Hitting a token or cost cap pauses learning and raises a `learning_capped` repair issue; its "Learn more" button opens the **Token and cost limits** card.
 
 ### Review candidates & plug sessions

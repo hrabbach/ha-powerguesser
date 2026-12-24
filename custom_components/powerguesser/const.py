@@ -195,6 +195,11 @@ CONF_TRUNCATION_GUARD = "truncation_guard"
 # D-13: opt-in chain that runs the local holdout validation after every
 # successful learning run (default off; sends nothing to the LLM).
 CONF_VALIDATE_AFTER_LEARNING = "validate_after_learning"
+# The edge-detection floor in W: the smallest step a learning run, a capture or
+# the live detector treats as an edge. The default 120 W keeps the behaviour
+# before this option; a lower value (e.g. 60 W) lets small but clean loads
+# (a fridge compressor steps ~90 W) be captured and tracked.
+CONF_MIN_EDGE_W = "min_edge_w"
 
 # Folded todo 2026-11-18 (raise max tokens for reasoning models): reasoning models
 # spend hidden reasoning tokens inside max_completion_tokens, so the old 16 000
@@ -210,6 +215,9 @@ DEFAULT_SCHEDULE = "off"
 DEFAULT_SCHEDULE_WEEKDAY = "sun"
 DEFAULT_SCHEDULE_TIME = "03:00:00"
 DEFAULT_VALIDATE_AFTER_LEARNING = False
+DEFAULT_MIN_EDGE_W = 120.0
+MIN_MIN_EDGE_W = 40.0
+MAX_MIN_EDGE_W = 300.0
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 # Phase 22 (Plan 22-05; SET-03, D-10): the single source of the eight numeric

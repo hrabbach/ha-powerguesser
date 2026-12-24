@@ -21,15 +21,20 @@ PLUG_STANDBY_MARGIN_W = 20.0
 PLUG_GAP_S = 300.0
 
 
-def edge_threshold(d: np.ndarray) -> float:
-    """Compute adaptive edge threshold from finite diffs."""
+def edge_threshold(d: np.ndarray, floor_w: float = MIN_EDGE_W) -> float:
+    """Compute adaptive edge threshold from finite diffs.
+
+    ``floor_w`` is the smallest threshold the caller allows (the configurable
+    edge floor, ``CONF_MIN_EDGE_W``). It defaults to :data:`MIN_EDGE_W`, so
+    every existing caller keeps its behaviour.
+    """
     finite = np.isfinite(d)
     finite_d = d[finite]
     if len(finite_d) == 0:
-        return MIN_EDGE_W
+        return float(floor_w)
     med = float(np.median(finite_d))
     mad = float(np.median(np.abs(finite_d - med)))
-    return max(MIN_EDGE_W, MAD_K * 1.4826 * mad)
+    return max(float(floor_w), MAD_K * 1.4826 * mad)
 
 
 def detect_edges(r: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:

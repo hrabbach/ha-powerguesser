@@ -32,6 +32,7 @@ from .capture import CaptureResnapped
 from .const import (
     CONF_INVERT_PHASES,
     CONF_MAX_TOKENS,
+    CONF_MIN_EDGE_W,
     CONF_MONTH_COST_LIMIT,
     CONF_MONTH_INPUT_TOKENS,
     CONF_MONTH_OUTPUT_TOKENS,
@@ -48,7 +49,10 @@ from .const import (
     CONF_SHARE_NAMES,
     CONF_TRUNCATION_GUARD,
     CONF_VALIDATE_AFTER_LEARNING,
+    DEFAULT_MIN_EDGE_W,
     DOMAIN,
+    MAX_MIN_EDGE_W,
+    MIN_MIN_EDGE_W,
     PANEL_URL_PATH,
 )
 from .engine.capture.constants import LIVE_MAX_OPEN_S, TRACE_PAD_S
@@ -3148,6 +3152,63 @@ async def ws_settings_llm_consent_preview(
                 )
             }
         }
+
+    await _run_settings(hass, connection, msg, action)
+
+
+def edge_floor_view(hub: Any) -> dict[str, Any]:
+    """The edge floor (W) read model: the stored value, the default and bounds."""
+    entry = getattr(hub, "entry", None)
+    return {
+        "min_edge_w": (
+            settings.min_edge_w(entry) if entry is not None else DEFAULT_MIN_EDGE_W
+        ),
+        "default": DEFAULT_MIN_EDGE_W,
+        "min": MIN_MIN_EDGE_W,
+        "max": MAX_MIN_EDGE_W,
+    }
+
+
+@admin_command({vol.Required("type"): "powerguesser/settings/edge_floor/state"})
+async def ws_settings_edge_floor_state(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Answer the edge floor (W) the next learning run, capture and detector use."""
+
+    async def action(hub: Any) -> dict[str, Any]:
+        return {"state": edge_floor_view(hub)}
+
+    await _run_settings(hass, connection, msg, action)
+
+
+@admin_command(
+    {
+        vol.Required("type"): "powerguesser/settings/edge_floor/save",
+        vol.Required(CONF_MIN_EDGE_W): vol.All(
+            vol.Coerce(float), vol.Range(min=MIN_MIN_EDGE_W, max=MAX_MIN_EDGE_W)
+        ),
+    }
+)
+async def ws_settings_edge_floor_save(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Save the edge floor (W) and answer the state.
+
+    The floor is the smallest step learning, capture and the live detector treat
+    as an edge. The default 120 W keeps the behaviour before this option; a
+    lower value lets small but clean loads (e.g. a fridge compressor at ~90 W)
+    be captured and tracked. Takes effect on the next capture, learning run or
+    detector rebuild (no reload needed: the devices read the option when they
+    compile their models).
+    """
+
+    async def action(hub: Any) -> dict[str, Any]:
+        await settings_actions.async_save_min_edge_w(hub, msg[CONF_MIN_EDGE_W])
+        return {"state": edge_floor_view(hub)}
 
     await _run_settings(hass, connection, msg, action)
 
