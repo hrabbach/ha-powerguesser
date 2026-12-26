@@ -1,8 +1,27 @@
-"""Settle-based temporal alignment for multi-source gross power."""
+"""Settle-based temporal alignment for multi-source gross power.
+
+Gross power is built from several sources that are polled together. A set of their
+values is "settled" when it may be published. What that means depends on the
+publish rule (PUBLISH_RULES):
+
+* "now": every source that is neither held nor on-change has written since the
+  last publish; published at the write that completes the set.
+* "q1" (26.2 D-03 and D-04, decided 2026-12-24, amended 2026-12-25): every awaited
+  source has written since the last publish; published once the gross writes have
+  been quiet for BURST_GAP_S, at most BURST_MAX_S after the set was complete.
+  Awaited are the re-reporting sources with regular gaps, a stale source, and the
+  grid or home meter for a limited time after its last write. No other source is
+  waited for.
+
+The time stamp of a published set is the newest write in it; only the moment of
+publishing moves. Nothing here reads a clock: the caller passes the times and fires
+release_deadline (a timer in the hub, event time in a replay).
+"""
 
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import math
 
 from .model import Role
 
@@ -18,10 +37,26 @@ BURST_MAX_S = 2.0
 # At most this far from 0 W a value is 0 W: solar at night (D-20 as amended on
 # 2026-12-21) and the profiler's on-change zero-delta rule (D-23).
 ZERO_W_EPS = 0.5
-# Roles whose re-reporting source, silent at 0 W past its timeout, is held at 0 W
-# instead of failing: solar (D-20 as amended on 2026-12-21) and battery (F2, D-20 as
-# amended on 2026-12-22). The buffer writer skips their stale marker the same way.
-ZERO_HELD_ROLES: frozenset[Role] = frozenset({Role.SOLAR, Role.BATTERY})
+# A battery inverter at rest shows a few watts and stops writing (reported: 2 W,
+# GitHub #1); within this band it is held instead of timing out (26.2 D-12).
+BATTERY_IDLE_W = 5.0
+# Per role, the band around 0 W within which a re-reporting source, silent past its
+# timeout, is held at its last value instead of failing: solar (D-20 as amended on
+# 2026-12-21) and battery (F2, D-20 as amended on 2026-12-22, and 26.2 D-12). The
+# buffer writer skips their stale marker the same way.
+HELD_BAND_W: Mapping[Role, float] = {
+    Role.SOLAR: ZERO_W_EPS,
+    Role.BATTERY: BATTERY_IDLE_W,
+}
+# When a settled set is published (26.2 D-03): "now" at the write that completes it,
+# "q1" after the gross writes have been quiet.
+PUBLISH_RULES = ("now", "q1")
+# The hub, the mirror and the replay tool take their rule from this constant. "q1"
+# since the owner's word "live" of 2026-12-25 (26.2 D-16); with it the plugs are
+# read as of the sample's time stamp.
+LIVE_PUBLISH_RULE = "q1"
+# Roles of a whole-home meter.
+METER_ROLES: frozenset[Role] = frozenset({Role.GRID, Role.HOME})
 
 
 def same_sample(
@@ -68,6 +103,11 @@ class ReReportDetector:
     _changed: bool = field(default=False, init=False, repr=False)
     _counted: bool = field(default=False, init=False, repr=False)
     _after_silence: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def sample_start_ts(self) -> float | None:
+        """First write of the running sample, or None before the first write."""
+        return None if self._last_ts is None else self._start_ts
 
     def observe(
         self,
@@ -177,7 +217,13 @@ class AlignStatus:
 
 
 class SettleAligner:
-    """Aligns multiple power readings under D-05 settle mode."""
+    """Aligns multiple power readings and says when the set is settled.
+
+    on_sample and on_tick return True when the set is to be published at once. Under
+    "q1" a settled set waits for its quiet time instead: release_deadline says until
+    when, on_deadline publishes it. See the module docstring for what settled means
+    under each rule (26.2 D-03, D-04).
+    """
 
     def __init__(
         self,
@@ -187,12 +233,26 @@ class SettleAligner:
         stale_after: Callable[[str], float] | None = None,
         profiled_interval: Callable[[str], float | None] | None = None,
         settle_wait: Callable[[str], float | None] | None = None,
+        publish_rule: str = "now",
+        meter_wait: Callable[[str], float | None] | None = None,
+        regular: Callable[[str], bool] | None = None,
     ) -> None:
         """Initialize aligner for a set of gross entities.
 
         settle_wait gives each entity's settle wait (None: none); without it a silent
-        entity is waited for until its timeout.
+        entity is waited for until its timeout. publish_rule says when a settled set is
+        published: see PUBLISH_RULES. Under "q1" meter_wait gives how long a grid or
+        home meter is waited for after its last write (None: not at all), and regular
+        says whether a source's gaps are regular (without it every source counts as
+        regular).
         """
+        if publish_rule not in PUBLISH_RULES:
+            raise ValueError(
+                f"publish_rule must be one of {PUBLISH_RULES}, got {publish_rule!r}"
+            )
+        self.publish_rule = publish_rule
+        self._meter_wait: Callable[[str], float | None] | None = meter_wait
+        self._regular: Callable[[str], bool] | None = regular
         self.entity_roles: dict[str, Role] = dict(entity_roles)
         self.detectors: dict[str, ReReportDetector] = (
             {e: detectors[e] for e in self.entity_roles if e in detectors}
@@ -216,6 +276,20 @@ class SettleAligner:
         # Closer-sample wait (A1): True after a skipped settle until the next emission,
         # so a settle is never skipped twice in a row.
         self._skipped: bool = False
+        # The quiet-time rules: the newest gross write, when the set became complete
+        # and when it is published. A replay's time stamps can be below zero, so
+        # nothing here starts at 0.
+        self._newest_ts: float = -math.inf
+        self._completed_ts: float | None = None
+        self._release_deadline: float | None = None
+        # A write is not yet published and a meter inside its wait limit is missing.
+        self._awaits_meter: bool = False
+        # After a publish at the cap: per source the start of its sample and the
+        # value published, and the first continuing write since (the follow-up).
+        self._noted: dict[str, tuple[float | None, float | None]] = {}
+        self._follow_since: float | None = None
+        # The stamp of the last follow-up: no set is stamped earlier.
+        self._follow_stamp: float = -math.inf
 
     @property
     def values(self) -> Mapping[str, float | None]:
@@ -235,7 +309,7 @@ class SettleAligner:
         *,
         reported: bool = False,
     ) -> bool:
-        """Record an entity update. Returns True if all gross sources settled."""
+        """Record an entity update. Returns True if the set is to be published now."""
         if entity_id not in self.entity_roles:
             return False
 
@@ -243,25 +317,46 @@ class SettleAligner:
             self._init_ts = ts
 
         state = self._entities[entity_id]
+        # Solar that was unavailable already: its loss takes no gross away (D-20),
+        # so writing it again is an ordinary write of the poll.
+        dark_solar_again = (
+            value_w is None
+            and state.last_ts is not None
+            and not state.available
+            and self.entity_roles[entity_id] == Role.SOLAR
+        )
         state.value_w = value_w
         state.last_ts = ts
-        state.fresh = True
         state.available = value_w is not None
         self.detectors[entity_id].observe(
             ts, value_w, reported=reported, timeout_s=self._timeout_s(entity_id)
         )
+        if self._continues_a_published_sample(entity_id):
+            # D-35, samples and not writes: the value is taken over, but the source
+            # does not count as written since the last publish.
+            if self._follow_since is None:
+                self._follow_since = ts
+        else:
+            state.fresh = True
         state.stale = False
         state.on_change = False
         state.held = False
+        self._newest_ts = max(self._newest_ts, ts)
 
         if not self.entity_roles:
             return False
 
-        # If any gross entity becomes unavailable/None, trigger immediate publication
-        if not state.available:
+        # A gross entity without a value is published at once, except, under a
+        # quiet-time rule, a solar source that had none already (26.2).
+        if not state.available and not (dark_solar_again and self.publish_rule != "now"):
             self._emit_ts = ts
+            if self.publish_rule != "now":
+                self._published_at_once()
             return True
 
+        if self.publish_rule != "now":
+            self._evaluate(ts, writer=entity_id)
+            return False
 
         gating = self._gating()
         if not gating:
@@ -304,12 +399,14 @@ class SettleAligner:
                 behind.append(e)
         return behind
 
-    def _held_at_zero(self, entity_id: str, state: EntityState) -> bool:
-        """True for a solar or battery entity whose last value is 0 W (ZERO_W_EPS)."""
+    def _held_in_band(self, entity_id: str, state: EntityState) -> bool:
+        """True when the role has a band and the last value is within it (HELD_BAND_W)."""
+        role = self.entity_roles.get(entity_id)
+        band = None if role is None else HELD_BAND_W.get(role)
         return (
-            self.entity_roles.get(entity_id) in ZERO_HELD_ROLES
+            band is not None
             and state.value_w is not None
-            and abs(state.value_w) <= ZERO_W_EPS
+            and abs(state.value_w) <= band
         )
 
     def _timeout_s(self, entity_id: str) -> float:
@@ -352,7 +449,12 @@ class SettleAligner:
         self._skipped = False
 
     def on_tick(self, now: float) -> bool:
-        """Periodic staleness and on-change evaluation tick. Returns True if settle released."""
+        """Periodic staleness and on-change evaluation tick. True: publish now.
+
+        A re-reporting source past its timeout turns stale, unless its last value is
+        within the band of its role (HELD_BAND_W): it is then held at that value like
+        an on-change source.
+        """
         if self._init_ts is None:
             self._init_ts = now
 
@@ -363,14 +465,15 @@ class SettleAligner:
             # Staleness check (D-06, D-15): only re-reporting entities time out, and
             # only once their interval is measured (D-15 as amended by F1 on
             # 2026-12-21): a startup burst sets the class long before 20 deltas
-            # publish a median. A solar or battery entity silent at 0 W is held like
-            # an on-change one instead: some write nothing while they produce or
-            # store nothing (D-20 as amended on 2026-12-21 and, F2, on 2026-12-22).
+            # publish a median. A solar or battery entity silent within its band is
+            # held like an on-change one instead: some write nothing while they
+            # produce or store (almost) nothing (D-20 as amended on 2026-12-21 and,
+            # F2, on 2026-12-22; the battery's 5 W band: 26.2 D-12).
             times_out = self.detectors[entity_id].re_reporting and self._measured(
                 entity_id
             )
             if times_out and (now - ref_ts) > self._timeout_s(entity_id):
-                if self._held_at_zero(entity_id, state):
+                if self._held_in_band(entity_id, state):
                     state.on_change = True
                 else:
                     # A failed entity gates again: nothing is published until it writes.
@@ -388,6 +491,13 @@ class SettleAligner:
             if not times_out and (now - ref_ts) > ON_CHANGE_AFTER_S:
                 state.on_change = True
 
+        if self.publish_rule != "now":
+            if newly_stale:
+                self._published_at_once()
+                return True
+            self._evaluate(now)
+            return self.on_deadline(now)
+
         gating = self._gating()
 
         # Check if pending settle was released
@@ -403,6 +513,216 @@ class SettleAligner:
             return True
 
         return False
+
+    # -- the quiet-time rules (26.2 D-03, D-04) ----------------------------
+
+    @property
+    def release_deadline(self) -> float | None:
+        """When to call on_deadline, or None. Always None under "now"."""
+        return self._release_deadline
+
+    @property
+    def settling(self) -> bool:
+        """True while a complete set or a follow-up waits for its quiet time."""
+        return self._completed_ts is not None or self._follow_up_pending()
+
+    @property
+    def awaits_meter(self) -> bool:
+        """True while a write waits for a meter's limit (26.2 D-19).
+
+        Its publish can be stamped with that write, earlier than a tick in between.
+        The row such a tick gives the detector therefore keeps the time stamp of
+        the row before it.
+        """
+        return self._awaits_meter
+
+    def on_deadline(self, now: float) -> bool:
+        """Publish what is due at now. Returns True if something is to be published.
+
+        An open set is looked at again, so a meter whose wait limit has passed is
+        no longer waited for. A call that comes late does the same.
+        """
+        if self._release_deadline is None or now < self._release_deadline:
+            return False
+        if self._completed_ts is None:
+            self._evaluate(now)
+            if self._release_deadline is None or now < self._release_deadline:
+                return False
+        if self._completed_ts is not None:
+            # Compare the two moments, not a difference of time stamps.
+            capped = self._completed_ts + BURST_MAX_S < self._newest_ts + BURST_GAP_S
+            self._publish_set(capped=capped)
+        else:
+            self._publish_follow_up(now)
+        return True
+
+    def release_pending(self) -> bool:
+        """Publish a complete set without waiting (the seed at a rebuild)."""
+        if self._completed_ts is None:
+            return False
+        self._publish_set(capped=False)
+        return True
+
+    def _meter_limit(self, entity_id: str) -> float | None:
+        """The wait limit of a grid or home meter, else None."""
+        if self._meter_wait is None or self.entity_roles[entity_id] not in METER_ROLES:
+            return None
+        return self._meter_wait(entity_id)
+
+    def _awaited_like_a_re_reporter(self, entity_id: str) -> bool:
+        """Stale, or re-reporting, measured and regular: awaited without a limit."""
+        if self._entities[entity_id].stale:
+            return True
+        return (
+            self.detectors[entity_id].re_reporting
+            and self._measured(entity_id)
+            and (self._regular is None or self._regular(entity_id))
+        )
+
+    def _required(self, now: float) -> list[str]:
+        """The sources a publish waits for at now (D-03 as amended twice)."""
+        required: list[str] = []
+        for entity_id in self._gating():
+            if self._awaited_like_a_re_reporter(entity_id):
+                required.append(entity_id)
+                continue
+            limit = self._meter_limit(entity_id)
+            last_ts = self._entities[entity_id].last_ts
+            if limit is not None and last_ts is not None and now < last_ts + limit:
+                required.append(entity_id)
+        return required
+
+    def _missing(self, required: list[str]) -> list[str]:
+        """Required sources not written since the last publish."""
+        return [e for e in required if not self._entities[e].fresh]
+
+    def _evaluate(self, now: float, writer: str | None = None) -> None:
+        """Whether the set is complete at now, and when on_deadline is due.
+
+        writer is the source whose write is being handled.
+        """
+        required = self._required(now)
+        something = any(s.fresh for s in self._entities.values())
+        missing = self._missing(required)
+        complete = something and not missing
+        if complete and writer is not None and self._completed_ts is None:
+            behind = (
+                [] if self._skipped else self._behind_sources(writer, required, now)
+            )
+            if behind:
+                # A1 closer-sample wait, as under "now".
+                for e in behind:
+                    self._entities[e].fresh = False
+                self._skipped = True
+                something = any(s.fresh for s in self._entities.values())
+                missing = self._missing(required)
+                complete = False
+
+        self._awaits_meter = (
+            not complete
+            and something
+            and any(
+                self._meter_limit(e) is not None
+                and not self._awaited_like_a_re_reporter(e)
+                for e in missing
+            )
+        )
+        if complete:
+            if self._completed_ts is None:
+                self._completed_ts = now
+            self._release_deadline = min(
+                self._newest_ts + BURST_GAP_S, self._completed_ts + BURST_MAX_S
+            )
+            return
+
+        self._completed_ts = None
+        deadlines: list[float] = []
+        if something and missing:
+            limits: list[float] = []
+            for e in missing:
+                limit = self._meter_limit(e)
+                last_ts = self._entities[e].last_ts
+                if (
+                    limit is None
+                    or last_ts is None
+                    or self._awaited_like_a_re_reporter(e)
+                ):
+                    break
+                limits.append(last_ts + limit)
+            else:
+                deadlines.append(max(limits))
+        if self._follow_up_pending():
+            deadlines.append(
+                min(
+                    self._newest_ts + BURST_GAP_S,
+                    self._follow_since + BURST_MAX_S,  # type: ignore[operator]
+                )
+            )
+        self._release_deadline = min(deadlines) if deadlines else None
+
+    def _continues_a_published_sample(self, entity_id: str) -> bool:
+        """True for a write of the sample a publish at the cap already holds."""
+        noted = self._noted.get(entity_id)
+        if noted is None:
+            return False
+        if self.detectors[entity_id].sample_start_ts == noted[0]:
+            return True
+        del self._noted[entity_id]
+        return False
+
+    def _follow_up_pending(self) -> bool:
+        """A continuing write has left a value other than the published one."""
+        return self._follow_since is not None and any(
+            self._entities[e].value_w != value
+            for e, (_start, value) in self._noted.items()
+        )
+
+    def _publish_set(self, *, capped: bool) -> None:
+        """Publish the complete set; after the cap note the running samples."""
+        written = [
+            s.last_ts
+            for s in self._entities.values()
+            if s.fresh and s.last_ts is not None
+        ]
+        self._emit_ts = max([self._follow_stamp, *written])
+        self._reset_after_emission()
+        self._clear_deadline()
+        self._follow_since = None
+        self._noted = (
+            {
+                e: (self.detectors[e].sample_start_ts, s.value_w)
+                for e, s in self._entities.items()
+                if s.last_ts is not None
+            }
+            if capped
+            else {}
+        )
+
+    def _publish_follow_up(self, now: float) -> None:
+        """Publish the present values once more; who is waited for stays."""
+        self._emit_ts = self._follow_stamp = self._newest_ts
+        self._note_present_values()
+        self._clear_deadline()
+        self._evaluate(now)
+
+    def _published_at_once(self) -> None:
+        """An unavailable write or a newly stale source: nothing stays pending."""
+        self._note_present_values()
+        self._clear_deadline()
+
+    def _note_present_values(self) -> None:
+        """The publish holds every present value: no follow-up is owed."""
+        self._noted = {
+            e: (start, self._entities[e].value_w)
+            for e, (start, _value) in self._noted.items()
+        }
+        self._follow_since = None
+
+    def _clear_deadline(self) -> None:
+        """Forget the pending publish."""
+        self._completed_ts = None
+        self._release_deadline = None
+        self._awaits_meter = False
 
     def status(self, now: float) -> AlignStatus:
         """Calculate the current alignment, staleness, and blocking status."""

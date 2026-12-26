@@ -56,7 +56,9 @@ VERIFIED = "verified"
 UNVERIFIED = "unverified"
 FORCED = "forced"
 OPEN = "open"
-CLOSE_KINDS: tuple[str, ...] = (VERIFIED, UNVERIFIED, FORCED, OPEN)
+# 26.1 D-16: a held run decided at its switch-off; its device was never ON.
+SETTLED = "settled"
+CLOSE_KINDS: tuple[str, ...] = (VERIFIED, UNVERIFIED, FORCED, OPEN, SETTLED)
 
 # The kinds of a known period (D-10).
 OFF = "off"
@@ -143,16 +145,39 @@ def detections_from_steps(steps: Sequence) -> dict[str, tuple[Detection, ...]]:
     episodes that closed on that step) and ``on_edge_ts`` (the pre-edge grid
     time of every device that is on). A device that never left ``on`` before
     the data ended closes as ``open``.
+
+    A held run settled at its switch-off (26.1 D-16) is in ``result.settled``
+    and in no ON set: it becomes a ``settled`` detection that ends on the step
+    of the settlement, and its energy is not counted again in a detection of
+    the same device that is running on that step.
     """
     running: dict[str, dict] = {}
     out: dict[str, list[Detection]] = {}
     for step in steps:
         result = step.result
+        settled_wh: dict[str, float] = {}
+        for item in result.settled:
+            settled_wh[item.key] = settled_wh.get(item.key, 0.0) + item.energy_wh
+            run = {
+                "device": item.key,
+                "start_ms": to_ms(item.start_ts),
+                "on_ms": to_ms(step.grid_ts),
+                "end_ms": to_ms(step.grid_ts),
+                "energy_wh": item.energy_wh,
+                "closed": SETTLED,
+            }
+            out.setdefault(item.key, []).append(_as_detection(run))
+
+        def _step_wh(key: str) -> float:
+            return float(result.energy_wh_delta.get(key, 0.0)) - settled_wh.get(
+                key, 0.0
+            )
+
         for key in list(running):
             if key in result.on:
                 continue
             run = running.pop(key)
-            run["energy_wh"] += float(result.energy_wh_delta.get(key, 0.0))
+            run["energy_wh"] += _step_wh(key)
             run["end_ms"] = to_ms(step.grid_ts)
             run["closed"] = _verdict(step.closed, key)
             out.setdefault(key, []).append(_as_detection(run))
@@ -169,7 +194,7 @@ def detections_from_steps(steps: Sequence) -> dict[str, tuple[Detection, ...]]:
                     "closed": OPEN,
                 }
                 running[key] = run
-            run["energy_wh"] += float(result.energy_wh_delta.get(key, 0.0))
+            run["energy_wh"] += _step_wh(key)
     for key, run in running.items():
         out.setdefault(key, []).append(_as_detection(run))
     return {key: tuple(items) for key, items in out.items()}

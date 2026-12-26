@@ -262,6 +262,18 @@ Clean captures aimed at a **confirmed device** are batched into the next learnin
   **evidence only**; it never decides whether an update is proposed. A capture that is not used for
   retraining reads `not_teaching` under `attached_as`.
 
+### Corrected phase ranges for older devices
+
+A confirmed device that still carries a phase range from before 0.9.0 (no whole-step basis stamp)
+is offered a corrected-range update by the next weekly or manual learning run, once the effective
+sample interval is measured; a run is refused while the interval is still assumed, as since
+0.8.2b2. The run's `range_refit` stage re-fits the device on the whole-step phase read and offers
+the result as a normal pending proposal: nothing about the device changes until you accept it on
+the **Update available** card, and discarding it leaves the device as it was. After a discard
+the next learning run may offer the corrected ranges again, like any other update. A state with
+fewer than five runs carrying phase data keeps no phase check when its range is refitted; the
+proposal records that.
+
 ### Automation event and recipes
 
 When a capture reaches a terminal state, PowerGuesser fires one `powerguesser` event with

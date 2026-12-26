@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 import hashlib
+import math
 import numpy as np
 
 from .artefact import Box, SignatureArtefact, State
@@ -11,6 +12,19 @@ from .stages import expand_rle, fit_stages
 
 MIN_TRAIN_EPISODES = 3
 WIDEN_FRAC = 0.05
+# DET-06 / D-11 (plan 26-05): phase ranges need this many rows whose three shares
+# are all finite (MIN_TRAIN_EPISODES stays 3, so proposal gating is unaffected),
+# and p5/p95 are widened by max(PHASE_ABS_MARGIN, PHASE_WIDEN_FRAC x |p|).
+# 0.02 / 0.04 is the owner's pick of 2026-12-23 (26-22-SUMMARY.md) from five
+# tolerances replayed on one household with 0.8.3 merged. Against zero, the
+# corrected row kept its 11 false detections and lost one hit (49 -> 48 of 75);
+# the re-learned row went from 18 to 38 hits of 75 and from 6 to 8 false
+# detections. A zero range fitted from five uneven runs refused two of them.
+# These counts are not an accuracy claim. The earlier zero (plan 26-06) was
+# chosen from the re-learned row alone.
+MIN_PHASE_RUNS = 5
+PHASE_ABS_MARGIN = 0.02
+PHASE_WIDEN_FRAC = 0.04
 
 
 def fit_state_boxes(
@@ -24,8 +38,11 @@ def fit_state_boxes(
 
     The rise, fall and plateau boxes widen by max(threshold_w / 2, WIDEN_FRAC x |p|);
     the duration box widens by WIDEN_FRAC x p only (lo floored at 0) — the duration
-    rule is deliberately NOT unified with the other boxes. Phase-share boxes are
-    p5/p95 rounded to 2 decimals when the table carries phase shares.
+    rule is deliberately NOT unified with the other boxes. Phase-share boxes count
+    the rows whose three shares are all finite: fewer than MIN_PHASE_RUNS gives
+    ``phase_share=None`` (check not enforced, D-11); otherwise p5/p95 are widened
+    by max(PHASE_ABS_MARGIN, PHASE_WIDEN_FRAC x |p|), clipped to [0, 1], rounded
+    outward to 2 decimals, and the state is stamped ``share_basis="whole"``.
     """
     st_idx_arr = np.asarray(indices, dtype=np.int64)
 
@@ -53,20 +70,36 @@ def fit_state_boxes(
     pl_hi = pl_p95 + max(threshold_w / 2.0, WIDEN_FRAC * abs(pl_p95))
     plateau_box = Box(lo=round(float(pl_lo), 1), p50=round(float(pl_p50), 1), hi=round(float(pl_hi), 1))
 
-    # Phase share boxes
+    # Phase share boxes (DET-06, D-11): count only rows whose three shares are all
+    # finite; below MIN_PHASE_RUNS the phase check is not enforced (phase_share
+    # None, no share_basis stamp).
     phase_share: dict[str, tuple[float, float]] | None = None
-    if "l1_share" in table:
-        l1_sample = table["l1_share"][st_idx_arr]
-        if np.any(np.isfinite(l1_sample)):
+    share_basis: str | None = None
+    if all(f"{ph}_share" in table for ph in ("l1", "l2", "l3")):
+        share_columns = {
+            ph: np.asarray(table[f"{ph}_share"][st_idx_arr], dtype=np.float64)
+            for ph in ("l1", "l2", "l3")
+        }
+        finite_rows = (
+            np.isfinite(share_columns["l1"])
+            & np.isfinite(share_columns["l2"])
+            & np.isfinite(share_columns["l3"])
+        )
+        if int(np.count_nonzero(finite_rows)) >= MIN_PHASE_RUNS:
             phase_share = {}
             for ph in ("l1", "l2", "l3"):
-                shares = table[f"{ph}_share"][st_idx_arr]
-                finite_s = shares[np.isfinite(shares)]
-                if len(finite_s) > 0:
-                    p5, p95 = np.percentile(finite_s, [5, 95])
-                    phase_share[ph] = (round(float(p5), 2), round(float(p95), 2))
-                else:
-                    phase_share[ph] = (0.0, 0.0)
+                p5, p95 = np.percentile(share_columns[ph][finite_rows], [5, 95])
+                p5 = float(p5)
+                p95 = float(p95)
+                lo = max(0.0, min(1.0, p5 - max(PHASE_ABS_MARGIN, PHASE_WIDEN_FRAC * abs(p5))))
+                hi = min(1.0, max(0.0, p95 + max(PHASE_ABS_MARGIN, PHASE_WIDEN_FRAC * abs(p95))))
+                # Round the bounds outward: rounding inwards can exclude the
+                # very p5/p95 rows the range was fitted from (e.g. 1/3 -> 0.67).
+                phase_share[ph] = (
+                    round(math.floor(lo * 100.0 + 1e-7) / 100.0, 2),
+                    round(math.ceil(hi * 100.0 - 1e-7) / 100.0, 2),
+                )
+            share_basis = "whole"
 
     return State(
         name=name,
@@ -75,6 +108,7 @@ def fit_state_boxes(
         dur_s=dur_box,
         plateau_w=plateau_box,
         phase_share=phase_share,
+        share_basis=share_basis,
     )
 
 

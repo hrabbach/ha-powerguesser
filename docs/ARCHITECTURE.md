@@ -85,20 +85,37 @@ graph TD
 3. Each sample also feeds the per-entity `IntervalProfiler` (engine/intervals.py), which
    measures the real sample cadence and drives the staleness and effective-interval gates,
    and the `SettleAligner` (engine/settle.py), which time-aligns the multi-source gross
-   signal.
-4. When the aligner settles, `compute_snapshot` (engine/compute.py) produces a `Snapshot`
-   (gross W, metered W, remainder W, over-attribution, plausibility) that the hub publishes
-   through its `DataUpdateCoordinator` to `GrossPowerSensor` and `RemainderPowerSensor`.
-   `SignSelfCheck` (engine/selfcheck.py) and the `IssueReconciler` (issues.py) turn
-   configuration and plausibility problems into Repairs issues.
+   signal. A publish waits for the sources that re-report at regular gaps, for a timed-out
+   source and for the grid or home meter, the meter at most about 10 s longer than its usual
+   gap (any other source that writes at irregular times or only on change is not waited for),
+   then for 0.5 s without a gross write, at most 2 s after the last awaited source has written.
+   A battery or solar source that stops writing while its last value is within 5 W (battery)
+   or 0.5 W (solar) is held at that value instead of timing out, so a sensor that has frozen
+   within that band is not noticed; an `unavailable` battery still blocks gross at once.
+4. The publish follows that quiet time and is fired by a one-shot timer in the hub. Then
+   `compute_snapshot` (engine/compute.py) produces a `Snapshot` (gross W, metered W,
+   remainder W, over-attribution, plausibility) that the hub publishes through its
+   `DataUpdateCoordinator` to `GrossPowerSensor` and `RemainderPowerSensor`. The metered plugs
+   are read as of the sample's time stamp, the phases at the publish. `SignSelfCheck`
+   (engine/selfcheck.py) and the `IssueReconciler` (issues.py) turn configuration and
+   plausibility problems into Repairs issues.
 5. `DeviceRuntime` (devices.py) resamples the residual onto an epoch-aligned grid
    (`GridResampler`, engine/detect/stream.py) at the measured effective interval and runs the
    `OnlineDetector` (engine/detect/online.py), which attributes rising/falling edges to the
    confirmed device models (box matching, joint subset scoring in detect/joint.py, program
    stage tracking in detect/program.py). Results update the per-device power and energy
-   sensors.
+   sensors. The effective interval is the largest median gap among the gross sources
+   that count: the grid or home meter, and every other source whose gaps are regular; a source
+   that writes only on change and has a usual gap above 45 s does not count. If that leaves
+   nothing, the 45 s limit alone decides, and if nothing passes it, all sources count. A new
+   value within 10 % (at least 1 s) of the interval in use is ignored, and the interval in use
+   is kept over a restart. A value is kept only once the meter is measured. It is worked out
+   again when a source's usual gap, class or restored state changes, not when only the
+   regularity of its gaps does.
 6. A 10-second tick (`TICK_INTERVAL` in const.py) drives staleness marking, plug-session end
-   dates, and detector grid-point draining between publishes.
+   dates, and detector grid-point draining between publishes. It is no longer the only timer
+   (step 4), and a tick that falls in the quiet time postpones its row until after the publish.
+   While a write waits for the meter, a tick's row keeps the time stamp of the row before it.
 
 ### 2. Recorder bootstrap (first setup / rebuild)
 
@@ -118,8 +135,12 @@ runner publishes its progress through `bootstrap_coordinator` to
    `ionice -c3` when available, with BLAS thread counts pinned to 1 and a
    `STAGE_TIMEOUT_S` timeout. The worker reports progress as JSON-lines events on stdout.
    The stage sequence is defined in engine/learning/worker.py:
-   `extract → compile_score → rescore → refit → capture_refit → validate → validate_sessions →
-   shadow_link → evidence → backfill → bundle`.
+   `extract → compile_score → rescore → refit → capture_refit → range_refit → validate →
+   validate_sessions → shadow_link → evidence → backfill → bundle`.
+   `range_refit` runs at the commit tail of a learning run, after the capture proposals: it
+   re-fits the corrected phase ranges for confirmed devices whose active artefact still holds a
+   legacy phase-gated state and stores the gated result as a pending proposal the admin
+   accepts or discards (DET-07, D-14, D-23); nothing about the device changes until Accept.
    The last two are on-demand stages that reuse the same single-flight worker slot and are
    described in sections 6 and 7.
 3. `extract` reads the residual series from the buffer (engine/learning/series.py), detects

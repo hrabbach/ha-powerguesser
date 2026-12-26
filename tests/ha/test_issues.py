@@ -14,7 +14,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.powerguesser.const import DOMAIN
-from tests.conftest import async_set_power
+from tests.conftest import async_set_power, async_settle, seed_profiles
 
 
 @pytest.fixture
@@ -80,9 +80,21 @@ async def test_two_sensor_battery_transform_and_refresh_gate(
     hass: HomeAssistant,
     energy_manager: EnergyManager,
     variants: dict,
+    hass_storage: dict[str, Any],
+    freezer: Any,
 ) -> None:
-    """Two-sensor battery (700 W from, 200 W to) yields +500 W and settles only when both refresh."""
+    """Two-sensor battery (700 W from, 200 W to) yields +500 W and settles only when both refresh.
+
+    The two sensors re-report and are measured, so they wait for each other.
+    """
     energy_manager.data = variants["two_sensor"]
+    seed_profiles(
+        hass_storage,
+        {
+            eid: (30.0, 31.0, "re_reporting")
+            for eid in ("sensor.battery_discharge_power", "sensor.battery_charge_power")
+        },
+    )
     async_set_power(hass, "sensor.battery_discharge_power", 700)
     async_set_power(hass, "sensor.battery_charge_power", 200)
 
@@ -95,12 +107,14 @@ async def test_two_sensor_battery_transform_and_refresh_gate(
 
     # Discharge power changes to 900 W -> aligner holds old value until charge power refreshes
     async_set_power(hass, "sensor.battery_discharge_power", 900)
-    await hass.async_block_till_done()
+    await async_settle(hass, freezer, 3.0)
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 500.0
 
     # Charge power re-reports unchanged 200 W
     async_set_power(hass, "sensor.battery_charge_power", 200)
     await hass.async_block_till_done()
+    assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 500.0
+    await async_settle(hass, freezer)
     # Now settled -> 900 - 200 = 700 W
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 700.0
 

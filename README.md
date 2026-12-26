@@ -50,31 +50,28 @@ destination host, whether it is local or remote, the scheme, the model, the toke
 estimates, and whether entity names are included. A transport downgrade (for example HTTPS to
 HTTP) requires fresh consent.
 
-## What is new in 0.8.0 (Settings)
+## What is new in 0.9.0 (Detection)
 
-0.8.0 builds on 0.7.0 "Panel First". It installs over 0.4.0 or later, including 0.7.0; restart Home
-Assistant after the update and do one hard browser refresh (Ctrl+Shift+R) so the panel picks up the
-new bundle.
+0.9.0 is about recognising confirmed devices more often. It installs over 0.4.0 or later, including
+0.8.3; restart Home Assistant after the update. Not every device is reliable yet: short runs and
+appliances that work in many steps can still be missed or reported when they are off.
 
-- **All settings are in the panel** - a **Settings** area at the bottom of the **Training** tab (**LLM
-  endpoint** with **Save and test** and the consent block, **Token and cost limits**, **Schedule**,
-  **Learning options**) and of the **Devices** tab (**Phase power**, **Plug sessions**). Each card saves
-  on its own and applies at once; the API key is write-only.
-- **The settings moved** - **Configure** now opens one screen that points to the panel and changes
-  nothing. If the panel is missing it says what to do, and the actions `powerguesser.learn` and
-  `powerguesser.backfill_device` keep working without it.
-- **Repairs notices open the right card** - a rejected API key and a reached limit each have a **Learn
-  more** button that lands on the card.
-- **Roll back… and Rename…** for a confirmed device, from the Devices tab.
-- **Two things are gone** - merging one confirmed device into another (delete the duplicate device in
-  Home Assistant instead, which **removes its entities**; it returns to **Review** as a candidate and
-  **Merge into…** adds it to the other device as a proposal), and the capture list, notes and
-  per-device totals of the old Configure screens (the panel shows the newest capture, and
-  `powerguesser.capture_list` returns every stored one with its own result, but no totals). See
-  [The PowerGuesser panel](docs/PANEL.md) and [Configuration](docs/CONFIGURATION.md).
+- **Steadier gross power** - it is published once the sources of a reading have settled, about half a
+  second later than before, so it no longer uses values that are about to be replaced and no longer
+  skips meter readings beside a battery or solar sensor that writes only on change. A battery resting
+  within 5 W no longer makes it unavailable, and the sample interval follows the meter.
+- **Better detection** - the phase of a load is read over its whole switch-on, a switch-on that fits
+  two devices is decided at the switch-off, and a device no longer stays `unavailable` after a run.
+- **Updates instead of new candidates** - after a change of the sample interval, and for phase ranges
+  learned before 0.9.0, a confirmed device is offered an update. Nothing changes until you press
+  **Accept update**; do not go back to 0.8.x after accepting one.
 
 Earlier releases added:
 
+- **0.8.0 Settings** — **all settings are in the panel** (on the **Training** and **Devices** tabs;
+  **Configure** only points there, see [Configuration](docs/CONFIGURATION.md)), Repairs notices that
+  open the right card, and **Roll back…** and **Rename…** for a confirmed device. Merging one
+  confirmed device into another was removed.
 - **0.7.0 Panel First** — the **Training** tab (start, cancel and follow a learning run, the last 20
   runs, the next scheduled run, **Run validation**) and a **resemblance hint** on Review (**Resembles
   {device}**, never merges by itself).

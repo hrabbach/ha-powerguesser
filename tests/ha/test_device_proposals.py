@@ -43,7 +43,9 @@ from tests.conftest import (
     async_seed_llm,
     async_set_power,
     async_setup_via_flow,
+    make_switched_candidate,
     mock_llm,
+    seed_candidates,
 )
 from tests.fixtures.learning.fake_llm import chat_completion, kettle_proposal
 from tests.fixtures.learning.synth import SynthSpec
@@ -1173,3 +1175,153 @@ async def test_relearn_after_an_interval_change_brings_the_device_back(
     assert rec["active_v"] == 2
     assert devices.unavailable_reason(dev_uuid) is None
     assert hass.states.get(power_eid).state != "unavailable"
+
+# --------------------------------------------------------------------------- #
+# Plan 26-14 (DET-07, D-14): the corrected-range update through the existing
+# proposal backends - Accept and Discard with the expect token
+# --------------------------------------------------------------------------- #
+
+_PHASE_RANGE_PROPOSED_AT = "2026-12-01T10:00:00+00:00"
+_PHASE_RANGE_TRAINED_AT = "2026-12-01T09:00:00+00:00"
+
+
+def _phase_range_artefact(current: dict[str, Any]) -> dict[str, Any]:
+    """A gated phase_range artefact derived from the active version (whole-step)."""
+    art = copy.deepcopy(current)
+    art["provenance"] = {"source": "phase_range", "phase_check_dropped": []}
+    for state in art["states"]:
+        state["phase_share"] = {"l1": [0.9, 1.0], "l2": [0.0, 0.05], "l3": [0.0, 0.05]}
+        state["share_basis"] = "whole"
+    art["proposal_gate"] = {
+        "passed": True,
+        "proposed_S": 0.05,
+        "active_S": 0.05,
+        "basis": "learning_split_val",
+    }
+    return art
+
+
+def _entry_entity_ids(hass: HomeAssistant, entry: Any) -> list[str]:
+    registry = er.async_get(hass)
+    return sorted(
+        row.entity_id
+        for row in er.async_entries_for_config_entry(registry, entry.entry_id)
+    )
+
+
+async def _setup_phase_range_device(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> tuple[Any, str]:
+    """Entry with one confirmed Kettle device (no learning run needed)."""
+    energy_manager.data = copy.deepcopy(std_prefs)
+    _set_std_powers(hass)
+    seed_candidates(
+        hass_storage, [make_switched_candidate("sig-kettle", "Kettle")]
+    )
+    entry = await async_setup_via_flow(hass)
+    await hass.async_block_till_done()
+    await async_confirm_candidate(hass, entry, "sig-kettle", "Kettle")
+    devices = entry.runtime_data.devices
+    dev_uuid = devices.device_for_signature("sig-kettle")
+    assert dev_uuid is not None
+    return entry, dev_uuid
+
+
+async def test_phase_range_proposal_accept_appends_stamped_version(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """Accept through the shared backend with the expect token: version n+1
+    with source phase_range, active, states stamped share_basis whole; name,
+    entity ids and the energy total stay unchanged (D-14)."""
+    entry, dev_uuid = await _setup_phase_range_device(
+        hass, energy_manager, std_prefs, hass_storage
+    )
+    hub = entry.runtime_data
+    devices = hub.devices
+    v1 = copy.deepcopy(devices.record(dev_uuid)["versions"][0]["artefact"])
+    name_before = devices.record(dev_uuid)["name"]
+    energy_before = devices.energy_wh(dev_uuid)
+    entities_before = _entry_entity_ids(hass, entry)
+
+    await devices.async_set_proposal(
+        dev_uuid,
+        _phase_range_artefact(v1),
+        run_id="run-014",
+        proposed_at=_PHASE_RANGE_PROPOSED_AT,
+        trained_at=_PHASE_RANGE_TRAINED_AT,
+        source="phase_range",
+    )
+    proposal = devices.record(dev_uuid)["pending_proposal"]
+    assert proposal["source"] == "phase_range"
+
+    new_v = await review_actions.async_accept_proposal(
+        hub, dev_uuid, expect=proposal["proposed_at"]
+    )
+    await hass.async_block_till_done()
+
+    assert new_v == 2
+    rec = devices.record(dev_uuid)
+    assert rec["active_v"] == 2
+    assert rec["versions"][1]["source"] == "phase_range"
+    active = rec["versions"][1]["artefact"]
+    assert active["provenance"]["source"] == "phase_range"
+    assert [state["share_basis"] for state in active["states"]] == ["whole"]
+    assert all(state["phase_share"] is not None for state in active["states"])
+    assert rec["name"] == name_before == "Kettle"
+    assert devices.energy_wh(dev_uuid) == pytest.approx(energy_before, abs=1e-9)
+    assert _entry_entity_ids(hass, entry) == entities_before
+
+
+async def test_phase_range_proposal_discard_leaves_device_unchanged(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """Discard through the shared backend: every version, the active version,
+    the name, the entity ids and the energy total are unchanged and
+    last_discarded_proposal records source phase_range."""
+    entry, dev_uuid = await _setup_phase_range_device(
+        hass, energy_manager, std_prefs, hass_storage
+    )
+    hub = entry.runtime_data
+    devices = hub.devices
+    rec = devices.record(dev_uuid)
+    v1 = copy.deepcopy(rec["versions"][0]["artefact"])
+    versions_before = copy.deepcopy(rec["versions"])
+    active_before = rec["active_v"]
+    name_before = rec["name"]
+    energy_before = devices.energy_wh(dev_uuid)
+    entities_before = _entry_entity_ids(hass, entry)
+
+    await devices.async_set_proposal(
+        dev_uuid,
+        _phase_range_artefact(v1),
+        run_id="run-014",
+        proposed_at=_PHASE_RANGE_PROPOSED_AT,
+        trained_at=_PHASE_RANGE_TRAINED_AT,
+        source="phase_range",
+    )
+    await review_actions.async_discard_proposal(
+        hub, dev_uuid, expect=_PHASE_RANGE_PROPOSED_AT
+    )
+    await hass.async_block_till_done()
+
+    rec = devices.record(dev_uuid)
+    assert rec["pending_proposal"] is None
+    assert rec["versions"] == versions_before
+    assert rec["active_v"] == active_before
+    assert rec["name"] == name_before
+    assert devices.energy_wh(dev_uuid) == pytest.approx(energy_before, abs=1e-9)
+    assert _entry_entity_ids(hass, entry) == entities_before
+    discarded = rec["validation"]["last_discarded_proposal"]
+    assert discarded["source"] == "phase_range"
+    assert discarded["reason"] == "user"

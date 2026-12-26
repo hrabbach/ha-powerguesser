@@ -25,6 +25,7 @@ from tests.conftest import (
     async_flush_buffer,
     async_read_buffer,
     async_set_power,
+    async_settle,
     async_setup_via_flow,
 )
 
@@ -773,7 +774,8 @@ async def _write_burst_polls(
 ) -> tuple[list[str], list[str]]:
     """Grid polled every 10 s, each value written 20 times 5 ms apart (GitHub issue #1).
 
-    Returns the gross state right after each poll and at the tick 5 s later.
+    Returns the gross state 0.6 s after each poll, past its quiet time, and at the
+    tick 5 s after the poll.
     """
     after_poll: list[str] = []
     at_tick: list[str] = []
@@ -783,9 +785,9 @@ async def _write_burst_polls(
         for _ in range(20):
             async_set_power(hass, "sensor.grid_power", 500.0 + n)
             freezer.tick(timedelta(milliseconds=5))
-        await hass.async_block_till_done()
+        await async_settle(hass, freezer, 0.6)
         after_poll.append(hass.states.get("sensor.powerguesser_gross_power").state)
-        freezer.tick(timedelta(seconds=5))
+        freezer.tick(timedelta(seconds=4.4))
         async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
         await hass.async_block_till_done()
         at_tick.append(hass.states.get("sensor.powerguesser_gross_power").state)
@@ -1190,9 +1192,9 @@ async def test_solar_silent_at_zero_watts_overnight_keeps_gross_power_current(
     night = range(30, 30 + 360)
     for n in night:
         async_set_power(hass, "sensor.grid_power", 500.0 + n)
-        await hass.async_block_till_done()
+        await async_settle(hass, freezer, 0.6)
         after_poll.append(hass.states.get("sensor.powerguesser_gross_power").state)
-        freezer.tick(timedelta(seconds=5))
+        freezer.tick(timedelta(seconds=4.4))
         async_fire_time_changed(hass, dt_util.utcnow(), fire_all=True)
         await hass.async_block_till_done()
         at_tick.append(hass.states.get("sensor.powerguesser_gross_power").state)
@@ -1204,3 +1206,164 @@ async def test_solar_silent_at_zero_watts_overnight_keeps_gross_power_current(
     state = hass.states.get("sensor.powerguesser_gross_power")
     assert state.attributes["stale_sources"] == []
     assert state.attributes["on_change_sources"] == ["sensor.solar_power"]
+
+
+def _store_profiles(
+    hass_storage: dict[str, Any],
+    sources: dict[str, tuple[float, float]],
+    **extra: Any,
+) -> None:
+    """A stored profile of re-reporting sources, each with (median, p90)."""
+    hass_storage[PROFILE_STORE_KEY] = {
+        "version": PROFILE_STORE_VERSION,
+        "minor_version": 1,
+        "key": PROFILE_STORE_KEY,
+        "data": {
+            "sources": {
+                eid: {"median_s": median_s, "p90_s": p90_s, "mode": "re_reporting"}
+                for eid, (median_s, p90_s) in sources.items()
+            },
+            **extra,
+        },
+    }
+
+
+async def _setup_std_sources(
+    hass: HomeAssistant, energy_manager: EnergyManager, std_prefs: dict[str, Any]
+) -> MockConfigEntry:
+    energy_manager.data = std_prefs
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 1200)
+    async_set_power(hass, "sensor.battery_power", -300)
+    async_set_power(hass, "sensor.washer_power", 200)
+    return await async_setup_via_flow(hass)
+
+
+async def test_the_stored_interval_is_kept_over_a_restart(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """26.2 D-13: 10 s in use, a battery stored at 10.6 s: the hub stays on 10 s."""
+    _store_profiles(
+        hass_storage,
+        {
+            "sensor.grid_power": (10.0, 10.5),
+            "sensor.battery_power": (10.6, 11.0),
+        },
+        effective_s=10,
+    )
+    entry = await _setup_std_sources(hass, energy_manager, std_prefs)
+    hub = entry.runtime_data
+
+    assert hub.profile_coordinator.data.effective_s == 10.0
+    assert hub._profile_store_data()["effective_s"] == 10
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param({}, id="old-store-without-the-key"),
+        pytest.param({"effective_s": None}, id="null"),
+        pytest.param({"effective_s": "10"}, id="text"),
+        pytest.param({"effective_s": True}, id="bool"),
+        pytest.param({"effective_s": 0.5}, id="below-1"),
+        pytest.param({"effective_s": float("nan")}, id="nan"),
+        pytest.param({"effective_s": float("inf")}, id="inf"),
+    ],
+)
+async def test_a_store_without_a_usable_interval_loads_as_before(
+    stored: dict[str, Any],
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """26.2 T-26.2-15: the largest counting median, as without an interval in use."""
+    _store_profiles(
+        hass_storage,
+        {
+            "sensor.grid_power": (10.0, 10.5),
+            "sensor.battery_power": (10.6, 11.0),
+        },
+        **stored,
+    )
+    entry = await _setup_std_sources(hass, energy_manager, std_prefs)
+    hub = entry.runtime_data
+
+    assert hub.profile_coordinator.data.effective_s == 10.6
+    assert hub._profile_store_data()["effective_s"] == 11
+
+
+async def test_the_hub_names_the_grid_meter_for_the_interval(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """26.2 D-13: an irregular grid meter counts, an irregular battery does not."""
+    _store_profiles(
+        hass_storage,
+        {
+            "sensor.grid_power": (20.0, 50.0),
+            "sensor.solar_power": (10.0, 10.5),
+            "sensor.battery_power": (30.0, 90.0),
+        },
+    )
+    entry = await _setup_std_sources(hass, energy_manager, std_prefs)
+
+    assert entry.runtime_data.profile_coordinator.data.effective_s == 20.0
+
+
+async def test_a_battery_measured_before_the_meter_does_not_fix_the_interval(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """26.2 D-13: only the battery is measured at first, so its value is neither kept
+    nor stored; once the meter is measured the interval is the meter's."""
+    _store_profiles(hass_storage, {"sensor.battery_power": (10.675, 50.0)})
+    entry = await _setup_std_sources(hass, energy_manager, std_prefs)
+    hub = entry.runtime_data
+
+    assert hub.profile_coordinator.data.effective_s == 10.675
+    assert "effective_s" not in hub._profile_store_data()
+
+    for poll in range(22):
+        freezer.tick(timedelta(seconds=10))
+        async_set_power(hass, "sensor.grid_power", 501 + poll)
+        await hass.async_block_till_done()
+
+    assert hub.profilers["sensor.grid_power"].median_s == 10.0
+    assert hub.profile_coordinator.data.effective_s == 10.0
+    assert hub._profile_store_data()["effective_s"] == 10
+
+
+async def test_a_meter_left_out_for_being_slow_still_lets_the_interval_be_kept(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+) -> None:
+    """26.2 D-13: a measured meter written only on change above 45 s does not set the
+    interval, and the value that does is kept and stored as before."""
+    _store_profiles(hass_storage, {"sensor.battery_power": (10.6, 11.0)})
+    hass_storage[PROFILE_STORE_KEY]["data"]["sources"]["sensor.grid_power"] = {
+        "median_s": 60.0,
+        "p90_s": 62.0,
+        "mode": "on_change",
+    }
+    entry = await _setup_std_sources(hass, energy_manager, std_prefs)
+    hub = entry.runtime_data
+
+    assert hub.profile_coordinator.data.effective_s == 10.6
+    assert hub._profile_store_data()["effective_s"] == 11
+

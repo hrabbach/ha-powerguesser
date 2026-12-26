@@ -19,6 +19,7 @@ from custom_components.powerguesser.engine.model import (
     SourceModel,
     Transform,
 )
+from custom_components.powerguesser.engine.validation import livechain
 from custom_components.powerguesser.engine.validation.livechain import (
     LiveChain,
     ModelSet,
@@ -110,6 +111,25 @@ def test_an_unavailable_plug_is_zero_and_does_not_block() -> None:
     """A plug reading None adds 0 W and never makes the snapshot unavailable."""
     chain = _chain()
     chain.on_row(T0, PLUG, None)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, SOLAR, 300.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    chain.on_tick(T0 + 10.0)
+
+    assert chain.steps[0].value == 1200.0
+
+
+def test_a_none_plug_row_after_a_finite_value_is_zero_immediately_on_the_live_path() -> None:
+    """26-07 regression fix: live emit has no 300 s metered hold.
+
+    The plug reported 400 W and then None; compute_snapshot counts the None as
+    0 W at once, so the live mirror's residual is the full gross (1200 W), not
+    gross minus the held 400 W.
+    """
+    chain = _chain()
+    assert chain.builder.hold_s == 0.0
+    chain.on_row(T0 - 30.0, PLUG, 400.0)
+    chain.on_row(T0 - 10.0, PLUG, None)
     chain.on_row(T0, GRID, 1000.0)
     chain.on_row(T0, SOLAR, 300.0)
     chain.on_row(T0, BATTERY, -100.0)
@@ -262,6 +282,114 @@ def test_repeated_rows_flip_a_mode_without_a_stored_profile() -> None:
     assert chain.profilers[GRID].mode.value == "re_reporting"
 
 
+def _hold_model() -> SourceModel:
+    return SourceModel(
+        gross_channels=(
+            GrossChannel(
+                key="grid",
+                role=Role.GRID,
+                transform=Transform.DIRECT,
+                entity_ids=(GRID,),
+                label="grid",
+            ),
+            GrossChannel(
+                key="battery",
+                role=Role.BATTERY,
+                transform=Transform.DIRECT,
+                entity_ids=(BATTERY,),
+                label="battery",
+            ),
+        ),
+        metered_roots=(MeteredDevice(stat_consumption="", power_entity=PLUG),),
+    )
+
+
+def _hold_chain() -> LiveChain:
+    return LiveChain(
+        _hold_model(),
+        schedule=[(None, EMPTY_SET)],
+        plug_ids=(PLUG,),
+        grid_s=GRID_S,
+        plug_rule="hold",
+        # Its two tests measure an older candidate under the rule of its time.
+        publish_rule="now",
+    )
+
+
+def test_livechain_plug_rule_hold_delays_the_publish_until_both_report() -> None:
+    """R3 on the live path: the publish waits for the plug and the meter."""
+    chain = _hold_chain()
+    assert chain.plug_rule == "hold"
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, 500.0)
+    chain.on_row(T0, PLUG, 0.0)
+    assert chain.last_push is not None and chain.last_push[0] == T0
+    chain.on_row(T0 + 5.0, PLUG, 400.0)
+    chain.on_row(T0 + 10.0, GRID, 1000.0)
+    chain.on_row(T0 + 10.0, BATTERY, 500.0)
+    # The plug changed since the last emission and has not reported again.
+    assert chain.builder.pending
+    chain.on_row(T0 + 12.0, PLUG, 400.0)
+    assert chain.builder.pending  # the meter has not reported since 12 s
+    chain.on_row(T0 + 20.0, GRID, 1000.0)
+    chain.on_row(T0 + 20.0, BATTERY, 500.0)
+    assert not chain.builder.pending
+    assert chain.last_push is not None
+    assert chain.last_push[0] == pytest.approx(T0 + 20.0, abs=1e-6)
+    assert chain.last_push[1] == pytest.approx(1100.0, abs=1e-6)
+
+
+CLUSTER_OFFSETS_S = (0.0, 3.46, 4.00, 8.09, 9.09, 9.40)
+
+
+def test_hold_multi_cluster_poll_does_not_release_early_through_livechain() -> None:
+    """D-35 amendment (owner, 2026-12-22): the mirror does not release on a cluster.
+
+    Same rows as the engine multi-cluster case: six write clusters per 10 s
+    poll, a plug changing at +5 s and re-reporting at +10.1 s, the emission at
+    the poll's first cluster (+10 s). A meter's writes belong to one poll while
+    they fall within one poll period (fallback GRID_GUARD_S = 10 s) of the
+    poll's first write; a write inside the emission's own poll never confirms
+    it. The hold stays pending through the 10 s poll's later clusters and
+    releases at the first write of the next poll (20 s).
+    """
+    chain = _hold_chain()
+    rows: list[tuple[float, str, float]] = []
+    for poll in range(3):
+        base = T0 + poll * 10.0
+        for offset in CLUSTER_OFFSETS_S:
+            for k in range(2):
+                rows.append((base + offset + 0.005 * k, GRID, 1000.0))
+        rows.append((base, BATTERY, 500.0))
+    rows.extend(
+        [(T0, PLUG, 0.0), (T0 + 5.0, PLUG, 400.0), (T0 + 10.1, PLUG, 400.0)]
+    )
+    rows.sort(
+        key=lambda row: (
+            row[0],
+            0 if row[1] == PLUG else 1 if row[1] == GRID else 2,
+        )
+    )
+    before_next_poll = [
+        row for row in rows if row[0] < T0 + 20.0
+    ]
+    next_poll = [row for row in rows if row[0] >= T0 + 20.0]
+    for ts, entity_id, w in before_next_poll:
+        chain.on_row(ts, entity_id, w, reported=False)
+    # Nothing released inside the emission's own poll: still pending, and the
+    # last push is still the emission at T0.
+    assert chain.builder.pending, "the hold released inside the multi-cluster poll"
+    assert chain.last_push is not None and chain.last_push[0] == pytest.approx(
+        T0, abs=1e-6
+    )
+    for ts, entity_id, w in next_poll:
+        chain.on_row(ts, entity_id, w, reported=False)
+    assert not chain.builder.pending, "the hold did not release at the next poll"
+    assert chain.last_push is not None and chain.last_push[0] == pytest.approx(
+        T0 + 20.0, abs=1e-6
+    )
+
+
 def test_a_changed_threshold_between_model_sets_is_refused() -> None:
     """The mirror keeps one edge stream, so a changed threshold fails loudly."""
     other = ModelSet(
@@ -297,3 +425,279 @@ def _device(artefact: dict) -> dict:
         "active_v": 1,
         "versions": [{"v": 1, "artefact": artefact}],
     }
+
+
+def test_legacy_phase_read_reaches_the_detector_and_survives_a_model_update() -> None:
+    """LiveChain(legacy_phase_read=) passes it to the mirror detector on every rebuild."""
+    from custom_components.powerguesser.engine.detect.online import compile_model
+    from custom_components.powerguesser.engine.learning.episodes import (
+        LEGACY_PHASE_READ,
+    )
+    from tests.fixtures.detect_traces import switched_artefact
+
+    def _model_set(sig: str) -> ModelSet:
+        model = compile_model(
+            sig, switched_artefact(sig, grid_s=GRID_S, threshold_w=120.0)
+        )
+        return ModelSet(
+            models=(model,), mismatched=frozenset(), errors=frozenset(), threshold_w=120.0
+        )
+
+    default = _chain()
+    assert default.detector._legacy_phase_read == LEGACY_PHASE_READ
+
+    chain = LiveChain(
+        _model(),
+        schedule=[(None, _model_set("a")), (T0, _model_set("b"))],
+        grid_s=GRID_S,
+        legacy_phase_read="either",
+    )
+    detector = chain.detector
+    assert detector._legacy_phase_read == "either"
+    assert set(detector._models) == {"a"}
+
+    # The model-update path replaces the models on the same detector instance.
+    chain._apply_schedule(T0)
+    assert chain.detector is detector
+    assert set(detector._models) == {"b"}
+    assert detector._legacy_phase_read == "either"
+
+
+def _published(chain: LiveChain, rows: list[tuple[float, str, float]]) -> list[float]:
+    """The signed residual of every publish while the rows are replayed."""
+    values: list[float] = []
+    publish = chain.publish
+
+    def recording(ts: float) -> None:
+        publish(ts)
+        assert chain.last_push is not None
+        values.append(chain.last_push[1])
+
+    chain.publish = recording  # type: ignore[method-assign]
+    replay_rows(chain, rows)
+    return values
+
+
+def test_a_value_sent_again_before_the_new_one_is_not_pushed_under_q1() -> None:
+    """DET-15: the old value, the new meter value, then the new value, in one poll.
+
+    The battery sends its old value again 2 ms before the meter writes and its
+    new one 3 ms after the meter. Old battery plus new meter is a gross value no
+    poll has. The values are 100 W apart per poll and 7 W within one, so a mixed
+    value equals no true one.
+    """
+    rows: list[tuple[float, str, float]] = []
+    truth: list[float] = []
+    previous = 10.0
+    for poll in range(60):
+        base = T0 + poll * 10.0
+        grid = 1000.0 + 100.0 * poll
+        battery = 17.0 if poll % 2 == 0 else 10.0
+        rows.extend(
+            [
+                (base, BATTERY, previous),
+                (base + 0.002, GRID, grid),
+                (base + 0.005, BATTERY, battery),
+            ]
+        )
+        truth.append(grid + battery)
+        previous = battery
+
+    pushed: dict[str, list[float]] = {}
+    for rule in ("now", "q1"):
+        chain = LiveChain(
+            _hold_model(),
+            schedule=[(None, EMPTY_SET)],
+            plug_ids=(PLUG,),
+            grid_s=GRID_S,
+            publish_rule=rule,
+        )
+        chain.seed_profile(BATTERY, 10.0, 10.2, "re_reporting")
+        pushed[rule] = _published(chain, rows)
+
+    assert [value for value in pushed["now"] if value not in truth]
+    assert not [value for value in pushed["q1"] if value not in truth]
+    assert sorted(set(pushed["q1"])) == truth
+
+
+def _recorded_pushes(chain: LiveChain) -> list[tuple[float, float | None]]:
+    """Every row pushed to the detector from now on: (time stamp, value)."""
+    pushes: list[tuple[float, float | None]] = []
+    push = chain.push_and_drain
+
+    def recording(now: float, value: float | None, phases: tuple | None) -> None:
+        pushes.append((round(now - T0, 6), value))
+        push(now, value, phases)
+
+    chain.push_and_drain = recording  # type: ignore[method-assign]
+    return pushes
+
+
+def _q1_chain(model: SourceModel, rule: str = "q1") -> LiveChain:
+    chain = LiveChain(
+        model,
+        schedule=[(None, EMPTY_SET)],
+        plug_ids=(PLUG,),
+        grid_s=GRID_S,
+        publish_rule=rule,
+    )
+    for eid in (GRID, BATTERY):
+        chain.seed_profile(eid, 10.0, 10.2, "re_reporting")
+    return chain
+
+
+@pytest.mark.parametrize("rule", ["q1"])
+def test_a_tick_while_a_publish_waits_pushes_its_row_after_it(rule: str) -> None:
+    """No row is pushed before the publish; one right after it, at the deadline."""
+    chain = _q1_chain(_hold_model(), rule)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    pushes = _recorded_pushes(chain)
+    chain.on_tick(T0 + 0.2)
+    assert pushes == []
+    chain.release_due(T0 + 5.0)
+    assert pushes == [(0.0, 900.0), (0.5, 900.0)]
+
+
+@pytest.mark.parametrize("rule", ["q1"])
+def test_a_tick_while_a_follow_up_waits_pushes_its_row_after_it(rule: str) -> None:
+    """The same beside a follow-up after the 2 s cap."""
+    chain = _q1_chain(_model(), rule)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    chain.on_row(T0 + 0.3, SOLAR, 300.0)
+    for n in range(5):
+        chain.on_row(T0 + 0.6 + 0.3 * n, BATTERY, -100.0, reported=True)
+    pushes = _recorded_pushes(chain)
+    chain.on_row(T0 + 2.1, BATTERY, -200.0)
+    assert pushes == [(1.8, 1200.0)]
+    pushes.clear()
+    chain.on_tick(T0 + 2.3)
+    assert pushes == []
+    chain.release_due(T0 + 5.0)
+    assert pushes == [(2.1, 1100.0), (2.6, 1100.0)]
+
+
+@pytest.mark.parametrize("rule", ["q1"])
+def test_a_deadline_goes_before_the_tick_that_times_a_source_out(rule: str) -> None:
+    """First the settled value, stamped with its newest write, then unavailable."""
+    chain = _q1_chain(_hold_model(), rule)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    chain.on_row(T0 + 10.0, GRID, 1000.0, reported=True)
+    chain.on_tick(T0 + 12.0)
+    chain.on_row(T0 + 20.0, GRID, 1100.0)
+    chain.on_row(T0 + 24.8, GRID, 1200.0)
+    pushes = _recorded_pushes(chain)
+    chain.on_tick(T0 + 25.4)
+    assert pushes[0] == (24.8, 1100.0)
+    assert [value for _ts, value in pushes[1:]] == [None]
+
+
+def test_a_plug_write_after_the_stamp_counts_from_the_next_publish_under_q1() -> None:
+    """26.2 D-16: the plugs are read as of the sample's time stamp, not at the publish.
+
+    The grid writes first, the battery 5 ms later, so the sample is stamped +5 ms.
+    The plug writes a new value at +200 ms, before the publish at +505 ms: it
+    belongs to the next sample.
+    """
+    rows: list[tuple[float, str, float]] = []
+    truth: list[float] = []
+    previous = 100.0
+    for poll in range(30):
+        base = T0 + poll * 10.0
+        grid = 1000.0 + 100.0 * poll
+        plug = 100.0 + 7.0 * (poll + 1)
+        rows.extend(
+            [
+                (base, GRID, grid),
+                (base + 0.005, BATTERY, 40.0),
+                (base + 0.2, PLUG, plug),
+            ]
+        )
+        truth.append(grid + 40.0 - previous)
+        previous = plug
+
+    chain = _q1_chain(_hold_model())
+    chain.seed_plug(PLUG, 100.0)
+
+    assert _published(chain, rows) == truth
+
+
+def test_a_follow_up_reads_the_plugs_as_of_its_own_time_stamp() -> None:
+    """26.2 D-16: the cap publish is stamped 1.8 s, the follow-up 2.1 s."""
+    chain = _q1_chain(_model())
+    chain.seed_plug(PLUG, 100.0)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    chain.on_row(T0 + 0.3, SOLAR, 300.0)
+    for n in range(5):
+        chain.on_row(T0 + 0.6 + 0.3 * n, BATTERY, -100.0, reported=True)
+    pushes = _recorded_pushes(chain)
+    chain.on_row(T0 + 1.9, PLUG, 150.0)
+    chain.on_row(T0 + 2.1, BATTERY, -200.0)
+    chain.release_due(T0 + 5.0)
+    assert pushes == [(1.8, 1100.0), (2.1, 950.0)]
+
+
+def test_a_publish_without_a_gross_value_reads_the_plugs_at_the_publish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """26.2 D-16: no sample they could belong to, so the latest value counts."""
+    metered: list[float] = []
+    compute = livechain.compute_snapshot
+
+    def recording(*args, **kwargs):
+        snapshot = compute(*args, **kwargs)
+        metered.append(snapshot.metered_w)
+        return snapshot
+
+    monkeypatch.setattr(livechain, "compute_snapshot", recording)
+    chain = _q1_chain(_hold_model())
+    chain.seed_plug(PLUG, 100.0)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    chain.on_row(T0 + 10.0, GRID, 1000.0, reported=True)
+    chain.on_tick(T0 + 12.0)
+    chain.on_row(T0 + 20.0, GRID, 1100.0)
+    chain.release_due(T0 + 24.0)
+    chain.on_row(T0 + 24.5, PLUG, 300.0)
+    metered.clear()
+    # The battery times out: unavailable, and the sample's stamp lies before 24.5 s.
+    chain.on_tick(T0 + 25.4)
+    assert metered == [300.0]
+    assert chain.last_push is not None and chain.last_push[1] is None
+
+
+def test_a_tick_during_a_wait_for_the_meter_takes_no_grid_point_away() -> None:
+    """26.2 D-19: the publish released by the meter's limit keeps its grid point.
+
+    The meter holds its value. The battery is back after it was unavailable, a tick
+    follows 2 s later and the meter's limit releases the publish at 45 s, stamped
+    with the battery's write. The grid point between the write and the tick belongs
+    to that value.
+    """
+    chain = LiveChain(
+        _hold_model(),
+        schedule=[(None, EMPTY_SET)],
+        plug_ids=(PLUG,),
+        grid_s=10,
+        publish_rule="q1",
+    )
+    chain.seed_profile(GRID, 10.0, 44.5, "on_change")
+    chain.seed_profile(BATTERY, 10.0, 10.2, "re_reporting")
+    pushes = _recorded_pushes(chain)
+    chain.on_row(T0, GRID, 1000.0)
+    chain.on_row(T0, BATTERY, -100.0)
+    chain.on_tick(T0 + 5.0)
+    for n, at in enumerate((10.0, 20.0, 30.0)):
+        chain.on_row(T0 + at, BATTERY, None, reported=n > 0)
+        chain.on_tick(T0 + at + 5.0)
+    chain.on_row(T0 + 39.0, BATTERY, -200.0)
+    for at in (41.0, 51.0):
+        chain.on_tick(T0 + at)
+
+    stamps = [ts for ts, _value in pushes]
+    assert [s.value for s in chain.steps if s.grid_ts - T0 == 40.0] == [800.0]
+    assert stamps == sorted(stamps)
+

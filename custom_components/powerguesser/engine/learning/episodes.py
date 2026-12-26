@@ -9,6 +9,11 @@ from ..intervals import EventType
 MIN_EDGE_W = 120.0
 MAD_K = 4.0
 MERGE_SAMPLES = 2
+# D-02: the one shared default legacy phase read. Plan 26-04 chose option (c)
+# from the two recorded replay rows: under "either" they meet the limits set
+# for clear runs and false detections, and the D-16 single-phase-start scan
+# passes.
+LEGACY_PHASE_READ = "either"
 PAIR_TOL = 0.25
 PAIR_ABS_W = 150.0
 MAX_PAIR_S = 21600
@@ -32,11 +37,43 @@ def edge_threshold(d: np.ndarray) -> float:
     return max(MIN_EDGE_W, MAD_K * 1.4826 * mad)
 
 
-def detect_edges(r: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:
-    """Detect power step edges within contiguous finite runs with split-step merging."""
+def phase_shares(
+    pre: tuple | None, post: tuple | None
+) -> tuple[float, float, float] | None:
+    """First/last-sample phase split of one step; None means 'check skipped'.
+
+    Shared by the learning table (``compute_features``) and the live detector
+    (``OnlineDetector``): one definition, one arithmetic (DET-05).  ``pre`` and
+    ``post`` are the three phase readings at the step's start and end; a None
+    reading or a zero (or non-finite) absolute total means the phase check is
+    skipped, exactly as both sides treated it before.
+    """
+    if pre is None or post is None:
+        return None
+    d0 = abs(float(post[0]) - float(pre[0]))
+    d1 = abs(float(post[1]) - float(pre[1]))
+    d2 = abs(float(post[2]) - float(pre[2]))
+    tot = d0 + d1 + d2
+    if not (tot > 0.0):
+        return None
+    return (d0 / tot, d1 / tot, d2 / tot)
+
+
+def detect_edges_spanned(
+    r: np.ndarray, threshold: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Detect power step edges with split-step merging; return (idx, delta, span).
+
+    ``span`` is 1 for a single-diff edge and ``MERGE_SAMPLES`` for a merged
+    edge (D-10).  Edge detection itself is unchanged from ``detect_edges``.
+    """
     n = len(r)
     if n < 2:
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64)
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+            np.empty(0, dtype=np.int64),
+        )
 
     finite = np.isfinite(r)
     segments: list[tuple[int, int]] = []
@@ -57,6 +94,7 @@ def detect_edges(r: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarra
 
     edge_indices: list[int] = []
     edge_deltas: list[float] = []
+    edge_spans: list[int] = []
     min_split = min(40.0, threshold * 0.25)
 
     for seg_start, seg_end in segments:
@@ -76,16 +114,75 @@ def detect_edges(r: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarra
                 ):
                     edge_indices.append(seg_start + i)
                     edge_deltas.append(float(d[i] + d[i + 1]))
-                    i += 2
+                    edge_spans.append(int(MERGE_SAMPLES))
+                    i += MERGE_SAMPLES
                     continue
             if abs(d[i]) >= threshold:
                 edge_indices.append(seg_start + i)
                 edge_deltas.append(float(d[i]))
+                edge_spans.append(1)
                 i += 1
             else:
                 i += 1
 
-    return np.array(edge_indices, dtype=np.int64), np.array(edge_deltas, dtype=np.float64)
+    return (
+        np.array(edge_indices, dtype=np.int64),
+        np.array(edge_deltas, dtype=np.float64),
+        np.array(edge_spans, dtype=np.int64),
+    )
+
+
+def detect_edges(r: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray]:
+    """Detect power step edges within contiguous finite runs with split-step merging."""
+    idx, delta, _span = detect_edges_spanned(r, threshold)
+    return idx, delta
+
+
+def is_alignment_pair(
+    first_index: int,
+    first_delta: float,
+    second_index: int,
+    second_delta: float,
+) -> bool:
+    """True when two edges form the one-sample alignment dip (D-05).
+
+    The pair must sit at consecutive sample indices with opposite signs and
+    cancel the first edge to strictly less than 25 % of its magnitude.  Shared
+    by ``suppress_alignment_artefacts`` (learning) and ``StreamEdges._emit``
+    (live): one dip predicate, the rule unchanged.
+    """
+    return (
+        second_index == first_index + 1
+        and first_delta * second_delta < 0
+        and abs(first_delta + second_delta) < 0.25 * abs(first_delta)
+    )
+
+
+def _alignment_keep_mask(
+    idx: np.ndarray,
+    delta: np.ndarray,
+    enabled_event_types: Sequence[str | EventType] | None,
+) -> np.ndarray | None:
+    """Keep mask of suppress_alignment_artefacts; None means 'keep everything'."""
+    is_short_enabled = False
+    if enabled_event_types is not None:
+        is_short_enabled = (
+            EventType.SHORT_EVENT in enabled_event_types
+            or EventType.SHORT_EVENT.value in enabled_event_types
+            or "short_event" in enabled_event_types
+        )
+    if is_short_enabled or len(idx) < 2:
+        return None
+    drop_mask = np.zeros(len(idx), dtype=bool)
+    i = 0
+    while i < len(idx) - 1:
+        if is_alignment_pair(idx[i], delta[i], idx[i + 1], delta[i + 1]):
+            drop_mask[i] = True
+            drop_mask[i + 1] = True
+            i += 2
+            continue
+        i += 1
+    return ~drop_mask
 
 
 def suppress_alignment_artefacts(
@@ -95,33 +192,24 @@ def suppress_alignment_artefacts(
     enabled_event_types: Sequence[str | EventType] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Drop single-sample opposite-sign edge excursions when short_event is disabled."""
-    # Check if short_event is enabled
-    is_short_enabled = False
-    if enabled_event_types is not None:
-        is_short_enabled = (
-            EventType.SHORT_EVENT in enabled_event_types
-            or EventType.SHORT_EVENT.value in enabled_event_types
-            or "short_event" in enabled_event_types
-        )
-
-    if is_short_enabled or len(idx) < 2:
+    keep = _alignment_keep_mask(idx, delta, enabled_event_types)
+    if keep is None:
         return idx, delta
-
-    drop_mask = np.zeros(len(idx), dtype=bool)
-    i = 0
-    while i < len(idx) - 1:
-        if idx[i + 1] == idx[i] + 1 and (delta[i] * delta[i + 1] < 0):
-            # Opposite signs at consecutive sample indices
-            first_abs = abs(delta[i])
-            if abs(delta[i] + delta[i + 1]) < 0.25 * first_abs:
-                drop_mask[i] = True
-                drop_mask[i + 1] = True
-                i += 2
-                continue
-        i += 1
-
-    keep = ~drop_mask
     return idx[keep], delta[keep]
+
+
+def suppress_alignment_artefacts_spanned(
+    idx: np.ndarray,
+    delta: np.ndarray,
+    span: np.ndarray,
+    *,
+    enabled_event_types: Sequence[str | EventType] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """suppress_alignment_artefacts with the span array filtered by the same mask."""
+    keep = _alignment_keep_mask(idx, delta, enabled_event_types)
+    if keep is None:
+        return idx, delta, span
+    return idx[keep], delta[keep], span[keep]
 
 
 def pair_switched(
@@ -131,24 +219,31 @@ def pair_switched(
     step_s: float,
     *,
     return_unpaired: bool = False,
+    spans: np.ndarray | None = None,
 ) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], int]:
-    """Pair rise and fall edges using a LIFO stack into switched episodes."""
+    """Pair rise and fall edges using a LIFO stack into switched episodes.
+
+    ``spans`` (optional; default 1 per edge) writes the rise edge's span into
+    the ``rise_span`` column so ``compute_features`` can read the whole step
+    (DET-05, D-10).
+    """
     n_edges = len(idx)
-    stack: list[tuple[int, float]] = []
+    stack: list[tuple[int, float, int]] = []
     episodes: list[dict[str, float | int]] = []
     n_unpaired = 0
 
     for k in range(n_edges):
         edge_i = int(idx[k])
         edge_d = float(delta[k])
+        edge_span = int(spans[k]) if spans is not None else 1
 
         if edge_d > 0:
-            stack.append((edge_i, edge_d))
+            stack.append((edge_i, edge_d, edge_span))
         else:
             fall_abs = abs(edge_d)
             matched = False
             for j in range(len(stack) - 1, -1, -1):
-                rise_i, rise_w = stack[j]
+                rise_i, rise_w, rise_span = stack[j]
                 dur_s = (edge_i - rise_i) * step_s
                 if dur_s <= 0 or dur_s > MAX_PAIR_S:
                     continue
@@ -177,6 +272,7 @@ def pair_switched(
                             "dur_s": dur_s,
                             "plateau_w": plateau_w,
                             "energy_wh": energy_wh,
+                            "rise_span": rise_span,
                             "kind": 0,
                         }
                     )
@@ -197,6 +293,7 @@ def pair_switched(
         "dur_s": np.array([ep["dur_s"] for ep in episodes], dtype=np.float64),
         "plateau_w": np.array([ep["plateau_w"] for ep in episodes], dtype=np.float64),
         "energy_wh": np.array([ep["energy_wh"] for ep in episodes], dtype=np.float64),
+        "rise_span": np.array([ep["rise_span"] for ep in episodes], dtype=np.int64),
         "kind": np.array([ep["kind"] for ep in episodes], dtype=np.int32),
     }
 
@@ -283,6 +380,7 @@ def extract_sessions(
         "energy_wh": np.empty(0, dtype=np.float64),
         "peak_w": np.empty(0, dtype=np.float64),
         "n_segments": np.empty(0, dtype=np.int32),
+        "rise_span": np.empty(0, dtype=np.int64),
         "kind": np.empty(0, dtype=np.int32),
     }
     is_cycle_enabled = enabled
@@ -407,6 +505,7 @@ def extract_sessions(
         "energy_wh": np.array([s["energy_wh"] for s in session_list], dtype=np.float64),
         "peak_w": np.array([s["peak_w"] for s in session_list], dtype=np.float64),
         "n_segments": np.array([s["n_segments"] for s in session_list], dtype=np.int32),
+        "rise_span": np.ones(len(session_list), dtype=np.int64),
         "kind": np.array([s["kind"] for s in session_list], dtype=np.int32),
     }
 
@@ -562,6 +661,9 @@ def compute_features(
             "l1_share": np.empty(0, dtype=np.float64),
             "l2_share": np.empty(0, dtype=np.float64),
             "l3_share": np.empty(0, dtype=np.float64),
+            "l1_share_first": np.empty(0, dtype=np.float64),
+            "l2_share_first": np.empty(0, dtype=np.float64),
+            "l3_share_first": np.empty(0, dtype=np.float64),
         }
 
     start_ts = t0_ms + table["start_i"] * step_ms
@@ -581,22 +683,37 @@ def compute_features(
     l1_share = np.full(n, np.nan, dtype=np.float64)
     l2_share = np.full(n, np.nan, dtype=np.float64)
     l3_share = np.full(n, np.nan, dtype=np.float64)
+    l1_share_first = np.full(n, np.nan, dtype=np.float64)
+    l2_share_first = np.full(n, np.nan, dtype=np.float64)
+    l3_share_first = np.full(n, np.nan, dtype=np.float64)
 
     if has_phases:
         l1 = phases["l1"]
         l2 = phases["l2"]
         l3 = phases["l3"]
+        raw_spans = table.get("rise_span")
         for i in range(n):
             idx = int(table["start_i"][i])
-            if idx + 1 < len(l1):
-                d1 = abs(l1[idx + 1] - l1[idx])
-                d2 = abs(l2[idx + 1] - l2[idx])
-                d3 = abs(l3[idx + 1] - l3[idx])
-                tot = d1 + d2 + d3
-                if tot > 0:
-                    l1_share[i] = d1 / tot
-                    l2_share[i] = d2 / tot
-                    l3_share[i] = d3 / tot
+            span = int(raw_spans[i]) if raw_spans is not None else 1
+            if span < 1:
+                span = 1
+            if idx + span < len(l1):
+                pre = (l1[idx], l2[idx], l3[idx])
+                whole = phase_shares(
+                    pre, (l1[idx + span], l2[idx + span], l3[idx + span])
+                )
+                if whole is not None:
+                    l1_share[i], l2_share[i], l3_share[i] = whole
+            if idx + 1 < len(l1) and span != 1:
+                pre = (l1[idx], l2[idx], l3[idx])
+                first = phase_shares(pre, (l1[idx + 1], l2[idx + 1], l3[idx + 1]))
+                if first is not None:
+                    l1_share_first[i], l2_share_first[i], l3_share_first[i] = first
+            elif idx + 1 < len(l1):
+                # span == 1: the whole-step read already is the first difference
+                l1_share_first[i] = l1_share[i]
+                l2_share_first[i] = l2_share[i]
+                l3_share_first[i] = l3_share[i]
 
     return {
         **table,
@@ -605,4 +722,7 @@ def compute_features(
         "l1_share": l1_share,
         "l2_share": l2_share,
         "l3_share": l3_share,
+        "l1_share_first": l1_share_first,
+        "l2_share_first": l2_share_first,
+        "l3_share_first": l3_share_first,
     }

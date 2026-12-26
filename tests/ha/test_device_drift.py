@@ -751,6 +751,7 @@ async def test_class_holdout_drift_flags_devices_showing_the_class(
         "unattributed_edges",
         "update_available",
         "overlap_refused",
+        "overlap_resolved",
     ]
     energy_attrs = _extra(hass, energy_eid)
     assert list(energy_attrs.keys()) == TWELVE_KEYS

@@ -142,6 +142,97 @@ def test_fit_preview_drops_corrupt_clean_examples() -> None:
 
 
 # ---------------------------------------------------------------------------
+# D-27: the preview takes phase shares only from whole-step captures
+# ---------------------------------------------------------------------------
+
+_PHASES = ("l1", "l2", "l3")
+# Two clearly different common shares, so a range fitted from the wrong group
+# cannot pass for the right one, whatever the phase margin is.
+_WHOLE_SHARES = (0.7, 0.2, 0.1)
+_OLD_SHARES = (0.1, 0.2, 0.7)
+
+
+def _with_shares(
+    example: dict, shares: tuple[float, float, float], *, basis: str | None
+) -> dict:
+    """The example with a features block holding the three shares.
+
+    Captures stored before 0.9.0 carry no ``share_basis`` key at all.
+    """
+    features = {f"{ph}_share": share for ph, share in zip(_PHASES, shares)}
+    if basis is not None:
+        features["share_basis"] = basis
+    return {**example, "features": features}
+
+
+def _five_examples(prefix: str) -> list[dict]:
+    return [
+        _example(
+            f"{prefix}{i}",
+            rise=2000.0 + 10.0 * i,
+            fall=-2000.0 - 10.0 * i,
+            plateau=1980.0 + 10.0 * i,
+            dur=150.0 + 10.0 * i,
+        )
+        for i in range(5)
+    ]
+
+
+def _preview_state(examples: list[dict]) -> dict:
+    art = preview.fit_preview("cap_x", "Kettle", examples)
+    assert art is not None
+    return art["states"][0]
+
+
+def test_preview_ignores_shares_of_captures_without_a_basis() -> None:
+    """Five pre-0.9.0 captures give no phase range; their other boxes still fit."""
+    bare = _five_examples("o")
+    old = [_with_shares(e, _OLD_SHARES, basis=None) for e in bare]
+
+    state = _preview_state(old)
+
+    assert state["phase_share"] is None
+    assert "share_basis" not in state
+    unshared = _preview_state(bare)
+    for box in ("rise_w", "fall_w", "dur_s", "plateau_w"):
+        assert state[box] == unshared[box]
+
+
+def test_preview_whole_captures_still_give_a_phase_range() -> None:
+    """Five whole-step captures give a stamped range holding their common share."""
+    whole = [
+        _with_shares(e, _WHOLE_SHARES, basis="whole") for e in _five_examples("w")
+    ]
+
+    state = _preview_state(whole)
+
+    assert state["share_basis"] == "whole"
+    for ph, share in zip(_PHASES, _WHOLE_SHARES):
+        lo, hi = state["phase_share"][ph]
+        assert lo <= share <= hi
+
+
+def test_preview_mixed_captures_fit_phase_range_from_whole_ones_only() -> None:
+    """Old captures never move the range nor count towards the 5-run minimum."""
+    whole = [
+        _with_shares(e, _WHOLE_SHARES, basis="whole") for e in _five_examples("w")
+    ]
+    old = [_with_shares(e, _OLD_SHARES, basis=None) for e in _five_examples("o")]
+    expected = _preview_state(whole)["phase_share"]
+    interleaved = [e for pair in zip(old, whole) for e in pair]
+
+    for mixed in ([*whole, *old], interleaved):
+        state = _preview_state(mixed)
+        assert state["share_basis"] == "whole"
+        assert state["phase_share"] == expected
+
+    # Four whole-step captures are one short, however many old ones join them.
+    short = _preview_state([*whole[:4], *old])
+    assert short["phase_share"] is None
+    assert "share_basis" not in short
+
+
+# ---------------------------------------------------------------------------
 # EVID-05: capture_evidence for a preview's own runs
 # ---------------------------------------------------------------------------
 

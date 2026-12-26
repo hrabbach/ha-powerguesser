@@ -108,7 +108,7 @@ def test_the_frozen_baseline_carries_every_frozen_input_and_every_confirmed_devi
             interval = device_row["interval"]
             assert interval is None or len(interval) == 2, (row_name, device, interval)
 
-    # The spread of the Oven's off-day count under plug-time shifts (D-25).
+    # The spread of the off-day count under plug-time shifts (D-25).
     assert payload["spread"]["min_off_day"] <= payload["spread"]["max_off_day"]
 
 

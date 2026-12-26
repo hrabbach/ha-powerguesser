@@ -234,10 +234,12 @@ SPEC: dict[str, dict[str, Any]] = {
     },
     "PhaseShare": {
         "description": (
-            "Share of a state's power on each phase, p5..p95 (OQ7), 0..1 fractions at 2 decimals. "
-            "A range of {lo: 0.0, hi: 0.0} means no share was measured on that phase: either no "
-            "per-phase samples existed for it or its share is zero; the two are "
-            "not distinguishable in v1 (OQ12)."
+            "Share of a state's power on each phase, 0..1 fractions at 2 decimals: p5..p95 of the "
+            "measured shares (OQ7), from 0.9.0 on widened by a tolerance (0.02, or 4 % of the bound "
+            "when larger), rounded outward and clipped to 0..1. A measured share of zero then reads "
+            "{lo: 0.0, hi: 0.02}. A range of {lo: 0.0, hi: 0.0} comes only from ranges learned "
+            "before 0.9.0 and means no share was measured on that phase or its share is zero; the "
+            "two are not distinguishable in v1 (OQ12)."
         ),
         "keys": {
             "l1": _ref("Range", "phase 1 share range"),

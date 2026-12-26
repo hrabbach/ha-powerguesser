@@ -1,5 +1,6 @@
 """Tests for PowerGuesser setup and walking skeleton end-to-end tracer."""
 
+from datetime import timedelta
 from typing import Any
 import pytest
 
@@ -7,7 +8,18 @@ from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
 
 from custom_components.powerguesser.const import DOMAIN
-from tests.conftest import async_set_power, async_setup_via_flow
+from tests.conftest import (
+    async_set_power,
+    async_settle,
+    async_setup_via_flow,
+    seed_profiles,
+)
+
+# Re-reporting and measured, so each source is awaited from the first write on.
+RE_REPORTING = {
+    eid: (30.0, 31.0, "re_reporting")
+    for eid in ("sensor.grid_power", "sensor.solar_power", "sensor.battery_power")
+}
 
 
 async def test_setup_happy_path(
@@ -39,9 +51,12 @@ async def test_settle_alignment_with_state_reported(
     hass: HomeAssistant,
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
 ) -> None:
     """(b) Gross holds previous value until all gross sources refresh (via state_reported)."""
     energy_manager.data = std_prefs
+    seed_profiles(hass_storage, RE_REPORTING)
     async_set_power(hass, "sensor.grid_power", 500)
     async_set_power(hass, "sensor.solar_power", 1200)
     async_set_power(hass, "sensor.battery_power", -300)
@@ -55,16 +70,20 @@ async def test_settle_alignment_with_state_reported(
     await hass.async_block_till_done()
 
     # Gross must keep 1400 until solar and battery re-report
+    await async_settle(hass, freezer, 3.0)
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 1400.0
 
     # Solar re-reports unchanged 1200 W (fires state_reported)
     async_set_power(hass, "sensor.solar_power", 1200)
-    await hass.async_block_till_done()
+    await async_settle(hass, freezer, 3.0)
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 1400.0
 
     # Battery re-reports unchanged -300 W (fires state_reported)
     async_set_power(hass, "sensor.battery_power", -300)
     await hass.async_block_till_done()
+    # The quiet time has not passed yet.
+    assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 1400.0
+    await async_settle(hass, freezer)
 
     # Now all three settled -> gross reads 800 + 1200 - 300 = 1700
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 1700.0
@@ -115,9 +134,12 @@ async def test_unavailable_gross_fails_immediately_and_recovers_after_settle(
     energy_manager: EnergyManager,
     std_prefs: dict[str, Any],
     bad_val: str,
+    hass_storage: dict[str, Any],
+    freezer: Any,
 ) -> None:
     """(e) Bad/unavailable gross makes both sensors unavailable immediately, recovers on full settle."""
     energy_manager.data = std_prefs
+    seed_profiles(hass_storage, RE_REPORTING)
     async_set_power(hass, "sensor.grid_power", 500)
     async_set_power(hass, "sensor.solar_power", 1200)
     async_set_power(hass, "sensor.battery_power", -300)
@@ -138,19 +160,21 @@ async def test_unavailable_gross_fails_immediately_and_recovers_after_settle(
 
     # Grid reports a valid number again
     async_set_power(hass, "sensor.grid_power", 500)
-    await hass.async_block_till_done()
+    await async_settle(hass, freezer, 3.0)
 
     # Still unavailable because solar and battery have not refreshed!
     assert hass.states.get("sensor.powerguesser_gross_power").state == "unavailable"
 
     # Solar refreshes
     async_set_power(hass, "sensor.solar_power", 1200)
-    await hass.async_block_till_done()
+    await async_settle(hass, freezer, 3.0)
     assert hass.states.get("sensor.powerguesser_gross_power").state == "unavailable"
 
     # Battery refreshes -> all settled -> values return
     async_set_power(hass, "sensor.battery_power", -300)
     await hass.async_block_till_done()
+    assert hass.states.get("sensor.powerguesser_gross_power").state == "unavailable"
+    await async_settle(hass, freezer)
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 1400.0
     assert float(hass.states.get("sensor.powerguesser_remainder_power").state) == 1200.0
 
@@ -189,3 +213,28 @@ async def test_solar_negative_clamped_to_zero(
     await async_setup_via_flow(hass)
     # Solar -15 is clamped to 0 -> gross is 500 + 0 + 0 = 500
     assert float(hass.states.get("sensor.powerguesser_gross_power").state) == 500.0
+
+
+async def test_gross_has_a_value_right_after_setup(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """The setup publishes the seeded set without a quiet time (26.2 D-04)."""
+    energy_manager.data = std_prefs
+    seed_profiles(hass_storage, RE_REPORTING)
+    async_set_power(hass, "sensor.grid_power", 500)
+    async_set_power(hass, "sensor.solar_power", 1200)
+    async_set_power(hass, "sensor.battery_power", -300)
+    async_set_power(hass, "sensor.washer_power", 200)
+    freezer.tick(timedelta(seconds=10))
+    async_set_power(hass, "sensor.grid_power", 800)
+    freezer.tick(timedelta(milliseconds=100))
+
+    await async_setup_via_flow(hass)
+
+    assert hass.states.get("sensor.powerguesser_gross_power").state == "1700.0"
+    assert hass.states.get("sensor.powerguesser_remainder_power").state == "1500.0"

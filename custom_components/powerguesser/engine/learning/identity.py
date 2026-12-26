@@ -3,12 +3,18 @@
 from collections.abc import Collection, Mapping, Sequence
 import numpy as np
 
-from .artefact import Box, SignatureArtefact, State
+from .artefact import Box, SignatureArtefact, State, _grid_s
 from .score import replay
 
 JACCARD_MIN = 0.5
 BOX_IOU_MIN = 0.5
 TWIN_OVERLAP_MIN = 0.5
+# DET-13 (D-39): the program rule's bounds across a grid change, pinned by the
+# synthetic program test (research A14). The segment count and the stage count
+# both change with the grid and are never compared.
+REGRID_PROGRAM_ENERGY_FRAC = 0.10
+REGRID_PROGRAM_DUR_FRAC = 0.05
+REGRID_PROGRAM_DUR_GRID_STEPS = 2.0
 
 
 def _box_iou_2d(
@@ -121,6 +127,81 @@ def _calc_artefact_box_iou(art1: SignatureArtefact, art2: SignatureArtefact) -> 
     return float(np.mean(ious))
 
 
+def _artefact_grid(artefact: SignatureArtefact) -> int:
+    """The detection grid of an artefact, read by the detector's own helper."""
+    return _grid_s({"extraction": artefact.extraction})
+
+
+def _p50_contained(new_box: Box, old_box: Box) -> bool:
+    """DET-13: mutual p50 containment of two boxes, inclusive at the bounds."""
+    return (
+        old_box.lo <= new_box.p50 <= old_box.hi
+        and new_box.lo <= old_box.p50 <= new_box.hi
+    )
+
+
+def _switched_regrid_compatible(
+    new_art: SignatureArtefact, prior_art: SignatureArtefact
+) -> bool:
+    """DET-13 (D-31) switched compatibility across a grid change.
+
+    Same number of states; states paired by ascending ``rise_w.p50``; mutual
+    p50 containment of ``rise_w``, ``fall_w`` and ``plateau_w`` for every pair;
+    and ``abs(dur_s.p50 difference) <= grid_old + grid_new`` seconds (the
+    observed duration is the true duration quantised by one grid step on each
+    side). ``phase_share`` and energy per run are not compared: ``phase_share``
+    depends on the grid read and energy is ``plateau x dur``, which the 30 s
+    read of a short run over-claims.
+    """
+    if len(new_art.states) != len(prior_art.states) or not new_art.states:
+        return False
+    dur_tol = float(_artefact_grid(prior_art) + _artefact_grid(new_art))
+    new_states = sorted(new_art.states, key=lambda state: state.rise_w.p50)
+    old_states = sorted(prior_art.states, key=lambda state: state.rise_w.p50)
+    for new_state, old_state in zip(new_states, old_states):
+        for new_box, old_box in (
+            (new_state.rise_w, old_state.rise_w),
+            (new_state.fall_w, old_state.fall_w),
+            (new_state.plateau_w, old_state.plateau_w),
+        ):
+            if not _p50_contained(new_box, old_box):
+                return False
+        if abs(new_state.dur_s.p50 - old_state.dur_s.p50) > dur_tol:
+            return False
+    return True
+
+
+def _program_regrid_compatible(
+    new_art: SignatureArtefact, prior_art: SignatureArtefact
+) -> bool:
+    """DET-13 (D-39) program compatibility across a grid change.
+
+    Same kind only. Compares the session boxes' p50s: ``session.energy_wh``
+    within 10 % and ``session.dur_s`` within 5 % plus two coarse grid steps
+    (the coarser of the two grids, since the coarse grid quantises duration by
+    its own step). ``n_segments`` and the stage count are not compared: both
+    change with the grid.
+    """
+    new_session = new_art.session if isinstance(new_art.session, Mapping) else None
+    old_session = prior_art.session if isinstance(prior_art.session, Mapping) else None
+    if new_session is None or old_session is None:
+        return False
+    new_e = _box_tuple(new_session.get("energy_wh"))
+    old_e = _box_tuple(old_session.get("energy_wh"))
+    new_d = _box_tuple(new_session.get("dur_s"))
+    old_d = _box_tuple(old_session.get("dur_s"))
+    if new_e is None or old_e is None or new_d is None or old_d is None:
+        return False
+    if abs(new_e[1] - old_e[1]) > REGRID_PROGRAM_ENERGY_FRAC * abs(old_e[1]):
+        return False
+    coarse_grid = float(max(_artefact_grid(prior_art), _artefact_grid(new_art)))
+    dur_tol = (
+        REGRID_PROGRAM_DUR_FRAC * abs(old_d[1])
+        + REGRID_PROGRAM_DUR_GRID_STEPS * coarse_grid
+    )
+    return abs(new_d[1] - old_d[1]) <= dur_tol
+
+
 def _to_artefact(item: SignatureArtefact | Mapping[str, object], sig_id_override: str | None = None) -> SignatureArtefact:
     """Ensure item is a SignatureArtefact instance."""
     if isinstance(item, SignatureArtefact):
@@ -214,6 +295,7 @@ def match_identities(
     owned: Collection[str] = (),
     anchors: Mapping[str, Collection[int]] | None = None,
     capture_prior_ids: Collection[str] = (),
+    regrid_priors: Collection[str] = (),
 ) -> list[dict[str, object]]:
     """Match new candidate artefacts against prior artefacts and user review decisions.
 
@@ -247,15 +329,30 @@ def match_identities(
     win that run against the priors?") is independent of the priors — pinned by
     test_anchor_claims_do_not_depend_on_priors. Absent both keywords, the output is
     byte-identical to before.
+
+    DET-13 (D-31, D-39): ``regrid_priors`` names prior signature ids whose
+    stored grid differs from the run grid (the worker derives them from the
+    frozen active artefacts of confirmed devices only, D-40). After the
+    containment-anchor pass and before the D-19 twin pass, a still-unmatched
+    new artefact and a still-unmatched explicit regrid prior of the same kind
+    whose grid differs are matched when they are compatible across the grid
+    change (switched: mutual p50 containment with a grid-sized duration
+    tolerance; program: session energy and duration bounds). A pair is matched
+    only when it is unique on both sides (refuse when ambiguous). A regrid
+    match inherits the prior id, gets status ``matched`` and the additive key
+    ``identity.regrid`` = True. With ``regrid_priors`` empty the pass does
+    nothing and the output is byte-identical to before.
     """
     if not new_artefacts:
         return []
 
     # Assemble comprehensive prior pool: prior_artefacts + any decision fingerprints not already present
     priors_by_id: dict[str, SignatureArtefact] = {}
+    prior_artefact_ids: set[str] = set()
     for p in prior_artefacts:
         art = _to_artefact(p)
         priors_by_id[art.signature_id] = art
+        prior_artefact_ids.add(art.signature_id)
 
     for p_id, dec in decisions.items():
         if p_id not in priors_by_id and "fingerprint" in dec:
@@ -380,6 +477,65 @@ def match_identities(
             if n_id not in matched_new and p_id not in matched_prior:
                 matched_new[n_id] = p_id
                 matched_prior.add(p_id)
+
+    # DET-13 (D-31): the grid-aware regrid pass, after the containment-anchor
+    # pass and before the D-19 twin pass, so every pair the old passes match is
+    # unchanged and the twin/overlap passes skip the newly matched artefacts.
+    # Only explicit prior artefacts (never a decision-reconstructed prior) and
+    # still-unmatched new artefacts and priors of the same kind take part; the
+    # grids must differ. A pair is matched only when it is compatible with
+    # exactly one partner on each side (refuse when ambiguous), in sorted id
+    # order so the result does not depend on input order.
+    regrid_matched: dict[str, str] = {}
+    regrid_set = set(regrid_priors)
+    if regrid_set:
+        regrid_prior_list = sorted(
+            (
+                art
+                for art in prior_list
+                if art.signature_id in regrid_set
+                and art.signature_id in prior_artefact_ids
+                and art.signature_id not in matched_prior
+            ),
+            key=lambda art: art.signature_id,
+        )
+        regrid_new_list = sorted(
+            (art for art in new_artefacts if art.signature_id not in matched_new),
+            key=lambda art: art.signature_id,
+        )
+        compat: dict[str, set[str]] = {}
+        compat_prior: dict[str, set[str]] = {}
+        for new_art in regrid_new_list:
+            new_grid = _artefact_grid(new_art)
+            for prior_art in regrid_prior_list:
+                if prior_art.kind != new_art.kind:
+                    continue
+                if new_grid == _artefact_grid(prior_art):
+                    continue
+                if new_art.kind == "switched":
+                    ok = _switched_regrid_compatible(new_art, prior_art)
+                elif new_art.kind == "program":
+                    ok = _program_regrid_compatible(new_art, prior_art)
+                else:
+                    ok = False
+                if not ok:
+                    continue
+                compat.setdefault(new_art.signature_id, set()).add(
+                    prior_art.signature_id
+                )
+                compat_prior.setdefault(prior_art.signature_id, set()).add(
+                    new_art.signature_id
+                )
+        for new_id in sorted(compat):
+            prior_ids = compat[new_id]
+            if len(prior_ids) != 1:
+                continue
+            prior_id = next(iter(prior_ids))
+            if len(compat_prior.get(prior_id, set())) != 1:
+                continue
+            regrid_matched[new_id] = prior_id
+            matched_new[new_id] = prior_id
+            matched_prior.add(prior_id)
 
     # D-19: near-twin suppression of dismissed candidates, reusing the replay claims.
     twin_of: dict[str, str] = {}
@@ -532,6 +688,17 @@ def match_identities(
                     "matched": p_id,
                     "merged_into": None,
                     "twin_of": None,
+                }
+            if n_id in regrid_matched:
+                # DET-13: the regrid pass matched this artefact across a grid
+                # change; it always carries status "matched" and the additive
+                # key identity.regrid (precedent identity.overlaps).
+                art_d["identity"] = {
+                    "status": "matched",
+                    "matched": p_id,
+                    "merged_into": None,
+                    "twin_of": None,
+                    "regrid": True,
                 }
         elif n_id in twin_of:
             art_d["identity"] = {
