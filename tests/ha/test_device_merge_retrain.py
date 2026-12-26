@@ -752,6 +752,10 @@ async def test_merge_candidate_into_device_holds_a_marker_not_a_version(
     sup = entry.runtime_data.learning
 
     await _load_on(hass, freezer, 2500)
+    # DET-09 holds switched energy until dur.lo (160 s) or a verified fall.
+    # _load_on gives 3 grid steps (90 s); hold the kettle ON 3 more grid steps
+    # (6 total = 180 s >= dur.lo) so the pending bucket commits while ON.
+    await _drive_grid(hass, freezer, 3)
     await _load_off(hass, freezer)
     ent_reg = er.async_get(hass)
     energy_eid = ent_reg.async_get_entity_id(

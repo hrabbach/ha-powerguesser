@@ -43,6 +43,8 @@ from .engine.validation.constants import (
     SHADOW_SCHEMA_VERSION,
 )
 from .engine.validation.drift import (
+    LEGACY_RESIDUAL_RULE,
+    SHIPPED_RESIDUAL_RULE,
     clean_holdout_key_history,
     evaluate_holdout_drift,
     holdout_state_to_dict,
@@ -76,8 +78,9 @@ class ValidationManager:
         self._plug_classes: dict[str, str] = {}
         # Plan 05-06: per-plug and per-class ("class:<class>") holdout history
         # and the D-15 holdout-drift states, both keyed alike. History entries
-        # {shadow_run_id, holdout_end, energy_error_pct} are compared only
-        # within one shadow set (D-17).
+        # {shadow_run_id, holdout_end, energy_error_pct, residual_rule} are
+        # compared only within one shadow set (D-17) and one residual rule
+        # (D-07, plan 26-10); untagged entries count as the old learning rule.
         self._history: dict[str, list[dict[str, Any]]] = {}
         self._holdout_drift: dict[str, dict[str, Any]] = {}
         # Phase 20 (TRAIN-08, D-25, D-34): a panel-started run is tracked here so
@@ -586,19 +589,24 @@ class ValidationManager:
         """Upsert one history entry, evaluate the D-15 rule and store the state.
 
         One shared helper serves plug keys (entity ids) and "class:<class>"
-        # keys (D-23), so the two kinds cannot diverge. The upsert key is
-        (shadow_run_id, holdout_end): a re-run on the same window of the same
-        shadow set replaces the entry instead of counting as a new evaluation
-        (RESEARCH Pitfall 6). The list is trimmed to HISTORY_MAX by dropping
-        the oldest holdout_end across all shadow sets (earlier sets' entries
-        stay within the bound for display only, D-17).
+        keys (D-23), so the two kinds cannot diverge. The upsert key is
+        (shadow_run_id, residual_rule, holdout_end): a re-run on the same
+        window of the same shadow set and rule replaces the entry instead of
+        counting as a new evaluation (RESEARCH Pitfall 6), while an entry of
+        another residual rule stays for display only and is never compared
+        (D-07). New entries carry the shipped residual rule. The list is
+        trimmed to HISTORY_MAX by dropping the oldest holdout_end across all
+        shadow sets and rules (D-17).
         """
+        residual_rule = SHIPPED_RESIDUAL_RULE
         entries = self._history.setdefault(key, [])
         entries[:] = [
             entry
             for entry in entries
             if not (
                 entry.get("shadow_run_id") == shadow_run_id
+                and (entry.get("residual_rule") or LEGACY_RESIDUAL_RULE)
+                == residual_rule
                 and entry.get("holdout_end") == holdout_end
             )
         ]
@@ -607,13 +615,17 @@ class ValidationManager:
                 "shadow_run_id": shadow_run_id,
                 "holdout_end": holdout_end,
                 "energy_error_pct": float(error_pct),
+                "residual_rule": residual_rule,
             }
         )
         entries.sort(key=lambda e: e["holdout_end"])
         if len(entries) > HISTORY_MAX:
             del entries[: len(entries) - HISTORY_MAX]
         state = evaluate_holdout_drift(
-            entries, self._holdout_drift.get(key), shadow_run_id
+            entries,
+            self._holdout_drift.get(key),
+            shadow_run_id,
+            residual_rule=residual_rule,
         )
         self._holdout_drift[key] = holdout_state_to_dict(state)
         return state

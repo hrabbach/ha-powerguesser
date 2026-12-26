@@ -546,6 +546,7 @@ class DevicePowerSensor(_PowerGuesserSensor):
             "unattributed_edges",
             "update_available",
             "overlap_refused",
+            "overlap_resolved",
             "validation_session_start",
             "validation_session_end",
         }

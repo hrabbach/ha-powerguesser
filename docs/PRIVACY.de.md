@@ -26,6 +26,8 @@ Es wurde kein Datenschutzbeauftragter benannt.
 - die lokale Tagesstunde (0 bis 23), zu der jeder Lauf begann, und die Verteilung der Läufe eines Geräts auf die 24 Stunden und die 7 Wochentage;
 - bei konfigurierter Leistung je Phase die elektrische Phase, auf der eine Last überwiegend liegt.
 
+Das Dateiformat selbst bleibt unverändert. Seit 0.9.0 wird der Phasenanteil eines gelernten Zustands jedoch über den gesamten Einschaltvorgang statt über dessen erste Messung gelesen; Phasenanteile in Dateien, die vor und nach 0.9.0 hochgeladen wurden, werden daher unterschiedlich gelesen.
+
 Die Datei enthält keine Namen, keine Entitäts-IDs, keinen Standort, keine Zeitzone, keine Datumsangaben und keine Ihrer Solar-, Netz- oder Batterie-Reihen.
 
 **Das Zeitmuster macht die Datei leichter einem Haushalt zuordenbar.** Die lokale Tagesstunde und die Verteilung der Läufe auf die 24 Stunden und die 7 Wochentage zeigen, wann ein Haushalt seine Geräte nutzt. Die Datei hat keine Datumsangaben, keinen Wochentag je Lauf und keine Zeitzone, aber das Muster selbst kann dennoch erkannt werden. Der Reiter Teilen weist neben dem Dateiinhalt darauf hin.

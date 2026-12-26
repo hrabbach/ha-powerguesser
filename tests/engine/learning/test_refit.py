@@ -308,6 +308,65 @@ def test_refit_state_with_too_few_episodes_keeps_current_boxes(
     assert art["states"][0] != current["states"][0]
 
 
+def test_refit_regrids_only_on_a_measured_new_grid(tmp_path: Path) -> None:
+    """DET-13 (D-31): the refit stage re-stamps the job grid only when grid_measured is true.
+
+    Measured: the artefact stored on 10 s fitted from the 30 s table is stamped
+    30 s and carries no regrid provenance. grid_measured false or absent keeps
+    the stored extraction exactly (today's behaviour).
+    """
+    buf, bounds, _ids = _plain_kettle_buffer(tmp_path)
+    current = _current_artefact()
+    current["extraction"]["grid_s"] = 10
+    current["extraction"]["merge_samples"] = 2
+
+    measured = _job(tmp_path / "measured", buf, bounds, current, [])
+    measured["grid_measured"] = True
+    res = run_stage("refit", measured)
+    assert res["reason"] == "gated", res
+    art = _refit_json(res)["artefact"]
+    assert art["extraction"]["grid_s"] == 30
+    assert art["extraction"]["edge_threshold_w"] == current["extraction"]["edge_threshold_w"]
+    assert art["extraction"]["merge_samples"] == 2
+    assert "regrid" not in art["provenance"]
+
+    for label, flag in (("flag_false", False), ("flag_absent", None)):
+        job = _job(tmp_path / label, buf, bounds, current, [])
+        if flag is not None:
+            job["grid_measured"] = flag
+        res = run_stage("refit", job)
+        art = _refit_json(res)["artefact"]
+        assert art["extraction"] == current["extraction"]
+        assert "regrid" not in art["provenance"]
+
+
+def test_refit_regrid_guard_keeps_the_old_grid_when_a_state_was_not_refitted(
+    tmp_path: Path,
+) -> None:
+    """DET-13 guard through the stage: a state with too few rows keeps the old grid."""
+    buf, bounds, _ids = _plain_kettle_buffer(tmp_path)
+    current = _current_artefact()
+    current["extraction"]["grid_s"] = 10
+    state_b = {
+        "name": "heater",
+        "rise_w": _box(2850.0, 3000.0, 3150.0),
+        "fall_w": _box(2850.0, 3000.0, 3150.0),
+        "dur_s": _box(500.0, 600.0, 700.0),
+        "plateau_w": _box(2850.0, 3000.0, 3150.0),
+        "phase_share": None,
+    }
+    current["states"].append(state_b)
+    job = _job(tmp_path / "stage", buf, bounds, current, [])
+    job["grid_measured"] = True
+
+    res = run_stage("refit", job)
+    art = _refit_json(res)["artefact"]
+    assert art["extraction"] == current["extraction"]
+    assert art["provenance"]["regrid"] == "kept_old_grid"
+    assert art["provenance"]["regrid_reason"] == "state_without_rows"
+    assert art["states"][1] == state_b
+
+
 def test_refit_is_deterministic(tmp_path: Path) -> None:
     """The same job twice yields a byte-identical refit.json."""
     buf, bounds = _two_level_kettle_buffer(tmp_path)

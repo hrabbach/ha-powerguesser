@@ -1,7 +1,7 @@
 """Sample interval profiling and resolution gating engine."""
 
 from collections import Counter, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 import math
@@ -17,18 +17,39 @@ from .settle import (
 )
 
 WINDOW = 120
+# Only the longest gap is remembered this long; WINDOW still sets the median and the
+# 90th percentile (26.2 D-07). 2000 gaps are about 5.5 hours at a 10 s poll and 18
+# hours at 32 s.
+LONGEST_GAP_WINDOW = 2000
 MIN_DELTAS = 20
 STALE_FACTOR = 2.5
 # A source written in several clusters per poll has a median of a fraction of its
 # poll; its p90 measures the longest regular gap (D-15 as amended on 2026-12-21).
 P90_STALE_FACTOR = 1.5
 # A meter with a regular tail of long gaps rarer than one in ten (GitHub issue #5)
-# times out only after 1.2 x its longest counted gap; an outage in the window raises
-# that term to at most the cap (D-15 as amended on 2026-12-22).
+# times out only after 1.2 x its longest counted gap; an outage raises that term to at
+# most the cap, for as long as the gap is remembered (D-15 as amended on 2026-12-22,
+# 26.2 D-07).
 MAX_GAP_STALE_FACTOR = 1.2
 MAX_GAP_STALE_CAP_S = 45.0
 # Settle wait without a p90 (a restored profile that has none): 1.5 x median.
 SETTLE_WAIT_MEDIAN_FACTOR = 1.5
+# A source's gaps are irregular when their p90 is above this factor times their
+# median (26.2 D-03, second amendment of 2026-12-25, and D-13): such a re-reporting
+# source is not waited for, and unless it is the meter it does not set the effective
+# interval.
+REGULAR_P90_FACTOR = 1.25
+# The published median can be up to PUBLISH_HYSTERESIS_S behind the window's. Beyond
+# this share of it the window's median decides about regularity, which only happens
+# below a published median of 5 s: using it for every source made the interval of
+# sources at the limit switch more often in simulated days (26.2 D-19). The value
+# comes from simulated patterns.
+LIVE_MEDIAN_SHARE = 0.2
+# The effective interval in use is kept over a new value that differs by at most this
+# share of it, at least KEEP_INTERVAL_MIN_S (26.2 D-13): each change rebuilds the
+# detector. Both values come from simulated patterns.
+KEEP_INTERVAL_SHARE = 0.1
+KEEP_INTERVAL_MIN_S = 1.0
 FALLBACK_INTERVAL_S = 30.0
 PUBLISH_HYSTERESIS_S = 1.0
 # The burst rule (BURST_GAP_S, BURST_MAX_S, same_sample) lives in settle.py, so the
@@ -68,6 +89,26 @@ EVENT_TYPE_MIN_S: dict[EventType, float] = {
 }
 
 
+def regular_gaps(
+    median_s: float | None,
+    p90_s: float | None,
+    live_median_s: float | None = None,
+) -> bool:
+    """False only when both are known and the p90 is above 1.25 x the median.
+
+    ``median_s`` is the published median. A ``live_median_s`` that differs from it by
+    more than LIVE_MEDIAN_SHARE of it takes its place.
+    """
+    if median_s is None or p90_s is None:
+        return True
+    if (
+        live_median_s is not None
+        and abs(live_median_s - median_s) > LIVE_MEDIAN_SHARE * median_s
+    ):
+        median_s = live_median_s
+    return p90_s <= REGULAR_P90_FACTOR * median_s
+
+
 @dataclass(frozen=True, slots=True)
 class SourceProfile:
     """Live profile data for a single tracked power source."""
@@ -78,6 +119,8 @@ class SourceProfile:
     p90_s: float | None
     delta_count: int
     restored: bool
+    # The window's median, None until MIN_DELTAS gaps are counted.
+    live_median_s: float | None = None
 
     @property
     def measured_from(self) -> MeasuredFrom | None:
@@ -123,14 +166,19 @@ class IntervalProfiler:
             detector if detector is not None else ReReportDetector()
         )
         self._deltas: deque[float] = deque(maxlen=WINDOW)
-        # p90 and longest delta of the window, recomputed when a delta is counted: the
-        # timeout reads them at every write.
+        # The same deltas, kept longer for the longest one only (26.2 D-07). Not
+        # stored, so a restart empties it.
+        self._longest_deltas: deque[float] = deque(maxlen=LONGEST_GAP_WINDOW)
+        # p90 of the window and the longest remembered delta, recomputed when a delta
+        # is counted: the timeout reads them at every write.
         self._live_p90: float | None = None
         self._max_delta: float | None = None
         self.prev_ts: float | None = None
         self.prev_w: float | None = None
         self._burst_start_ts: float = 0.0
         self._published_median: float | None = None
+        # The window's own median, which the published one can stay behind.
+        self._live_median: float | None = None
         self._restored_median: float | None = None
         self._restored_p90: float | None = None
         self._restored: bool = False
@@ -174,7 +222,8 @@ class IntervalProfiler:
         1.5 x p90, min(1.2 x longest counted gap, 45 s)): a source written in several
         clusters per poll is not timed out between its polls, a meter with a regular
         tail of long gaps is not timed out inside that tail, and a regular meter keeps 2.5 x median.
-        After a restore the longest-gap term covers the gaps counted so far.
+        The longest gap is the longest of the last LONGEST_GAP_WINDOW gaps, not only
+        of the window; after a restore it covers the gaps counted so far.
         """
         if self.mode == Mode.RE_REPORTING and self._published_median is not None:
             timeout = STALE_FACTOR * self._published_median
@@ -202,6 +251,29 @@ class IntervalProfiler:
         if p90 is not None:
             return p90
         return SETTLE_WAIT_MEDIAN_FACTOR * self._published_median
+
+    def meter_wait_s(self) -> float | None:
+        """How long a meter is waited for after its last write (26.2 D-03), or None.
+
+        Its p90 gap plus BURST_GAP_S, at most ON_CHANGE_AFTER_S; without a p90 1.5 x
+        median takes its place. None without a published median. The class does not
+        matter.
+        """
+        if self._published_median is None:
+            return None
+        p90 = self.p90_s
+        if p90 is None:
+            p90 = SETTLE_WAIT_MEDIAN_FACTOR * self._published_median
+        return min(ON_CHANGE_AFTER_S, BURST_GAP_S + p90)
+
+    @property
+    def regular(self) -> bool:
+        """True unless the median and the p90 show irregular gaps.
+
+        The published median, or the window's where that has moved away from it
+        (``regular_gaps``).
+        """
+        return regular_gaps(self.median_s, self.p90_s, self._live_median)
 
     def histogram(self) -> dict[int, int]:
         """Distribution of rounded deltas in the window."""
@@ -271,7 +343,8 @@ class IntervalProfiler:
                 at_zero = abs(self.prev_w) <= ZERO_W_EPS
                 if not (current_mode == Mode.ON_CHANGE and at_zero):
                     self._deltas.append(ts_s - self._burst_start_ts)
-                    self._max_delta = max(self._deltas)
+                    self._longest_deltas.append(ts_s - self._burst_start_ts)
+                    self._max_delta = max(self._longest_deltas)
                     if len(self._deltas) >= MIN_DELTAS:
                         self._live_p90 = float(
                             statistics.quantiles(self._deltas, n=10)[8]
@@ -284,6 +357,7 @@ class IntervalProfiler:
         # Evaluate raw median
         if len(self._deltas) >= MIN_DELTAS:
             raw_median = float(statistics.median(self._deltas))
+            self._live_median = raw_median
             if self._restored:
                 # The first live raw median always replaces a restored one
                 self._published_median = raw_median
@@ -320,28 +394,75 @@ class IntervalProfiler:
             p90_s=self.p90_s,
             delta_count=self.delta_count,
             restored=self.restored,
+            live_median_s=self._live_median,
         )
 
 
-def effective_interval(gross_profiles: Iterable[SourceProfile]) -> tuple[float, bool]:
-    """Calculate effective gross sample interval (D-13, D-23), at least MIN_EFFECTIVE_S.
+def effective_interval(
+    gross_profiles: Iterable[SourceProfile],
+    *,
+    meter_ids: Collection[str] = frozenset(),
+    current_s: float | None = None,
+) -> tuple[float, bool]:
+    """Effective gross sample interval (D-23, amended by 26.2 D-13), >= MIN_EFFECTIVE_S.
 
-    The largest median that counts (D-23 as amended on 2026-12-21): a re-reporting
-    median always counts, an on-change median (its change cadence) only up to
-    ON_CHANGE_AFTER_S, after which the settle aligner holds the source at its last
-    value. If no median counts, the largest median of all is used.
+    1. A median counts: a re-reporting one always, an on-change median (its change
+       cadence) only up to ON_CHANGE_AFTER_S, after which the settle aligner holds
+       the source at its last value.
+    2. A counting source that is not in ``meter_ids``, the grid or home meter, must
+       also have regular gaps (``regular_gaps``). If that leaves nothing, rule 1
+       alone decides; if nothing counts at all, the medians of all sources do.
+    3. The largest of these is the new value. A new value that differs from
+       ``current_s``, the interval in use, by at most the larger of 1 s and 10 % of it
+       is ignored, whichever rule gave it.
 
-    Returns (interval_s, assumed).
+    So the interval stays steady while the meter keeps its rhythm. Without a meter
+    among the gross sources a regular source does the same; where every source is
+    irregular the interval can still switch, as there is no meter whose rhythm could
+    be kept.
+
+    Returns (interval_s, assumed): (FALLBACK_INTERVAL_S, True) while nothing is
+    measured.
     """
-    medians = [(p.mode, p.median_s) for p in gross_profiles if p.median_s is not None]
-    if not medians:
+    measured = [
+        (p, p.median_s) for p in gross_profiles if p.median_s is not None
+    ]
+    if not measured:
         return (FALLBACK_INTERVAL_S, True)
-    counted = [
-        median_s
-        for mode, median_s in medians
-        if mode == Mode.RE_REPORTING or median_s <= ON_CHANGE_AFTER_S
-    ] or [median_s for _mode, median_s in medians]
-    return (max(MIN_EFFECTIVE_S, *counted), False)
+    counting = [
+        (p, median_s)
+        for p, median_s in measured
+        if p.mode == Mode.RE_REPORTING or median_s <= ON_CHANGE_AFTER_S
+    ]
+    steady = [
+        (p, median_s)
+        for p, median_s in counting
+        if p.entity_id in meter_ids
+        or regular_gaps(median_s, p.p90_s, p.live_median_s)
+    ]
+    value = max(
+        MIN_EFFECTIVE_S, *(median_s for _p, median_s in steady or counting or measured)
+    )
+    if current_s is not None and abs(value - current_s) <= max(
+        KEEP_INTERVAL_MIN_S, KEEP_INTERVAL_SHARE * current_s
+    ):
+        return (float(current_s), False)
+    return (value, False)
+
+
+def meter_measured(
+    gross_profiles: Iterable[SourceProfile], *, meter_ids: Collection[str]
+) -> bool:
+    """False while every meter named in ``meter_ids`` still lacks a median.
+
+    Until then another source alone decides ``effective_interval``, so the caller
+    does not keep that value as the interval in use (26.2 D-13). True without a
+    named meter. A measured meter that rule 1 leaves out, written only on change
+    above ON_CHANGE_AFTER_S, counts as measured.
+    """
+    return not meter_ids or any(
+        p.entity_id in meter_ids and p.median_s is not None for p in gross_profiles
+    )
 
 
 def gate(

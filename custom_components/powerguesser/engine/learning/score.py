@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from .artefact import SignatureArtefact
+from .episodes import LEGACY_PHASE_READ
 
 ACCEPT_MARGIN = 0.005
 
@@ -43,6 +44,62 @@ class ReplayResult:
     conflicts_with: dict[str, set[str]]
     conflict_episodes: set[int]
     overlap_wh: float = 0.0
+
+
+def _phase_columns_match(
+    phase_share: Mapping[str, tuple[float, float]],
+    table: Mapping[str, np.ndarray],
+    idx: int,
+    suffix: str,
+) -> bool | None:
+    """Check one share column set (``suffix`` "") or "_first") against a state's ranges.
+
+    Returns True/False, or None when the table lacks a column for a phase the
+    state names. Bounds are inclusive; a non-finite share skips its phase (the
+    existing rule).
+    """
+    for ph in ("l1", "l2", "l3"):
+        if ph not in phase_share:
+            continue
+        column = f"{ph}_share{suffix}"
+        if column not in table:
+            return None
+        share = float(table[column][idx])
+        if np.isfinite(share):
+            plo, phi = phase_share[ph]
+            if not (plo <= share <= phi):
+                return False
+    return True
+
+
+def _state_phase_ok(
+    phase_share: Mapping[str, tuple[float, float]],
+    share_basis: str | None,
+    table: Mapping[str, np.ndarray],
+    idx: int,
+) -> bool:
+    """Phase check for one state on the share columns of its own basis (DET-05/06, D-01).
+
+    A state stamped ``share_basis="whole"`` reads the whole-step columns
+    (``l*_share``); an unstamped legacy state reads the first-difference columns
+    (``l*_share_first``), or passes when either column set is in range under
+    ``LEGACY_PHASE_READ == "either"`` (mirrors the live detector rule). A table
+    from before the span-aware read holds the first-difference shares in the
+    unsuffixed columns and falls back to them. No share columns at all skips the
+    check, as before.
+    """
+    whole = _phase_columns_match(phase_share, table, idx, "")
+    if share_basis == "whole":
+        return True if whole is None else whole
+    first = _phase_columns_match(phase_share, table, idx, "_first")
+    if first is None:
+        # Pre-span table: the unsuffixed columns are the first-difference shares.
+        first = whole
+    if first is None:
+        return True
+    if LEGACY_PHASE_READ != "either":
+        return first
+    return first or (whole is True)
 
 
 def replay(
@@ -115,19 +172,12 @@ def replay(
                     if not (st.plateau_w.lo <= ep_pl <= st.plateau_w.hi):
                         continue
 
-                    # Phase check if present
-                    if st.phase_share is not None and "l1_share" in table:
-                        ph_match = True
-                        for ph in ("l1", "l2", "l3"):
-                            if ph in st.phase_share:
-                                sh = float(table[f"{ph}_share"][idx])
-                                if np.isfinite(sh):
-                                    plo, phi = st.phase_share[ph]
-                                    if not (plo <= sh <= phi):
-                                        ph_match = False
-                                        break
-                        if not ph_match:
-                            continue
+                    # Phase check if present (DET-05/06, D-01): each state is
+                    # judged on the share columns of its own basis.
+                    if st.phase_share is not None and not _state_phase_ok(
+                        st.phase_share, st.share_basis, table, int(idx)
+                    ):
+                        continue
 
                     # Matched state
                     claims[sig_id].add(int(idx))

@@ -1410,3 +1410,409 @@ def test_stage_outputs_compile_score_omits_anchors_unmapped_without_key() -> Non
         "compile_score", _compile_score_stage_result(anchors_unmapped=["sig_x"])
     )
     assert {k: v for k, v in with_key.items() if k != "anchors_unmapped"} == without
+
+
+# --- DET-06 / D-11 (plan 26-05): phase ranges need MIN_PHASE_RUNS, a tolerance and a basis stamp ---
+
+
+def _phase_fit_table(rows: list[tuple[float, float, float]]) -> dict:
+    """Minimal fit table carrying the three phase-share columns."""
+    import numpy as np
+
+    n = len(rows)
+    return {
+        "rise_w": np.full(n, 2000.0, dtype=np.float64),
+        "fall_w": np.full(n, -2000.0, dtype=np.float64),
+        "dur_s": np.full(n, 120.0, dtype=np.float64),
+        "plateau_w": np.full(n, 2000.0, dtype=np.float64),
+        "l1_share": np.array([r[0] for r in rows], dtype=np.float64),
+        "l2_share": np.array([r[1] for r in rows], dtype=np.float64),
+        "l3_share": np.array([r[2] for r in rows], dtype=np.float64),
+    }
+
+
+_PHASE_FIVE = [
+    (0.40, 0.0, 0.60),
+    (0.45, 0.0, 0.55),
+    (0.50, 0.0, 0.50),
+    (0.55, 0.0, 0.45),
+    (0.60, 0.0, 0.40),
+]
+
+
+def test_fit_state_boxes_phase_min_runs_and_tolerance() -> None:
+    """D-11 (DET-06): 4 finite rows drop the phase check; 5 widen, clip to [0, 1] and stamp 'whole'."""
+    import numpy as np
+
+    from custom_components.powerguesser.engine.learning import compile as compile_mod
+
+    assert compile_mod.MIN_PHASE_RUNS == 5
+    assert compile_mod.MIN_TRAIN_EPISODES == 3
+    assert compile_mod.PHASE_ABS_MARGIN == 0.02
+    assert compile_mod.PHASE_WIDEN_FRAC == 0.04
+
+    four = np.arange(4, dtype=np.int64)
+    state4 = compile_mod.fit_state_boxes(
+        _phase_fit_table(_PHASE_FIVE[:4]), four, 120.0, name="on"
+    )
+    assert state4.phase_share is None
+    assert state4.share_basis is None
+    assert "share_basis" not in state4.to_dict()
+
+    five = np.arange(5, dtype=np.int64)
+    state5 = compile_mod.fit_state_boxes(
+        _phase_fit_table(_PHASE_FIVE), five, 120.0, name="on"
+    )
+    assert state5.share_basis == "whole"
+    assert state5.to_dict()["share_basis"] == "whole"
+    # l1 p5/p95 = 0.41/0.59, widened by max(PHASE_ABS_MARGIN, PHASE_WIDEN_FRAC x |p|);
+    # with the tolerance 0.02 / 0.04 (plan 26-23): lo 0.41 - 0.02, hi 0.59 +
+    # 0.04 x 0.59 rounded up (l2 all 0.0 -> (0.0, 0.02); l3 = 1 - l1).
+    assert state5.phase_share == {
+        "l1": (0.39, 0.62),
+        "l2": (0.0, 0.02),
+        "l3": (0.39, 0.62),
+    }
+    assert state5.rise_w == state4.rise_w
+    assert state5.dur_s == state4.dur_s
+
+
+def test_fit_state_boxes_non_finite_share_rows_are_not_counted() -> None:
+    """A row with any NaN phase is not finite; below 5 finite rows: no phase range and no stamp."""
+    import numpy as np
+
+    from custom_components.powerguesser.engine.learning import compile as compile_mod
+
+    rows = list(_PHASE_FIVE)
+    rows[2] = (0.50, float("nan"), 0.50)
+    state = compile_mod.fit_state_boxes(
+        _phase_fit_table(rows), np.arange(5, dtype=np.int64), 120.0, name="on"
+    )
+    assert state.phase_share is None
+    assert state.share_basis is None
+
+    # Six rows with one NaN phase leave 5 finite rows: the range uses those 5 only.
+    rows6 = [*_PHASE_FIVE, (0.50, float("nan"), 0.50)]
+    state6 = compile_mod.fit_state_boxes(
+        _phase_fit_table(rows6), np.arange(6, dtype=np.int64), 120.0, name="on"
+    )
+    assert state6.share_basis == "whole"
+    assert state6.phase_share == {
+        "l1": (0.39, 0.62),
+        "l2": (0.0, 0.02),
+        "l3": (0.39, 0.62),
+    }
+
+    # No phase data at all (install without phases): all-NaN shares -> None, no stamp.
+    empty = _phase_fit_table([(float("nan"), float("nan"), float("nan"))] * 6)
+    state_none = compile_mod.fit_state_boxes(
+        empty, np.arange(6, dtype=np.int64), 120.0, name="on"
+    )
+    assert state_none.phase_share is None
+    assert state_none.share_basis is None
+
+    # A table without share columns keeps the old "no phase check" state.
+    plain = {
+        k: v
+        for k, v in _phase_fit_table(_PHASE_FIVE).items()
+        if not k.endswith("_share")
+    }
+    state_plain = compile_mod.fit_state_boxes(
+        plain, np.arange(5, dtype=np.int64), 120.0, name="on"
+    )
+    assert state_plain.phase_share is None
+    assert state_plain.share_basis is None
+
+
+def _fitted_phase_range(rows: list[tuple[float, float, float]]) -> dict:
+    """The phase range fit_state_boxes gives the runs in ``rows``."""
+    import numpy as np
+
+    from custom_components.powerguesser.engine.learning import compile as compile_mod
+
+    state = compile_mod.fit_state_boxes(
+        _phase_fit_table(rows), np.arange(len(rows), dtype=np.int64), 120.0, name="on"
+    )
+    assert state.phase_share is not None
+    return state.phase_share
+
+
+def _in_range(phase_share: dict, shares: tuple[float, float, float]) -> bool:
+    """True when every phase share of one run is inside its fitted range."""
+    return all(
+        phase_share[ph][0] <= share <= phase_share[ph][1]
+        for ph, share in zip(("l1", "l2", "l3"), shares, strict=True)
+    )
+
+
+def test_phase_range_admits_a_run_just_outside_p5_p95() -> None:
+    """DET-06 (plan 26-23): a run slightly outside the learned p5/p95 is inside, a far one is not."""
+    third = 1.0 / 3.0
+    fitted = _fitted_phase_range([(third, third, third)] * 5)
+
+    assert _in_range(fitted, (0.35, 0.33, 0.32))
+    assert not _in_range(fitted, (0.40, 0.33, 0.27))
+
+
+def test_phase_range_admits_the_runs_it_was_fitted_from() -> None:
+    """DET-06 (plan 26-23): five uneven runs, the two outer ones included, fit their own range."""
+    rows = [
+        (l1, (1.0 - l1) / 2.0, (1.0 - l1) / 2.0)
+        for l1 in (0.28, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.39)
+    ]
+    fitted = _fitted_phase_range(rows)
+
+    assert [row for row in rows if not _in_range(fitted, row)] == []
+
+
+def test_fit_state_boxes_phase_range_is_order_independent() -> None:
+    """DET-06 edge: the fitted phase range and stamp are the same for the same rows in any order."""
+    import numpy as np
+
+    from custom_components.powerguesser.engine.learning import compile as compile_mod
+
+    rows = [
+        (0.40, 0.0, 0.60),
+        (0.45, 0.0, 0.55),
+        (0.50, 0.0, 0.50),
+        (0.55, 0.0, 0.45),
+        (0.60, 0.0, 0.40),
+        (0.48, 0.0, 0.52),
+    ]
+    order_a = np.arange(len(rows), dtype=np.int64)
+    order_b = np.array([4, 1, 5, 0, 3, 2], dtype=np.int64)
+    a = compile_mod.fit_state_boxes(
+        _phase_fit_table(rows), order_a, 120.0, name="on"
+    )
+    b = compile_mod.fit_state_boxes(
+        _phase_fit_table(rows), order_b, 120.0, name="on"
+    )
+    assert a == b
+    assert a.share_basis == "whole"
+
+
+def test_build_episode_table_carries_spans_into_whole_step_shares() -> None:
+    """DET-05: build_episode_table threads edge spans so merged rows read the whole step."""
+    import numpy as np
+
+    from custom_components.powerguesser.engine.learning.worker import build_episode_table
+
+    n = 40
+    base = 250.0
+    r = np.full(n, base, dtype=np.float64)
+    r[11] = base + 900.0
+    r[12:30] = base + 2000.0
+    l1 = np.full(n, 100.0, dtype=np.float64)
+    l2 = np.zeros(n, dtype=np.float64)
+    l3 = np.full(n, 50.0, dtype=np.float64)
+    l1[11:] = 2100.0
+    l3[12:] = 1050.0
+    phases = {"l1": l1, "l2": l2, "l3": l3}
+    table, _rle, _threshold = build_episode_table(
+        r, phases, 0, 30_000, [0, 86_400_000], 0, ["step"]
+    )
+    assert int(table["start_i"][0]) == 10
+    assert int(table["rise_span"][0]) == 2
+    whole = [float(table[k][0]) for k in ("l1_share", "l2_share", "l3_share")]
+    first = [
+        float(table[k][0]) for k in ("l1_share_first", "l2_share_first", "l3_share_first")
+    ]
+    assert whole == pytest.approx([2.0 / 3.0, 0.0, 1.0 / 3.0], abs=1e-9)
+    assert first == pytest.approx([1.0, 0.0, 0.0], abs=1e-9)
+
+
+# --- DET-05 / D-01 (plan 26-05): score.replay checks each state on its own basis ---
+
+
+def _basis_artefact(sig_id: str, phase_share=None, *, share_basis=None) -> SignatureArtefact:
+    """Single-state kettle artefact with the given phase range and basis stamp."""
+    st = State(
+        name="on",
+        rise_w=Box(lo=1500.0, p50=2000.0, hi=2500.0),
+        fall_w=Box(lo=-2500.0, p50=-2000.0, hi=-1500.0),
+        dur_s=Box(lo=60.0, p50=120.0, hi=300.0),
+        plateau_w=Box(lo=1500.0, p50=2000.0, hi=2500.0),
+        phase_share=phase_share,
+        share_basis=share_basis,
+    )
+    return SignatureArtefact(
+        schema_version=1,
+        signature_id=sig_id,
+        kind="switched",
+        label="Kettle",
+        category="unknown",
+        extraction={
+            "grid_s": 30,
+            "edge_threshold_w": 120,
+            "merge_samples": 2,
+            "pair_tol": 0.25,
+        },
+        states=(st,),
+        session=None,
+        time_prior={"hour": [1 / 24] * 24, "dow": [1 / 7] * 7},
+        constraints={"max_concurrent": 1},
+        provenance={},
+        scores={},
+    )
+
+
+def _phase_basis_table(*, block: int = 0) -> dict:
+    """One kettle episode: whole-step l1 share 0.6, first-difference l1 share 1.0."""
+    import numpy as np
+
+    return {
+        "start_i": np.array([10], dtype=np.int64),
+        "end_i": np.array([14], dtype=np.int64),
+        "rise_w": np.array([2000.0], dtype=np.float64),
+        "fall_w": np.array([-2000.0], dtype=np.float64),
+        "dur_s": np.array([120.0], dtype=np.float64),
+        "plateau_w": np.array([2000.0], dtype=np.float64),
+        "energy_wh": np.array([100.0], dtype=np.float64),
+        "kind": np.array([0], dtype=np.int32),
+        "block": np.full(1, block, dtype=np.int32),
+        "l1_share": np.array([0.6], dtype=np.float64),
+        "l2_share": np.array([0.0], dtype=np.float64),
+        "l3_share": np.array([0.4], dtype=np.float64),
+        "l1_share_first": np.array([1.0], dtype=np.float64),
+        "l2_share_first": np.array([0.0], dtype=np.float64),
+        "l3_share_first": np.array([0.0], dtype=np.float64),
+    }
+
+
+_WHOLE_L1 = {"l1": (0.5, 0.7), "l2": (0.0, 0.1), "l3": (0.3, 0.5)}
+_FIRST_L1 = {"l1": (0.95, 1.0), "l2": (0.0, 0.05), "l3": (0.0, 0.05)}
+
+
+def test_replay_reads_share_columns_by_state_basis(monkeypatch) -> None:
+    """DET-05/D-01: stamped states read whole-step columns; unstamped read first-diff (either under 'either')."""
+    from custom_components.powerguesser.engine.learning import score as score_mod
+
+    table = _phase_basis_table()
+    stamped = _basis_artefact("stamped", _WHOLE_L1, share_basis="whole")
+
+    # A stamped state claims the staggered row on the whole-step columns, even
+    # under the legacy 'first' reading.
+    assert score_mod.replay([stamped], table, block=0).claims["stamped"] == {0}
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "first")
+    assert score_mod.replay([stamped], table, block=0).claims["stamped"] == {0}
+
+    # An unstamped state whose range holds only the whole-step shares is refused
+    # under 'first' (first-difference columns), and claimed under 'either'.
+    legacy_whole = _basis_artefact("legacy_whole", _WHOLE_L1, share_basis=None)
+    assert score_mod.replay([legacy_whole], table, block=0).claims["legacy_whole"] == set()
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "either")
+    assert score_mod.replay([legacy_whole], table, block=0).claims["legacy_whole"] == {0}
+
+    # Its own first-difference range claims it under 'first'.
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "first")
+    legacy_first = _basis_artefact("legacy_first", _FIRST_L1, share_basis=None)
+    assert score_mod.replay([legacy_first], table, block=0).claims["legacy_first"] == {0}
+
+
+def test_replay_unstamped_state_reads_unsuffixed_columns_without_first(monkeypatch) -> None:
+    """A table from before the span-aware read keeps its shares in the unsuffixed columns."""
+    from custom_components.powerguesser.engine.learning import score as score_mod
+
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "first")
+    table = {
+        k: v for k, v in _phase_basis_table().items() if not k.endswith("_first")
+    }
+    legacy_whole = _basis_artefact("legacy_whole", _WHOLE_L1, share_basis=None)
+    assert score_mod.replay([legacy_whole], table, block=0).claims["legacy_whole"] == {0}
+
+
+def test_replay_phase_bounds_are_inclusive_for_both_bases(monkeypatch) -> None:
+    """DET-06 edge: a share equal to a range bound is inside, live and in score.replay."""
+    from custom_components.powerguesser.engine.learning import score as score_mod
+
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "first")
+    table = _phase_basis_table()
+
+    for bounds in ((0.6, 0.6), (0.0, 0.6), (0.6, 1.0)):
+        st = _basis_artefact("at", {"l1": bounds}, share_basis="whole")
+        assert score_mod.replay([st], table, block=0).claims["at"] == {0}, bounds
+    outside = _basis_artefact("out", {"l1": (0.6001, 1.0)}, share_basis="whole")
+    assert score_mod.replay([outside], table, block=0).claims["out"] == set()
+
+    first_at = _basis_artefact("first_at", {"l1": (1.0, 1.0)}, share_basis=None)
+    assert score_mod.replay([first_at], table, block=0).claims["first_at"] == {0}
+
+
+def test_gate_proposal_judges_each_version_on_its_own_basis(monkeypatch) -> None:
+    """T-26-31: the D-17 gate never judges a legacy version on corrected (whole-step) shares."""
+    from custom_components.powerguesser.engine.learning import score as score_mod
+
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "first")
+    table = _phase_basis_table(block=1)
+
+    # Legacy active claims the row on its first-difference range while the
+    # stamped proposal (whole-step columns) cannot claim it: the gate must fail.
+    active = _basis_artefact("sig", _FIRST_L1, share_basis=None)
+    proposed = _basis_artefact("sig", _FIRST_L1, share_basis="whole")
+    gate = score_mod.gate_proposal(proposed, active, table, residual_wh=500.0)
+    assert gate["active_S"] > 0.0
+    assert gate["proposed_S"] == 0.0
+    assert gate["passed"] is False
+
+    # Stamped active and legacy proposed each claim on their own basis: equality passes.
+    active_stamped = _basis_artefact("sig", _WHOLE_L1, share_basis="whole")
+    proposed_legacy = _basis_artefact("sig", _FIRST_L1, share_basis=None)
+    gate_eq = score_mod.gate_proposal(
+        proposed_legacy, active_stamped, table, residual_wh=500.0
+    )
+    assert gate_eq["active_S"] > 0.0
+    assert gate_eq["proposed_S"] == gate_eq["active_S"]
+    assert gate_eq["passed"] is True
+
+
+def test_staggered_third_phase_is_learned_stamped_and_scored_on_its_basis(
+    monkeypatch,
+) -> None:
+    """Done (plan 26-05): 5 staggered-third-phase runs learn a stamped, widened range,
+    scored on whole-step columns; an unstamped state under 'first' is refused."""
+    import numpy as np
+
+    from custom_components.powerguesser.engine.learning import compile as compile_mod
+    from custom_components.powerguesser.engine.learning import score as score_mod
+    from custom_components.powerguesser.engine.learning.worker import build_episode_table
+
+    n = 140
+    r = np.full(n, 250.0, dtype=np.float64)
+    l1 = np.full(n, 100.0, dtype=np.float64)
+    l2 = np.zeros(n, dtype=np.float64)
+    l3 = np.full(n, 50.0, dtype=np.float64)
+    for k in range(5):
+        b = k * 25
+        # Merged rise at b+10 (+900, +1100): L3 starts one reading after L1.
+        r[b + 11] = 1150.0
+        r[b + 12 : b + 20] = 2250.0
+        l1[b + 11 : b + 21] = 2100.0
+        l3[b + 12 : b + 21] = 1050.0
+    phases = {"l1": l1, "l2": l2, "l3": l3}
+
+    table, _rle, _threshold = build_episode_table(
+        r, phases, 0, 30_000, [0, 86_400_000], 0, ["step"]
+    )
+    assert len(table["start_i"]) == 5
+    assert table["rise_span"].tolist() == [2, 2, 2, 2, 2]
+    assert table["l1_share"] == pytest.approx([2.0 / 3.0] * 5, abs=1e-9)
+    assert table["l3_share"] == pytest.approx([1.0 / 3.0] * 5, abs=1e-9)
+    assert table["l1_share_first"] == pytest.approx([1.0] * 5, abs=1e-9)
+
+    state = compile_mod.fit_state_boxes(
+        table, np.arange(5, dtype=np.int64), 120.0, name="on"
+    )
+    assert state.share_basis == "whole"
+    assert state.phase_share is not None
+    assert state.phase_share["l1"][0] <= 2.0 / 3.0 <= state.phase_share["l1"][1]
+    assert state.phase_share["l3"][0] <= 1.0 / 3.0 <= state.phase_share["l3"][1]
+
+    # A state learned from those 5 runs is stamped: it claims the rows on the
+    # whole-step columns; the same range unstamped is refused under 'first'.
+    table["block"] = np.zeros(5, dtype=np.int32)
+    learned = _basis_artefact("learned", state.phase_share, share_basis=state.share_basis)
+    assert score_mod.replay([learned], table, block=0).claims["learned"] == set(range(5))
+
+    monkeypatch.setattr(score_mod, "LEGACY_PHASE_READ", "first")
+    legacy = _basis_artefact("legacy", state.phase_share, share_basis=None)
+    assert score_mod.replay([legacy], table, block=0).claims["legacy"] == set()

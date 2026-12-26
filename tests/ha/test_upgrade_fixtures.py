@@ -34,7 +34,7 @@ from homeassistant.helpers import restore_state as rs
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
-from custom_components.powerguesser import panel_api
+from custom_components.powerguesser import panel_api, review_actions
 from custom_components.powerguesser.capture import _iso_to_ms
 from custom_components.powerguesser.const import (
     BACKFILL_STORE_KEY,
@@ -56,12 +56,25 @@ from tests.conftest import async_set_power
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "upgrade"
 
-# The eight stored shapes: the four older releases, 0.4.0 (the first tag with the
+# The nine stored shapes: the four older releases, 0.4.0 (the first tag with the
 # device-proposal surface, research Pattern 7), 0.5.0 (the first tag with the
 # occurrence-dismissal Store), 0.6.1 (the first fixture to record non-default
-# entry options and a share consent, Phase 21 D-17) and 0.7.0 (the release the
-# 0.8.0 beta upgrades from, which repeats 0.6.1's shapes; Phase 22 SET-07).
-TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1", "0.4.0", "0.5.0", "0.6.1", "0.7.0"]
+# entry options and a share consent, Phase 21 D-17), 0.7.0 (the release the
+# 0.8.0 beta upgrades from, which repeats 0.6.1's shapes; Phase 22 SET-07) and
+# 0.8.0 (the first panel-only tree, the first fixture whose buffer carries the
+# L1/L2/L3 phase channels and whose confirmed device stores a phase_share range
+# learned with 0.8.0's first-difference read; Phase 26 DET-07).
+TAGS = [
+    "0.2.0",
+    "0.2.2",
+    "0.2.3",
+    "0.3.1",
+    "0.4.0",
+    "0.5.0",
+    "0.6.1",
+    "0.7.0",
+    "0.8.0",
+]
 # The four older folders, produced by one generator file.
 OLDER_TAGS = ["0.2.0", "0.2.2", "0.2.3", "0.3.1"]
 
@@ -75,6 +88,7 @@ COMMITS = {
     "0.5.0": "4dbb67c6511c3dfbca5e9e2a43b6054112ebe1ba",
     "0.6.1": "6fd64135fba7933cb1a7ec16878e12697a20bf42",
     "0.7.0": "7a5600672b5c39b8e9c24d4d855a8df939a7a07f",
+    "0.8.0": "91266c994e50722719e665303540c04e1f1e37da",
 }
 
 # The SHA-256 the four older fixtures recorded for the generator that produced
@@ -92,17 +106,29 @@ _FIXTURE_GENERATOR_SHA256 = (
 # (7c) was added, so it records a third; 0.6.1 was produced after the guarded
 # consent/options step (7d) was added, so it records a fourth; 0.7.0 needed no
 # new guard, so the generator ran unchanged and 0.7.0 records 0.6.1's hash
-# again (four distinct hashes across the eight folders).
+# again; 0.8.0 is the first panel-only tree, so the generator grew the
+# panel-only branch (review backends, phase channels, phase-gated Kettle) and
+# 0.8.0 records a fifth distinct hash across the nine folders.
 _FIXTURE_GENERATOR_SHA256_BY_TAG = {
     **{tag: _FIXTURE_GENERATOR_SHA256 for tag in OLDER_TAGS},
     "0.4.0": "7bde57f14fda545a405a7ac9d828c02af80b415f1ff7c496bc62143e0f21edd2",
     "0.5.0": "95b99ddefa19a9fb5a897e464d953ab8c4c1afcf84ba894d8e91716b0d94812c",
     "0.6.1": "c2c3f5221f4ca175bf6767b09b7c5f9cfb1fdbfdbfe28afd837c0181b9236bbb",
     "0.7.0": "c2c3f5221f4ca175bf6767b09b7c5f9cfb1fdbfdbfe28afd837c0181b9236bbb",
+    "0.8.0": "66cca6dc75e7a559d2851856b4256dd5c17b5f4ba2fea6de30de645f47a816cd",
 }
 
 # Tags whose released code writes evidence (0.2.0 has none).
-EVIDENCE_TAGS = ("0.2.2", "0.2.3", "0.3.1", "0.4.0", "0.5.0", "0.6.1", "0.7.0")
+EVIDENCE_TAGS = (
+    "0.2.2",
+    "0.2.3",
+    "0.3.1",
+    "0.4.0",
+    "0.5.0",
+    "0.6.1",
+    "0.7.0",
+    "0.8.0",
+)
 
 # Recorded key paths this tree adds to a store, per tag (D-10 additive keys).
 # The captures store, the two capture keys of the learning store and the
@@ -140,6 +166,10 @@ ADDED_KEYS: dict[str, set[tuple[str, ...]]] = {
     # is this tree's code, so nothing is added on the way in); the device paths
     # are the same three as 0.5.0.
     "0.7.0": set(),
+    # 0.8.0 writes every store this tree keeps, including the share_upload
+    # Store, the phase mapping options and the L1/L2/L3 phase channels in the
+    # buffer (Phase 26 DET-07); the device paths are the same three as 0.5.0.
+    "0.8.0": set(),
 }
 
 GRID_S = 30
@@ -322,6 +352,22 @@ SWEEP_FIELDS = (
 )
 
 
+def _expected_state_additions(tag: str) -> set[tuple[str, ...]]:
+    """Plan 26-13 (DET-11): the detector state now persists ``base_window``
+    (the rolling household-base window) as an additive key.
+    Plan 26.1-02 (D-14): it also persists ``overlap_resolved_by_device``.
+    A recorded fixture that lacks one of them expects exactly that new key."""
+    store = _load(tag, "stores.json").get("powerguesser.device_state")
+    if not store:
+        return set()
+    detector = store.get("data", {}).get("detector") or {}
+    return {
+        ("powerguesser.device_state", "data", "detector", key)
+        for key in ("base_window", "overlap_resolved_by_device")
+        if key not in detector
+    }
+
+
 def _keyed_by(
     records: list[dict[str, Any]], key: str
 ) -> dict[str, dict[str, Any]]:
@@ -390,7 +436,9 @@ def _compare(tag: str, expected: dict[str, Any], actual: dict[str, Any]) -> None
     assert not real_diffs, "recorded keys changed:\n" + "\n".join(
         f"  {'.'.join(p)}: recorded={e!r} now={a!r}" for p, e, a in real_diffs
     )
-    expected_extras = sorted(ADDED_KEYS[tag] | _expected_device_additions(tag))
+    expected_extras = sorted(
+        ADDED_KEYS[tag] | _expected_device_additions(tag) | _expected_state_additions(tag)
+    )
     assert real_extras == expected_extras, (
         "unexpected added keys:\n" + "\n".join("  " + ".".join(p) for p in real_extras)
     )
@@ -503,19 +551,39 @@ async def test_old_data_loads_unchanged(
 
 
 # --------------------------------------------------------------------------
-# the eight shapes are the eight the research names, and each one is the shape
+# the nine shapes are the nine the research names, and each one is the shape
 # its own tag wrote (so a fixture from the wrong code cannot pass)
 # --------------------------------------------------------------------------
 
 
-def test_fixture_folders_are_the_eight_shapes() -> None:
-    """The committed folders are exactly the eight stored shapes."""
+def _buffer_channels(tag: str) -> list[tuple[str, str, str]]:
+    """The (entity_id, role, kind) rows the fixture buffer recorded."""
+    import sqlite3
+    import tempfile
+
+    with gzip.open(FIXTURE_ROOT / tag / "buffer.sqlite.gz", "rb") as src:
+        data = src.read()
+    with tempfile.NamedTemporaryFile(suffix=".sqlite") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        conn = sqlite3.connect(tmp.name)
+        try:
+            return [
+                (str(row[0]), str(row[1]), str(row[2]))
+                for row in conn.execute("select entity_id, role, kind from channels")
+            ]
+        finally:
+            conn.close()
+
+
+def test_fixture_folders_are_the_nine_shapes() -> None:
+    """The committed folders are exactly the nine stored shapes."""
     folders = sorted(
         p.name
         for p in FIXTURE_ROOT.iterdir()
         if p.is_dir() and p.name != "__pycache__"
     )
-    assert len(folders) == 8
+    assert len(folders) == 9
     assert folders == sorted(TAGS)
 
 
@@ -524,10 +592,11 @@ def test_fixtures_share_one_generator() -> None:
     them); 0.4.0 records its own, because the current generator added the
     pending-proposal step that produced it; 0.5.0 records a third, because the
     generator then gained the guarded dismissal step; 0.6.1 records a fourth,
-    because the generator then gained the guarded consent/options step; and
-    0.7.0 records 0.6.1's hash again, because its tree needed no new guard and
-    generate_fixture.py ran unchanged. Four distinct hashes, not five: only a
-    generator that had to grow a guard for 0.7.0's tree adds a fifth."""
+    because the generator then gained the guarded consent/options step; 0.7.0
+    records 0.6.1's hash again, because its tree needed no new guard and
+    generate_fixture.py ran unchanged; and 0.8.0 records a fifth, because it is
+    the first panel-only tree and the generator grew the panel-only branch for
+    it. Five distinct hashes across the nine folders."""
     older = {_load(tag, "meta.json")["generator_sha256"] for tag in OLDER_TAGS}
     assert older == {_FIXTURE_GENERATOR_SHA256}
     zero_four = _load("0.4.0", "meta.json")["generator_sha256"]
@@ -538,9 +607,18 @@ def test_fixtures_share_one_generator() -> None:
     assert zero_six_one == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.6.1"]
     zero_seven = _load("0.7.0", "meta.json")["generator_sha256"]
     assert zero_seven == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.7.0"]
+    zero_eight = _load("0.8.0", "meta.json")["generator_sha256"]
+    assert zero_eight == _FIXTURE_GENERATOR_SHA256_BY_TAG["0.8.0"]
     assert len(
-        {_FIXTURE_GENERATOR_SHA256, zero_four, zero_five, zero_six_one, zero_seven}
-    ) == (4 if zero_seven == zero_six_one else 5)
+        {
+            _FIXTURE_GENERATOR_SHA256,
+            zero_four,
+            zero_five,
+            zero_six_one,
+            zero_seven,
+            zero_eight,
+        }
+    ) == 5
 
 
 def _assert_share_shapes(
@@ -622,6 +700,31 @@ def test_fixture_shapes_are_what_the_tag_wrote() -> None:
             # shape 0.6.1 writes (v2 evidence), never the v1 evidence the else
             # branch below asserts.
             _assert_share_shapes(tag, candidates, stores)
+        elif tag == "0.8.0":
+            # Plan 26-01 DET-07: 0.8.0 is the first panel-only tree and writes
+            # every shape 0.7.0 writes, plus the L1/L2/L3 phase channels in the
+            # buffer and a phase_share range on the confirmed device's state.
+            _assert_share_shapes(tag, candidates, stores)
+            channel_kinds = {
+                (entity_id, role, kind)
+                for entity_id, role, kind in _buffer_channels(tag)
+            }
+            for entity_id, role in (
+                ("sensor.l1_power", "l1"),
+                ("sensor.l2_power", "l2"),
+                ("sensor.l3_power", "l3"),
+            ):
+                assert (entity_id, role, "phase") in channel_kinds, (tag, entity_id)
+            device_records = stores["powerguesser.devices"]["data"]["devices"]
+            states = [
+                state
+                for rec in device_records.values()
+                for state in rec["versions"][0]["artefact"]["states"]
+            ]
+            assert states, tag
+            assert any(
+                isinstance(state.get("phase_share"), dict) for state in states
+            ), tag
         else:
             assert all(c["evidence"]["v"] == 1 for c in candidates), tag
             assert CAPTURES_STORE_KEY in stores, tag
@@ -960,6 +1063,204 @@ async def test_050_pending_proposal_and_dismissal_survive(
     assert rec["active_v"] == active_before + 1
 
 
+# --------------------------------------------------------------------------
+# (4b) the 0.8.0 phase-gated legacy device survives the load unchanged
+# (Plan 26-01, DET-07, D-14). Plans 26-04 and 26-14 extend this anchor: the
+# legacy first-difference read, then the offered corrected-range update.
+# --------------------------------------------------------------------------
+
+
+async def test_080_phase_gated_device_survives(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """0.8.0's phase-gated Kettle loads unchanged and compiles into the detector.
+
+    After the upgrade the Kettle keeps its name, active_v, every version and its
+    active artefact byte-for-byte (as stored JSON), both energy totals equal
+    the stored values, the active state keeps its 0.8.0 ``phase_share`` range
+    with no ``share_basis`` stamp, the device is not ``model_error`` and the
+    detector holds a compiled model for it; the pending proposal is still
+    pending and unchanged.
+    """
+    tag = "0.8.0"
+    meta = _load(tag, "meta.json")
+    uuid = meta["device_uuid"]
+    recorded_store = _load(tag, "stores.json")
+    recorded_rec = recorded_store["powerguesser.devices"]["data"]["devices"][uuid]
+    recorded_state = recorded_store["powerguesser.device_state"]["data"]
+    recorded_proposal = recorded_rec["pending_proposal"]
+    assert recorded_proposal is not None
+
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    devices = entry.runtime_data.devices
+    rec = devices.record(uuid)
+    assert rec is not None
+    assert rec["status"] == "confirmed"
+
+    # Test 1: name, active_v, every version and the active artefact unchanged;
+    # both energy totals equal the stored values.
+    assert rec["name"] == recorded_rec["name"] == "Kettle"
+    assert rec["active_v"] == recorded_rec["active_v"]
+    assert rec["versions"] == recorded_rec["versions"]
+    active_index = int(rec["active_v"]) - 1
+    active = rec["versions"][active_index]["artefact"]
+    assert active == recorded_rec["versions"][active_index]["artefact"]
+    assert devices.energy_wh(uuid) == pytest.approx(
+        recorded_state["energy_wh"][uuid], abs=1e-9
+    )
+    detector_state = devices._detector.state()
+    assert detector_state["energy_wh"][uuid] == pytest.approx(
+        recorded_state["detector"]["energy_wh"][uuid], abs=1e-9
+    )
+
+    # Test 2: the state carries 0.8.0's phase range and no basis stamp; the
+    # device is not model_error and the detector holds a compiled model.
+    states = active["states"]
+    assert states
+    assert all("share_basis" not in state for state in states)
+    assert states[0]["phase_share"] == {
+        "l1": [0.9, 1.0],
+        "l2": [0.0, 0.05],
+        "l3": [0.0, 0.05],
+    }
+    assert devices.unavailable_reason(uuid) != "model_error"
+    detector = devices._detector
+    assert uuid in detector._models
+    compiled = detector._models[uuid]
+    assert compiled.states[0].phase_share == (
+        ("l1", 0.9, 1.0),
+        ("l2", 0.0, 0.05),
+        ("l3", 0.0, 0.05),
+    )
+    # Plan 26-04 (D-01): every 0.8.0 state is unstamped, so it keeps the
+    # 0.8.0 first-difference read (whole_step False) after the upgrade.
+    assert all(state.whole_step is False for state in compiled.states)
+
+    # Test 3: the pending learning proposal (generator step 7b) is unchanged.
+    assert rec["pending_proposal"] == recorded_proposal
+
+
+async def test_080_phase_gated_device_offers_corrected_ranges(
+    hass: HomeAssistant,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    freezer: Any,
+    inprocess_worker: None,
+    tmp_path: Path,
+) -> None:
+    """Plan 26-14 (DET-07, success criterion 2): after the 0.8.0 upgrade the
+    device is unchanged until Accept; once the fixture's own pending proposal
+    is discarded, the next run's range_refit stage offers the corrected phase
+    ranges as a pending phase_range proposal, and Accept appends the stamped
+    version with name, entity ids and energy totals unchanged."""
+    tag = "0.8.0"
+    meta = _load(tag, "meta.json")
+    uuid = meta["device_uuid"]
+    recorded_store = _load(tag, "stores.json")
+    recorded_rec = recorded_store["powerguesser.devices"]["data"]["devices"][uuid]
+    recorded_state = recorded_store["powerguesser.device_state"]["data"]
+    recorded_proposal = recorded_rec["pending_proposal"]
+    recorded_entities = _load(tag, "entities.json")
+
+    entry = await _setup_fixture(
+        hass, hass_storage, energy_manager, std_prefs, freezer, tag
+    )
+    hub = entry.runtime_data
+    devices = hub.devices
+    registry = er.async_get(hass)
+
+    def _entity_ids() -> list[str]:
+        return sorted(
+            row["entity_id"]
+            for row in recorded_entities
+            if registry.async_get(row["entity_id"]) is not None
+        )
+
+    entity_ids_before = _entity_ids()
+    assert entity_ids_before
+
+    # (1) After load: name, active_v, versions, both energy totals and the
+    # entity ids equal the stored values; the legacy read is kept.
+    rec = devices.record(uuid)
+    assert rec["name"] == recorded_rec["name"] == "Kettle"
+    assert rec["active_v"] == recorded_rec["active_v"] == 1
+    assert rec["versions"] == recorded_rec["versions"]
+    assert devices.energy_wh(uuid) == pytest.approx(
+        recorded_state["energy_wh"][uuid], abs=1e-9
+    )
+    assert devices._detector.state()["energy_wh"][uuid] == pytest.approx(
+        recorded_state["detector"]["energy_wh"][uuid], abs=1e-9
+    )
+    assert all("share_basis" not in state for state in rec["versions"][0]["artefact"]["states"])
+    assert devices.unavailable_reason(uuid) != "model_error"
+    assert _entity_ids() == entity_ids_before
+
+    # (2) The fixture's own pending learning proposal blocks the offer.
+    sup = hub.learning
+    assert rec["pending_proposal"] == recorded_proposal
+    assert sup._range_refit_devices() == []
+
+    # (3) Discard it through the shared backend with its expect token.
+    await review_actions.async_discard_proposal(
+        hub, uuid, expect=recorded_proposal["proposed_at"]
+    )
+    await hass.async_block_till_done()
+    assert devices.record(uuid)["pending_proposal"] is None
+
+    # (4) The next learning run's commit tail stores a phase_range proposal and
+    # nothing about the device changes before Accept.
+    created = "2026-11-22T00:00:00+00:00"
+    await sup._async_range_refit_proposals(tmp_path, "run-014", created, False)
+    await hass.async_block_till_done()
+    rec = devices.record(uuid)
+    proposal = rec["pending_proposal"]
+    assert proposal is not None
+    assert proposal["source"] == "phase_range"
+    assert proposal["trained_at"] == created
+    assert rec["active_v"] == 1
+    assert rec["versions"] == recorded_rec["versions"]
+    assert devices.energy_wh(uuid) == pytest.approx(
+        recorded_state["energy_wh"][uuid], abs=1e-9
+    )
+    assert _entity_ids() == entity_ids_before
+    art = proposal["artefact"]
+    assert art["provenance"]["source"] == "phase_range"
+    # The 0.8.0 fixture's 3-day buffer holds fewer than MIN_PHASE_RUNS (5)
+    # training rows for the Kettle, so the D-22 dropped-check outcome applies:
+    # the re-fitted state has phase_share None and provenance names it.
+    assert art["provenance"]["phase_check_dropped"] == ["on"]
+    assert art["states"][0]["phase_share"] is None
+    assert "share_basis" not in art["states"][0]
+
+    # (5) Accept through the shared backend with the expect token: version n+1
+    # with source phase_range, active, stamped whole; identity and totals stay.
+    new_v = await review_actions.async_accept_proposal(
+        hub, uuid, expect=proposal["proposed_at"]
+    )
+    await hass.async_block_till_done()
+    assert new_v == 2
+    rec = devices.record(uuid)
+    assert rec["active_v"] == 2
+    assert rec["versions"][1]["source"] == "phase_range"
+    assert rec["versions"][1]["artefact"]["provenance"]["source"] == "phase_range"
+    assert rec["name"] == "Kettle"
+    assert devices.energy_wh(uuid) == pytest.approx(
+        recorded_state["energy_wh"][uuid], abs=1e-9
+    )
+    assert _entity_ids() == entity_ids_before
+    assert devices.unavailable_reason(uuid) != "model_error"
+    active_states = rec["versions"][1]["artefact"]["states"]
+    assert active_states[0]["phase_share"] is None
+    assert "share_basis" not in active_states[0]
+
+
 @pytest.mark.parametrize("tag", TAGS)
 async def test_backfill_store_absent_after_upgrade(
     hass: HomeAssistant,
@@ -1048,9 +1349,9 @@ async def test_share_defaults_after_upgrade(
     ]
     assert confirmed, tag
 
-    # The two recorded tags whose generator gave a consent against non-default
+    # The recorded tags whose generator gave a consent against non-default
     # options; every older tag wrote no share_upload Store at all.
-    has_share = tag in ("0.6.1", "0.7.0")
+    has_share = tag in ("0.6.1", "0.7.0", "0.8.0")
     recorded_consent = None
     if has_share:
         recorded_consent = stores[SHARE_UPLOAD_STORE_KEY]["data"]["consent"]
@@ -1134,12 +1435,12 @@ async def test_share_defaults_after_upgrade(
 
 
 # --------------------------------------------------------------------------
-# (4c) the 0.6.1 and 0.7.0 upgrades prove every setting and every store record
-# survives, keyed by id, also after Configure was opened (Phase 21 D-17, Phase 22
-# SET-07, Phase 23 FLOW-03; REL-03 adjacency / empty / ordering)
+# (4c) the 0.6.1, 0.7.0 and 0.8.0 upgrades prove every setting and every store
+# record survives, keyed by id, also after Configure was opened (Phase 21 D-17,
+# Phase 22 SET-07, Phase 23 FLOW-03; REL-03 adjacency / empty / ordering)
 # --------------------------------------------------------------------------
 
-OPTION_TAGS = ("0.6.1", "0.7.0")
+OPTION_TAGS = ("0.6.1", "0.7.0", "0.8.0")
 
 
 @pytest.mark.parametrize("tag", OPTION_TAGS)

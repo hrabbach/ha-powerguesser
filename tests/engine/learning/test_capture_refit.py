@@ -213,20 +213,85 @@ def _device(current: SignatureArtefact, captures: list[dict], *, uuid: str = "de
     }
 
 
-def _job(run_dir: SimpleNamespace, devices: list[dict], *, capture_windows=None) -> dict:
-    return {
+def _job(
+    run_dir: SimpleNamespace,
+    devices: list[dict],
+    *,
+    capture_windows=None,
+    grid_measured: bool | None = None,
+) -> dict:
+    job = {
         "stage_dir": str(run_dir.stage_dir),
         "validated": False,
         "captures_snapshot_at": _SNAPSHOT_AT,
         "capture_windows": [] if capture_windows is None else capture_windows,
         "devices": devices,
     }
+    if grid_measured is not None:
+        job["grid_measured"] = bool(grid_measured)
+    return job
 
 
-def _run(run_dir, devices, *, capture_windows=None) -> dict:
-    out = run_stage("capture_refit", _job(run_dir, devices, capture_windows=capture_windows))
+def _run(run_dir, devices, *, capture_windows=None, grid_measured=None) -> dict:
+    out = run_stage(
+        "capture_refit",
+        _job(
+            run_dir,
+            devices,
+            capture_windows=capture_windows,
+            grid_measured=grid_measured,
+        ),
+    )
     result = json.loads(Path(out["result"]).read_text(encoding="utf-8"))
     return {"out": out, "devices": result["devices"]}
+
+
+def _grid_run_dir(
+    root: Path, grid_s: int, *, episodes: dict | None = None
+) -> SimpleNamespace:
+    """A copy of the hand-built stage dir whose digest meta names ``grid_s``."""
+    stage_dir = root / "stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(stage_dir / "episodes.npz", **(_EPISODES if episodes is None else episodes))
+    meta = {
+        "edge_threshold_w": _THRESHOLD_W,
+        "block_residual_wh": {"train": 1000.0, "val": 1000.0, "holdout": 0.0},
+        "days": {"train": [0], "val": [1], "holdout": [], "dropped": []},
+        "grid_s": int(grid_s),
+    }
+    (stage_dir / "digest_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    np.savez(
+        stage_dir / "residual.npz",
+        r=np.zeros(500, dtype=np.float64),
+        start_ms=np.array([_START_MS], dtype=np.int64),
+        step_ms=np.array([_STEP_MS], dtype=np.int64),
+        day_bounds_ms=np.array([0, 86_400_000, 172_800_000], dtype=np.int64),
+        suppress_alignment=np.array([1], dtype=np.int8),
+    )
+    return SimpleNamespace(stage_dir=stage_dir)
+
+
+def _with_grid(artefact: SignatureArtefact, grid_s: int) -> SignatureArtefact:
+    data = artefact.to_dict()
+    data["extraction"]["grid_s"] = int(grid_s)
+    return SignatureArtefact.from_dict(data)
+
+
+def _unmapped_row6_capture(capture_id: str = "cap-unmapped") -> dict:
+    """An unanchored capture carrying row 6's features (3500 W, 300 s)."""
+    return {
+        "capture_id": capture_id,
+        "rise_ms": 10**12,
+        "fall_ms": 10**12 + 1,
+        "features": {
+            "rise_w": 3500.0,
+            "fall_w": -3500.0,
+            "dur_s": 300.0,
+            "plateau_w": 3500.0,
+            "hour": 20,
+            "dow": 0,
+        },
+    }
 
 
 def _overlaps(row_start: int, row_end: int, windows, pad_ms: int) -> bool:
@@ -534,6 +599,107 @@ def test_capture_refit_worse_than_active(run_dir) -> None:
     assert entry["artefact"]["proposal_gate"]["passed"] is False
 
 
+def test_capture_refit_regrids_on_a_measured_grid_with_no_unmapped_captures(
+    tmp_path: Path,
+) -> None:
+    """DET-13: a mapped capture on a measured 10 s grid re-stamps a 30 s device."""
+    grid_dir = _grid_run_dir(tmp_path / "measured", grid_s=10)
+    stored = _with_grid(_NARROW, 30)
+
+    res = _run(
+        grid_dir,
+        [_device(stored, [_capture("cap-claimed", 0)])],
+        grid_measured=True,
+    )
+    entry = res["devices"][0]
+    assert entry["reason"] == "gated", entry
+    assert entry["artefact"] is not None
+    assert entry["artefact"]["extraction"]["grid_s"] == 10
+    assert entry["artefact"]["extraction"]["edge_threshold_w"] == _THRESHOLD_W
+    assert "regrid" not in entry["artefact"]["provenance"]
+
+
+def test_capture_refit_regrid_is_not_stamped_without_grid_measured_or_with_unmapped_captures(
+    tmp_path: Path,
+) -> None:
+    """DET-13: absent/false grid_measured or an unmapped capture keeps the stored grid."""
+    stored = _with_grid(_NARROW, 30)
+    mapped = _capture("cap-unclaimed", 6)
+
+    for label, flag in (("absent", None), ("false", False)):
+        grid_dir = _grid_run_dir(tmp_path / f"measured-{label}", grid_s=10)
+        res = _run(
+            grid_dir,
+            [_device(stored, [mapped])],
+            grid_measured=flag,
+        )
+        entry = res["devices"][0]
+        assert entry["reason"] == "gated", entry
+        assert entry["artefact"]["extraction"]["grid_s"] == 30
+        assert "regrid" not in entry["artefact"]["provenance"]
+
+    grid_dir = _grid_run_dir(tmp_path / "measured-unmapped", grid_s=10)
+    res = _run(
+        grid_dir,
+        [_device(stored, [_unmapped_row6_capture()])],
+        grid_measured=True,
+    )
+    entry = res["devices"][0]
+    assert entry["n_unmapped"] == 1
+    assert entry["reason"] == "gated", entry
+    assert entry["artefact"]["extraction"]["grid_s"] == 30
+    assert "regrid" not in entry["artefact"]["provenance"]
+
+
+def test_capture_refit_regrid_guard_keeps_the_old_grid_below_three_rows(
+    tmp_path: Path,
+) -> None:
+    """DET-13 guard: a state with too few rows keeps the old stamp and says kept_old_grid."""
+    varied = _table(
+        [
+            _row(10, 0, rise=1950.0, fall=-1950.0, plateau=1950.0),
+            _row(20, 0, rise=2000.0, fall=-2000.0, plateau=2000.0),
+            _row(30, 0, rise=2050.0, fall=-2050.0, plateau=2050.0),
+            _row(40, 0, rise=2000.0, fall=-2000.0, plateau=2000.0, dur=170.0),
+            _row(100, 1),
+            _row(110, 1),
+            _row(200, 0, rise=3500.0, fall=-3500.0, dur=300.0, plateau=3500.0, hour=20),
+            _row(300, 1, kind=1, dur=9000.0, hour=12),
+            _row(400, 1, dur=400.0, hour=9),
+        ]
+    )
+    state = worker.fit_state_boxes(
+        varied, np.array([0, 1, 2, 3], dtype=np.int64), _THRESHOLD_W, name="on"
+    )
+    data = _NARROW.to_dict()
+    data["extraction"]["grid_s"] = 30
+    data["states"] = [
+        state.to_dict(),
+        {
+            "name": "heater",
+            "rise_w": {"lo": 7850.0, "p50": 8000.0, "hi": 8150.0},
+            "fall_w": {"lo": 7850.0, "p50": 8000.0, "hi": 8150.0},
+            "dur_s": {"lo": 60.0, "p50": 120.0, "hi": 300.0},
+            "plateau_w": {"lo": 7850.0, "p50": 8000.0, "hi": 8150.0},
+            "phase_share": None,
+        },
+    ]
+    stored = SignatureArtefact.from_dict(data)
+    grid_dir = _grid_run_dir(tmp_path / "measured-guard", grid_s=10, episodes=varied)
+
+    res = _run(
+        grid_dir,
+        [_device(stored, [_capture("cap-unclaimed", 6)])],
+        grid_measured=True,
+    )
+    entry = res["devices"][0]
+    assert entry["reason"] == "gated", entry
+    art = entry["artefact"]
+    assert art["extraction"] == stored.to_dict()["extraction"]
+    assert art["provenance"]["regrid"] == "kept_old_grid"
+    assert art["provenance"]["regrid_reason"] == "state_without_rows"
+
+
 def test_stage_registered(run_dir) -> None:
     """"capture_refit" is in STAGES; stage_outputs reports the three keys; the
     dispatcher runs the stage."""
@@ -550,3 +716,138 @@ def test_stage_registered(run_dir) -> None:
     res = _run(run_dir, [])
     assert res["out"]["n_devices"] == 0
     assert (run_dir.stage_dir / "capture_refit.json").is_file()
+
+
+# --- D-27: capture shares are routed by their stored basis -------------------
+
+
+def _with_shares(capture: dict, *, l1: float, l2: float, l3: float, basis: str | None = None) -> dict:
+    features = {
+        **capture["features"],
+        "l1_share": l1,
+        "l2_share": l2,
+        "l3_share": l3,
+    }
+    if basis is not None:
+        features["share_basis"] = basis
+    capture["features"] = features
+    return capture
+
+
+def _share_row(start_i: int, block: int, l1: float, l2: float, l3: float) -> dict:
+    return {
+        **_row(start_i, block),
+        "l1_share": l1,
+        "l2_share": l2,
+        "l3_share": l3,
+    }
+
+
+def test_fit_only_table_routes_capture_shares_by_share_basis() -> None:
+    """D-27: only a stamped capture fills the whole-step columns; old ones fill _first."""
+    episodes = _table([_row(10, 0)])
+    old = _with_shares(_capture("cap-old", None), l1=1.0, l2=0.0, l3=0.0)
+    whole = _with_shares(
+        _capture("cap-whole", None), l1=0.2, l2=0.3, l3=0.5, basis="whole"
+    )
+    n_base = len(episodes["start_i"])
+
+    table = worker._fit_only_table(episodes, [old, whole])
+
+    # Old capture: whole-step columns stay NaN, its shares go to the _first columns.
+    for key in ("l1_share", "l2_share", "l3_share"):
+        assert np.isnan(table[key][n_base]), key
+    assert float(table["l1_share_first"][n_base]) == 1.0
+    assert float(table["l2_share_first"][n_base]) == 0.0
+    assert float(table["l3_share_first"][n_base]) == 0.0
+    # Whole-basis capture: whole-step columns carry the shares, _first stays NaN.
+    assert float(table["l1_share"][n_base + 1]) == 0.2
+    assert float(table["l2_share"][n_base + 1]) == 0.3
+    assert float(table["l3_share"][n_base + 1]) == 0.5
+    for key in ("l1_share_first", "l2_share_first", "l3_share_first"):
+        assert np.isnan(table[key][n_base + 1]), key
+
+
+def test_mixed_refit_fits_the_phase_range_from_whole_step_rows_only() -> None:
+    """D-27: an old capture row in a mixed table never enters the whole-step fit."""
+    whole_rows = [_share_row(10 + i * 10, 0, 0.5, 0.3, 0.2) for i in range(5)]
+    episodes = _table(whole_rows)
+    old = _with_shares(_capture("cap-old", None), l1=1.0, l2=0.0, l3=0.0)
+
+    fit_table = worker._fit_only_table(episodes, [old])
+    state = worker.fit_state_boxes(
+        fit_table, np.arange(6, dtype=np.int64), _THRESHOLD_W, name="on"
+    )
+
+    # The five whole-step rows (0.5, 0.3, 0.2), each widened by the 0.02 margin.
+    assert state.phase_share == {
+        "l1": (0.48, 0.52),
+        "l2": (0.28, 0.32),
+        "l3": (0.18, 0.22),
+    }
+    assert state.share_basis == "whole"
+
+
+def test_mixed_table_below_five_whole_rows_never_borrows_old_captures() -> None:
+    """D-27: old first-difference captures never fill whole-step rows to reach MIN_PHASE_RUNS."""
+    episodes = _table([_share_row(10, 0, 0.5, 0.3, 0.2), _share_row(20, 0, 0.5, 0.3, 0.2)])
+    old_captures = [
+        _with_shares(_capture(f"cap-old-{i}", None), l1=1.0, l2=0.0, l3=0.0)
+        for i in range(5)
+    ]
+
+    fit_table = worker._fit_only_table(episodes, old_captures)
+
+    assert int(np.isfinite(fit_table["l1_share"]).sum()) == 2
+    assert int(np.isfinite(fit_table["l1_share_first"]).sum()) == 5
+    state = worker.fit_state_boxes(
+        fit_table, np.arange(7, dtype=np.int64), _THRESHOLD_W, name="on"
+    )
+    assert state.phase_share is None
+    assert state.share_basis is None
+
+
+def test_one_failing_device_does_not_stop_capture_refit(
+    run_dir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A device that raises yields an error entry for that device only (WR-10), first
+    or last; the entry names the exception's type, never its message."""
+    broken = _device(_wide_current(), [_capture("cap-6", 6)], uuid="dev-bad")
+    good = _device(_NARROW, [_capture("cap-6", 6)])
+    alone = _run(run_dir, [good])["devices"][0]
+    assert alone["reason"] == "gated", alone
+    assert _run(run_dir, [])["devices"] == []
+
+    real = worker._refit_from_rows
+
+    def _raises_for_the_broken_one(current, *args, **kwargs):
+        if current.signature_id == "sig-wide":
+            raise KeyError("value that must not reach the result")
+        return real(current, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "_refit_from_rows", _raises_for_the_broken_one)
+
+    for order in ([broken, good], [good, broken]):
+        res = _run(run_dir, order)
+
+        assert res["out"]["n_devices"] == 2
+        by_uuid = {entry["device_uuid"]: entry for entry in res["devices"]}
+        assert [entry["device_uuid"] for entry in res["devices"]] == [
+            device["device_uuid"] for device in order
+        ]
+        assert by_uuid["dev-bad"] == {
+            "device_uuid": "dev-bad",
+            "signature_id": "sig-wide",
+            "reason": "error",
+            "error": "KeyError",
+            "passed": False,
+            "proposed_S": None,
+            "active_S": None,
+            "basis": None,
+            "artefact": None,
+            "capture_ids": [],
+            "n_unmapped": 0,
+        }
+        assert by_uuid["dev-1"] == alone
+        written = Path(res["out"]["result"]).read_text(encoding="utf-8")
+        assert "must not reach" not in written

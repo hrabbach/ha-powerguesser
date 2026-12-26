@@ -26,6 +26,8 @@ No data protection officer has been appointed.
 - the local hour of day (0 to 23) at which each run started, and how the runs of a device spread over the 24 hours and the 7 weekdays;
 - when per-phase power is configured, the electrical phase each load mostly sits on.
 
+The file format itself is unchanged. From 0.9.0, however, the phase share of a learned state is read over the whole switch-on step instead of its first reading, so phase shares in files uploaded before and after 0.9.0 are read differently.
+
 The file contains no names, no entity IDs, no location, no time zone, no dates, and none of your solar, grid or battery series.
 
 **The time pattern makes the file easier to link to a household.** The local hour of day and the spread of runs over the 24 hours and the 7 weekdays show when a household uses its devices. The file has no dates, no weekday per run and no time zone, but the pattern itself can still be recognised. The Share tab says so next to the file contents.

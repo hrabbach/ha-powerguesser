@@ -569,3 +569,111 @@ def test_holdout_drift_same_window_rerun_does_not_advance() -> None:
     assert result["drift"] is True
     assert result["reason"] == "validation_error_rising"
     assert result["since"] == "2026-11-24"
+
+
+def test_holdout_drift_residual_rule_skips_other_rules_and_mixed_history_loads() -> None:
+    """D-07: mixed tagged/untagged history loads and only the same residual rule is compared.
+
+    Untagged entries count as the old learning rule "grid"; an entry tagged
+    with another rule is never compared with them (nor counted as best).
+    """
+    from custom_components.powerguesser.engine.validation.drift import (
+        clean_holdout_key_history,
+        evaluate_holdout_drift,
+    )
+
+    mixed = [
+        {"shadow_run_id": "s1", "holdout_end": "2026-11-10", "energy_error_pct": 8.0},
+        {
+            "shadow_run_id": "s1",
+            "holdout_end": "2026-11-17",
+            "energy_error_pct": 9.0,
+            "residual_rule": "grid",
+        },
+        {
+            "shadow_run_id": "s1",
+            "holdout_end": "2026-11-24",
+            "energy_error_pct": 40.0,
+            "residual_rule": "emit",
+        },
+    ]
+    loaded = clean_holdout_key_history(mixed)
+    assert len(loaded) == 3
+    assert "residual_rule" not in loaded[0]
+    assert loaded[1]["residual_rule"] == "grid"
+    assert loaded[2]["residual_rule"] == "emit"
+
+    # Under grid the untagged old entry counts as grid; the emit entry is skipped.
+    grid = evaluate_holdout_drift(loaded, None, "s1", residual_rule="grid")
+    assert grid["best_error_pct"] == 8.0
+    assert grid["last_end"] == "2026-11-17"
+    assert grid["residual_rule"] == "grid"
+    assert grid["drift"] is False
+
+    # Under emit only the emit entry exists; no error from another rule is compared.
+    emit = evaluate_holdout_drift(loaded, None, "s1", residual_rule="emit")
+    assert emit["best_error_pct"] is None
+    assert emit["last_end"] == "2026-11-24"
+    assert emit["residual_rule"] == "emit"
+
+
+def test_holdout_drift_residual_rule_change_resets_last_end_and_hysteresis() -> None:
+    """D-07: a prev_state of another residual rule starts fresh, like a new shadow set."""
+    from custom_components.powerguesser.engine.validation.drift import (
+        evaluate_holdout_drift,
+    )
+
+    history = [
+        {
+            "shadow_run_id": "s1",
+            "holdout_end": "2026-11-10",
+            "energy_error_pct": 8.0,
+            "residual_rule": "grid",
+        },
+        {
+            "shadow_run_id": "s1",
+            "holdout_end": "2026-11-17",
+            "energy_error_pct": 9.0,
+            "residual_rule": "grid",
+        },
+        {
+            "shadow_run_id": "s1",
+            "holdout_end": "2026-11-24",
+            "energy_error_pct": 8.0,
+            "residual_rule": "emit",
+        },
+    ]
+    prev_grid = {
+        "shadow_run_id": "s1",
+        "residual_rule": "grid",
+        "drift": True,
+        "reason": "validation_error_rising",
+        "since": "2026-11-17",
+        "last_end": "2026-11-17",
+        "hysteresis": {"active": True, "over_count": 2},
+    }
+
+    # Same rule: the prev_state carries (the newest grid window was already seen).
+    same = evaluate_holdout_drift(history, prev_grid, "s1", residual_rule="grid")
+    assert same["drift"] is True
+    assert same["last_end"] == "2026-11-17"
+    assert same["hysteresis"].active is True
+    assert same["residual_rule"] == "grid"
+
+    # Changed rule: last_end and the hysteresis reset; only the emit entry counts.
+    changed = evaluate_holdout_drift(history, prev_grid, "s1", residual_rule="emit")
+    assert changed["residual_rule"] == "emit"
+    assert changed["drift"] is False
+    assert changed["reason"] is None
+    assert changed["since"] is None
+    assert changed["last_end"] == "2026-11-24"
+    assert changed["hysteresis"].active is False
+    assert changed["hysteresis"].over_count == 0
+    assert changed["best_error_pct"] is None
+    assert _state_roundtrip(changed)["residual_rule"] == "emit"
+
+    # A stored state without residual_rule counts as the old learning rule "grid".
+    legacy_prev = dict(prev_grid)
+    legacy_prev.pop("residual_rule")
+    assert evaluate_holdout_drift(history, legacy_prev, "s1", residual_rule="grid")["drift"] is True
+    assert evaluate_holdout_drift(history, legacy_prev, "s1", residual_rule="emit")["drift"] is False

@@ -9,7 +9,9 @@ split. Every case is hand-computed; nothing here reads a file.
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -27,6 +29,7 @@ from custom_components.powerguesser.engine.validation.events import (
     KnownRun,
     MIN_RUNS_FOR_RATE,
     OUTAGE_SAMPLES,
+    detections_from_steps,
     exact_interval,
     group_runs,
     limit_state,
@@ -207,9 +210,136 @@ def test_detections_carry_their_closing_kind() -> None:
         UNVERIFIED: 1,
         FORCED: 1,
         OPEN: 1,
+        "settled": 0,
     }
     assert result.devices[0].energy_wh == 100.0
     assert result.devices[0].splits == 0
+
+
+# --- settled runs (26.1 D-16) -----------------------------------------------
+
+
+def _ts(i: int) -> float:
+    return (T0 + i * STEP_MS) / 1000.0
+
+
+def _step(
+    i: int,
+    *,
+    on: tuple[str, ...] = (),
+    energy: dict[str, float] | None = None,
+    settled: tuple = (),
+    edge_i: int | None = None,
+) -> SimpleNamespace:
+    """A step record with only what the detections are built from."""
+    return SimpleNamespace(
+        grid_ts=_ts(i),
+        result=SimpleNamespace(
+            on=frozenset(on),
+            energy_wh_delta=dict(energy or {}),
+            settled=tuple(settled),
+        ),
+        closed=(),
+        on_edge_ts={} if edge_i is None else {key: _ts(edge_i) for key in on},
+    )
+
+
+def _settled(key: str, start_i: int, energy_wh: float) -> SimpleNamespace:
+    return SimpleNamespace(key=key, start_ts=_ts(start_i), energy_wh=energy_wh)
+
+
+def test_settled_run_of_a_step_result_becomes_one_detection() -> None:
+    """D-16: start is the pre-edge time, switch-on and end are the step's time."""
+    from custom_components.powerguesser.engine.detect.online import (
+        SettledRun,
+        StepResult,
+    )
+
+    result = StepResult(
+        grid_ts=_ts(20),
+        device_w={"a": 0.0},
+        on=frozenset(),
+        unknown=frozenset(),
+        match_score={},
+        energy_wh_delta={"a": 142.5},
+        unattributed_edges={"a": 0},
+        unverified_episodes={"a": 0},
+        unattributed_total=0,
+        forced_off=0,
+        estimated_w=0.0,
+        settled=(SettledRun(key="a", start_ts=_ts(1), energy_wh=142.5),),
+    )
+    step = SimpleNamespace(grid_ts=_ts(20), result=result, closed=(), on_edge_ts={})
+
+    assert detections_from_steps([step]) == {
+        "a": (
+            Detection(
+                device="a",
+                start_ms=T0 + STEP_MS,
+                on_ms=T0 + 20 * STEP_MS,
+                end_ms=T0 + 20 * STEP_MS,
+                energy_wh=142.5,
+                closed="settled",
+            ),
+        )
+    }
+
+
+def test_settled_energy_is_not_counted_again_in_a_running_detection() -> None:
+    """D-16: the winner switches on again in the same step; energy counts once."""
+    steps = [
+        _step(
+            20,
+            on=("a",),
+            energy={"a": 142.5 + 7.5},
+            settled=(_settled("a", 1, 142.5),),
+            edge_i=19,
+        ),
+        _step(21, on=("a",), energy={"a": 7.5}),
+        _step(22, energy={"a": 0.0}),
+    ]
+
+    found = sorted(detections_from_steps(steps)["a"], key=lambda item: item.start_ms)
+
+    assert [item.closed for item in found] == ["settled", FORCED]
+    assert [item.energy_wh for item in found] == [142.5, 15.0]
+
+
+def test_settled_detections_count_like_every_other_detection() -> None:
+    """D-16: a hit, false on an off day, not judged outside every period."""
+    steps = [
+        _step(13, settled=(_settled("d", 10, 10.0),), energy={"d": 10.0}),
+        _step(103, settled=(_settled("d", 100, 20.0),), energy={"d": 20.0}),
+        _step(203, settled=(_settled("d", 200, 30.0),), energy={"d": 30.0}),
+    ]
+    detections = detections_from_steps(steps)["d"]
+
+    def _score(items):
+        return score(
+            runs_by_device={"d": [_run(10, 3)]},
+            detections_by_device={"d": items},
+            padding=STEP_MS,
+            periods=[_period(90, 20, kind="off")],
+        )
+
+    settled = _score(detections)
+    plain = _score([replace(item, closed=VERIFIED) for item in detections])
+
+    assert settled.devices[0].by_close == {
+        VERIFIED: 0,
+        UNVERIFIED: 0,
+        FORCED: 0,
+        OPEN: 0,
+        "settled": 3,
+    }
+    assert settled.devices[0].hits == 1
+    assert settled.devices[0].energy_wh == 60.0
+    assert settled.false_alarm.known_period_detections == 1
+    assert settled.false_alarm.false_detections == 1
+    assert settled.false_alarm.false_energy_wh == 20.0
+    assert settled.pooled == plain.pooled
+    assert settled.false_alarm == plain.false_alarm
+    assert settled.off_days == plain.off_days
 
 
 # --- share ------------------------------------------------------------------

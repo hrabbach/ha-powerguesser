@@ -11,8 +11,13 @@ interval and runs (D-21).
 The notes of the run live in a sibling directory ``<data-dir>-notes``, so the
 data directory stays untouched:
 
-* ``settings.json``: ``score_from`` (an ISO time with an offset) and
-  ``exclude`` (device name to reason, for confirmed devices never scored);
+* ``settings.json``: ``score_from`` (an ISO time with an offset),
+  ``exclude`` (device name to reason, for confirmed devices never scored) and
+  ``unverified_runs`` (device name to reason, for confirmed devices whose
+  listed runs only repeat the tool's own detections: their confirmed lines
+  with source ``detection`` and their ``complete`` periods are left out; off
+  periods, captures and lines of any other source stay, and the report and
+  the totals name what was left out);
 * ``known-runs.csv``: ``status,device,start,end,group,source`` — status
   ``draft`` or ``confirmed``, group empty or ``overlap``;
 * ``known-periods.csv``: ``device,start,end,kind`` — kind ``off`` or
@@ -37,6 +42,47 @@ Windows Python here does not have; the rules above keep it right either way.
 
 Note to the agent working on this file: the report is built from the plain
 data ``engine.validation.events.score`` returns, never by parsing printed text.
+
+A ``settled`` detection (26.1 D-16) is a held run the detector decided at its
+switch-off. It can be a hit, lie on an off day or be not judged like every
+detection, it has no latency figure, and ``compare`` shows the settled counts
+of both sides for a device when at least one of them is not 0.
+
+``score --legacy-read first|either`` (D-02) picks the reading for unstamped
+legacy phase-gated states (the 0.8.0 first-difference read by default, or
+either reading), is passed to every detector the replay builds and is
+recorded as ``variant.legacy_phase_read``.
+
+``score --publish-rule now|q1`` (DET-15, 26.2 D-03) says when the mirror
+publishes a settled gross set (``engine/settle.py``). The default is the live
+rule, ``LIVE_PUBLISH_RULE``. Every chain the tool builds gets it, the spread
+passes included, and it is recorded as ``variant.publish_rule``. The learning
+residual does not use it. "q1" also reads the metered plugs as of the sample's
+time stamp (26.2 D-16); the recorded row ``det15-q1`` was made before that and
+read them at the publish.
+
+``score --relearn`` (D-24) adds a ``re-learned`` row: each active switched
+device is re-fitted offline from the copy with the code under test, through
+``engine.learning.worker.refit_device_ranges`` (no LLM, no gate), and replayed
+through the same ``LiveChain`` as the live row. Program devices and devices
+whose re-fit cannot be made keep their stored version in that row. Unlike the
+corrected-range stage of plan 26-14, the re-learned row demotes no dismissed
+runs and applies no gate (D-24: no gates). DET-13 (D-31): when the replay grid
+was measured (stored medians exist) the re-fit is given that grid through the
+shared ``_refit_from_rows`` rule, so a device stored on another grid is
+re-fitted onto it and counted in ``relearn.regridded``; without medians no grid
+is passed and ``relearn.grid_assumed`` is true.
+
+``score --corrected`` (DET-07, plan 26-15) adds a ``corrected`` row: each active
+switched device with a legacy phase-gated state is offered to the stage's own
+``engine.learning.worker.range_refit_device`` on the range_refit stage's split
+table and D-17 gate, so the row shows what an accepted update would detect. A
+gated artefact replaces that device's active version in this row only; every
+other device keeps its stored version and is named under ``corrected.kept``
+with the reason. It follows ``--relearn``'s grid rule through the same helper:
+the replay grid is passed only when stored medians give a measured interval
+(``corrected.grid_assumed`` is true otherwise), and a re-gridded device is
+counted in ``corrected.regridded``.
 """
 
 from __future__ import annotations
@@ -48,10 +94,12 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -73,12 +121,29 @@ from engine.intervals import (  # noqa: E402
     effective_interval,
     gate,
 )
+from engine.learning.artefact import (  # noqa: E402
+    SignatureArtefact,
+    _grid_s as _artefact_grid_s,
+)
 from engine.learning.episodes import (  # noqa: E402
     detect_edges,
     pair_switched,
     suppress_alignment_artefacts,
 )
 from engine.learning.series import load_residual  # noqa: E402
+from engine.learning.split import (  # noqa: E402
+    block_of,
+    calendar_holdout_start,
+    data_days,
+    split_days,
+)
+from engine.learning.worker import (  # noqa: E402
+    build_episode_table,
+    range_refit_device,
+    refit_device_ranges,
+    residual_energy_wh,
+    validate as validate_stage,
+)
 from engine.model import (  # noqa: E402
     GrossChannel,
     MeteredDevice,
@@ -87,7 +152,15 @@ from engine.model import (  # noqa: E402
     Transform,
 )
 from engine.reader import load_gross_layout, load_phase_sign, open_readonly  # noqa: E402
+from engine.residual import METERED_HOLD_MS, _plug_lookup_ms  # noqa: E402
+from engine.settle import (  # noqa: E402
+    LIVE_PUBLISH_RULE,
+    METER_ROLES,
+    PUBLISH_RULES,
+)
 from engine.validation import events  # noqa: E402
+from engine.validation.constants import SHADOW_SCHEMA_VERSION  # noqa: E402
+from engine.validation.drift import LEGACY_RESIDUAL_RULE  # noqa: E402
 from engine.validation.livechain import (  # noqa: E402
     LiveChain,
     ModelSet,
@@ -106,11 +179,15 @@ DEVICES_STORE = f"{_STORE_PREFIX}.devices"
 CAPTURES_STORE = f"{_STORE_PREFIX}.captures"
 REVIEW_STORE = f"{_STORE_PREFIX}.review"
 PROFILE_STORE = f"{_STORE_PREFIX}.profile"
+SHADOW_STORE = f"{_STORE_PREFIX}.shadow"
+VALIDATION_STORE = f"{_STORE_PREFIX}.validation"
 STORE_KEYS: tuple[str, ...] = (
     DEVICES_STORE,
     CAPTURES_STORE,
     REVIEW_STORE,
     PROFILE_STORE,
+    SHADOW_STORE,
+    VALIDATION_STORE,
 )
 
 SETTINGS_FILE = "settings.json"
@@ -134,6 +211,17 @@ UNCLAIMED_RISE_FRACTION = 0.5
 
 DEVICES_STORE_KEY = "devices"
 REPORTS_DIR = "reports"
+
+# D-24 / D-03: the plug/meter timing candidates as the CLI names them. The
+# live rule and the learning rule per candidate (current = today's pair).
+PLUG_RULE_LIVE = {"current": "emit", "r1": "emit", "r2": "emit", "r3": "hold"}
+PLUG_RULE_LEARNING = {"current": "grid", "r1": "emit", "r2": "emit", "r3": "hold"}
+PLUG_RULE_CHOICES = ("current", "r1", "r2", "r3")
+
+# D-03: R2 (per-plug learned delay) is applied only to plugs whose F8 estimate
+# passes these bars: consistency at least 0.5 and plateau width at most 12 s.
+R2_MIN_CONSISTENCY = 0.5
+R2_MAX_WIDTH_S = 12.0
 
 # The target-resolution hop limit (review_store.py:32).
 _TARGET_MAX_HOPS = 10
@@ -274,6 +362,18 @@ def _stored_profiles(work: Path) -> dict[str, Mapping]:
     }
 
 
+def _stored_effective_s(work: Path) -> int | None:
+    """The effective interval in use that the profile store holds, or None.
+
+    Read as ``PowerGuesserHub.async_start`` reads it (26.2 D-13): only a finite
+    number of at least 1; a store written before 0.9.0 has none.
+    """
+    value = _read_store(work, PROFILE_STORE).get("effective_s")
+    if type(value) in (int, float) and 1 <= value < math.inf:
+        return round(value)
+    return None
+
+
 # --- capture to device resolution (a copy of review_store's) ----------------
 
 
@@ -380,47 +480,69 @@ def _csv_rows(path: Path, header: Sequence[str]) -> Iterator[tuple[int, list[str
         yield number, [cell.strip() for cell in cells]
 
 
-def read_settings(notes: Path, names: Mapping[str, str]) -> tuple[int | None, dict[str, str]]:
-    """``(score_from_ms, exclude)`` of the notes directory (D-14, D-28)."""
+def _settings_payload(notes: Path) -> Mapping[str, Any]:
+    """The object of ``settings.json``; a missing file reads as an empty one."""
     path = notes / SETTINGS_FILE
     if not path.is_file():
-        return None, {}
+        return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ReplayError(f"{SETTINGS_FILE} is not readable JSON: {exc}") from exc
     if not isinstance(payload, Mapping):
         raise ReplayError(f"{SETTINGS_FILE} does not hold an object")
+    return payload
 
+
+def _reason_table(
+    payload: Mapping[str, Any], key: str, names: Mapping[str, str]
+) -> dict[str, str]:
+    """A ``settings.json`` object of confirmed device names to reasons."""
+    out: dict[str, str] = {}
+    table = payload.get(key)
+    if table is None:
+        return out
+    if not isinstance(table, Mapping):
+        raise ReplayError(f"{SETTINGS_FILE}: {key} must be an object")
+    for name, reason in table.items():
+        label = str(name)
+        text = "" if reason is None else str(reason).strip()
+        if not text:
+            raise ReplayError(
+                f"{SETTINGS_FILE}: the {key} entry {label!r} has no reason"
+            )
+        if label not in names:
+            raise ReplayError(f"{SETTINGS_FILE}: {label!r} is not a confirmed device")
+        out[label] = text
+    return out
+
+
+def read_settings(notes: Path, names: Mapping[str, str]) -> tuple[int | None, dict[str, str]]:
+    """``(score_from_ms, exclude)`` of the notes directory (D-14, D-28)."""
+    payload = _settings_payload(notes)
     score_from: int | None = None
     raw = payload.get("score_from")
     if raw is not None:
         score_from, _offset = parse_iso(str(raw), SETTINGS_FILE)
+    return score_from, _reason_table(payload, "exclude", names)
 
-    excludes: dict[str, str] = {}
-    table = payload.get("exclude")
-    if table is not None:
-        if not isinstance(table, Mapping):
-            raise ReplayError(f"{SETTINGS_FILE}: exclude must be an object")
-        for name, reason in table.items():
-            label = str(name)
-            text = "" if reason is None else str(reason).strip()
-            if not text:
-                raise ReplayError(
-                    f"{SETTINGS_FILE}: the exclude entry {label!r} has no reason"
-                )
-            if label not in names:
-                raise ReplayError(
-                    f"{SETTINGS_FILE}: {label!r} is not a confirmed device"
-                )
-            excludes[label] = text
-    return score_from, excludes
+
+def read_unverified_runs(notes: Path, names: Mapping[str, str]) -> dict[str, str]:
+    """``unverified_runs``: devices whose self-made listed runs are not evidence."""
+    return _reason_table(_settings_payload(notes), "unverified_runs", names)
 
 
 def read_known_runs(
-    notes: Path, names: Mapping[str, str]
+    notes: Path,
+    names: Mapping[str, str],
+    unverified: Mapping[str, str] | None = None,
+    left_out: dict[str, int] | None = None,
 ) -> list[events.KnownRun]:
-    """The confirmed lines of ``known-runs.csv`` (D-01); drafts are never scored."""
+    """The confirmed lines of ``known-runs.csv`` (D-01); drafts are never scored.
+
+    For a device named in ``unverified`` a line with source ``detection`` is
+    left out and counted per device name in ``left_out``.
+    """
     path = notes / KNOWN_RUNS_FILE
     out: list[events.KnownRun] = []
     for number, cells in _csv_rows(path, KNOWN_RUNS_HEADER):
@@ -446,6 +568,10 @@ def read_known_runs(
         if end_ms <= start_ms:
             raise ReplayError(f"{where}: the end is not after the start")
         if status != "confirmed":
+            continue
+        if source == "detection" and device in (unverified or {}):
+            if left_out is not None:
+                left_out[device] = left_out.get(device, 0) + 1
             continue
         out.append(
             events.KnownRun(
@@ -692,6 +818,7 @@ class _Inputs:
         self.decisions = _decisions(work)
         self.medians = _stored_medians(work)
         self.profile_entries = _stored_profiles(work)
+        self.effective_s = _stored_effective_s(work)
         self.names = _confirmed_names(self.devices)
         self.labels = {
             uuid: str(record.get("name") or uuid)
@@ -700,8 +827,34 @@ class _Inputs:
         }
         notes = notes_directory(data_dir)
         self.score_from, self.excludes = read_settings(notes, self.names)
-        self.owner_runs = read_known_runs(notes, self.names)
-        self.periods = read_known_periods(notes, self.names)
+        unverified = read_unverified_runs(notes, self.names)
+        left_out: dict[str, int] = {}
+        self.owner_runs = read_known_runs(notes, self.names, unverified, left_out)
+        periods = read_known_periods(notes, self.names)
+        # A complete period says "every run of this time is listed": it can
+        # judge nothing when the listed runs are the tool's own.
+        dropped = {
+            name: [
+                period
+                for period in periods
+                if period.kind == events.COMPLETE
+                and period.device == name_device(self.names, name)
+            ]
+            for name in unverified
+        }
+        self.periods = [
+            period
+            for period in periods
+            if not any(period in items for items in dropped.values())
+        ]
+        self.unverified_runs = {
+            name: {
+                "reason": reason,
+                "runs": left_out.get(name, 0),
+                "complete_periods": len(dropped[name]),
+            }
+            for name, reason in unverified.items()
+        }
         self.capture_runs = _capture_runs(self.captures, self.devices, self.decisions)
         self._check_runs_against_off_periods()
         self.first_sample_ms = int(_query(conn, "SELECT MIN(ts) FROM samples")[0][0])
@@ -737,26 +890,43 @@ def _stored_mode(entry: object) -> Mode:
     return Mode.ON_CHANGE
 
 
+def _stored_p90(entry: object) -> float | None:
+    """The p90 a profile entry restores to (``IntervalProfiler.restore``)."""
+    value = entry.get("p90_s") if isinstance(entry, Mapping) else None
+    if type(value) in (int, float) and 0 < value < math.inf:
+        return float(value)
+    return None
+
+
 def _gross_median(inputs: _Inputs) -> float | None:
     """The live effective interval (``effective_interval``) over the stored profiles.
 
-    Each gross median counts with the mode it restores to, so an on-change source
-    slower than 45 s is held as it is live (D-23 as amended on 2026-12-21). None
-    when no gross entity has a stored median (the assumed 30 s).
+    Each gross median counts with the mode and p90 it restores to, the grid or home
+    meter is named as the hub names it, and the stored interval in use is kept over
+    a small shift (D-23 as amended by 26.2 D-13). None when no gross entity has a
+    stored median (the assumed 30 s).
     """
     profiles = [
         SourceProfile(
             entity_id=eid,
             mode=_stored_mode(inputs.profile_entries.get(eid)),
             median_s=inputs.medians[eid],
-            p90_s=None,
+            p90_s=_stored_p90(inputs.profile_entries.get(eid)),
             delta_count=0,
             restored=True,
         )
         for eid in inputs.model.gross_entity_ids
         if eid in inputs.medians
     ]
-    effective, assumed = effective_interval(profiles)
+    meter_ids = {
+        eid
+        for channel in inputs.model.gross_channels
+        if channel.role in METER_ROLES
+        for eid in channel.entity_ids
+    }
+    effective, assumed = effective_interval(
+        profiles, meter_ids=meter_ids, current_s=inputs.effective_s
+    )
     return None if assumed else effective
 
 
@@ -850,15 +1020,23 @@ def _row_iter(
     entity_of: Mapping[int, str],
     metered_ids: frozenset[str],
     plug_shift_s: float,
+    plug_shift_by_eid: Mapping[str, float] | None = None,
 ):
     """The buffered rows in order; a plug shift moves only the metered rows.
 
     With no shift the rows stream straight from the cursor (memory-lean); with
     a shift they are materialised and re-sorted, because a shifted plug can move
-    ahead of the row that followed it.
+    ahead of the row that followed it. ``plug_shift_by_eid`` adds a per-plug
+    shift (R2's per-plug learned delay, negative of the reported lag) to the
+    uniform ``plug_shift_s`` (the spread passes) for the named metered plugs.
     """
     shift_ms = int(round(float(plug_shift_s) * 1000.0))
-    if shift_ms == 0:
+    per_ms = {
+        str(eid): int(round(float(value) * 1000.0))
+        for eid, value in (plug_shift_by_eid or {}).items()
+        if int(round(float(value) * 1000.0)) != 0
+    }
+    if shift_ms == 0 and not per_ms:
         for ts, ch, w in conn.execute("SELECT ts, ch, w FROM samples ORDER BY ts, ch"):
             eid = entity_of.get(int(ch))
             if eid is None:
@@ -870,7 +1048,10 @@ def _row_iter(
         eid = entity_of.get(int(ch))
         if eid is None:
             continue
-        t = int(ts) + (shift_ms if eid in metered_ids else 0)
+        delta = 0
+        if eid in metered_ids:
+            delta = shift_ms + per_ms.get(eid, 0)
+        t = int(ts) + delta
         shifted.append((t, int(ch), eid, None if w is None else float(w)))
     shifted.sort(key=lambda row: (row[0], row[1]))
     for t, _ch, eid, w in shifted:
@@ -885,6 +1066,10 @@ def _chain(
     grid_s: int,
     suppress: bool,
     plug_shift_s: float = 0.0,
+    legacy_phase_read: str = "first",
+    plug_rule: str = "emit",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+    publish_rule: str = LIVE_PUBLISH_RULE,
 ) -> LiveChain:
     entity_of = {
         int(row[0]): str(row[1])
@@ -898,6 +1083,9 @@ def _chain(
         phase_invert=inputs.phase_sign < 0,
         grid_s=grid_s,
         suppress_alignment=suppress,
+        legacy_phase_read=legacy_phase_read,
+        plug_rule=plug_rule,
+        publish_rule=publish_rule,
     )
     # hub.py:451-464: the rebuild restores each profiler from the profile store
     # (the median, the p90 and the mode; a median below 0.5 s is dropped, and a
@@ -916,6 +1104,7 @@ def _chain(
             entity_of,
             frozenset(inputs.model.metered_entity_ids),
             plug_shift_s,
+            plug_shift_by_eid,
         ),
     )
     return chain
@@ -928,6 +1117,10 @@ def _replay(
     policy: str,
     plug_shift_s: float = 0.0,
     progress: bool = False,
+    legacy_phase_read: str = "first",
+    plug_rule: str = "emit",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+    publish_rule: str = LIVE_PUBLISH_RULE,
 ) -> tuple[ModelSet, LiveChain, int, bool]:
     """One full replay pass: the active set, the chain, the grid and suppression."""
     grid_s = _grid_s(inputs)
@@ -952,6 +1145,10 @@ def _replay(
         grid_s=grid_s,
         suppress=suppress,
         plug_shift_s=plug_shift_s,
+        legacy_phase_read=legacy_phase_read,
+        plug_rule=plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+        publish_rule=publish_rule,
     )
     return active, chain, grid_s, suppress
 
@@ -974,6 +1171,8 @@ def _evaluate(
     grid_s: int,
     suppress: bool,
     policy: str,
+    *,
+    unknown_entries: Mapping[str, Mapping[str, int]] | None = None,
 ) -> _Result:
     """Turn one replayed chain into the scored figures (shared by both rows)."""
     scored_from = int(inputs.score_from)
@@ -1081,6 +1280,10 @@ def _evaluate(
         periods=periods,
         runs=runs,
         detections=detections,
+        unknown_entries={
+            str(key): {str(reason): int(count) for reason, count in counts.items()}
+            for key, counts in (unknown_entries or {}).items()
+        },
     )
 
 
@@ -1092,12 +1295,32 @@ def _score_copy(
     policy: str = "active",
     plug_shift_s: float = 0.0,
     progress: bool = False,
+    legacy_phase_read: str = "first",
+    plug_rule: str = "emit",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+    publish_rule: str = LIVE_PUBLISH_RULE,
 ) -> _Result:
     inputs = _Inputs(work, conn, data_dir)
     active, chain, grid_s, suppress = _replay(
-        inputs, conn, policy=policy, plug_shift_s=plug_shift_s, progress=progress
+        inputs,
+        conn,
+        policy=policy,
+        plug_shift_s=plug_shift_s,
+        progress=progress,
+        legacy_phase_read=legacy_phase_read,
+        plug_rule=plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+        publish_rule=publish_rule,
     )
-    return _evaluate(inputs, active, chain.steps, grid_s, suppress, policy)
+    return _evaluate(
+        inputs,
+        active,
+        chain.steps,
+        grid_s,
+        suppress,
+        policy,
+        unknown_entries=chain.detector.unknown_entries,
+    )
 
 
 def _clip_period(period: events.KnownPeriod, start_ms: int) -> events.KnownPeriod:
@@ -1289,7 +1512,11 @@ def _device_figures(result: _Result, device: events.DeviceScore) -> dict[str, An
     known = _device_known_periods(
         device.device, device.detections, result.periods, runs, result.padding
     )
+    # D-04 / D-20: the clear-run hits in the frozen run-list order as 1 and 0
+    # only; no time, entity id or sample ever enters the totals.
+    hit_vector = "".join("1" if match.hit else "0" for match in device.matches)
     return {
+        "hit_vector": hit_vector,
         "runs": {
             "clear": device.clear_runs,
             "beside_outage": len(device.beside_outage),
@@ -1313,14 +1540,376 @@ def _device_figures(result: _Result, device: events.DeviceScore) -> dict[str, An
         "known_period_false": known["false"],
         "energy_wh": _num(device.energy_wh),
         "unknown_steps": int(device.unknown_steps),
+        "unknown_entries": {
+            str(reason): int(count)
+            for reason, count in (
+                (getattr(result, "unknown_entries", None) or {}).get(
+                    device.device, {}
+                )
+            ).items()
+        },
         "off_days": _device_off_days(device.device, result.scored.off_days),
     }
 
 
-def _row_figures(result: _Result) -> dict[str, Any]:
+# --- the D-04 / D-05 figures: residual counts, plugs and latency ------------
+
+
+def _beside_step_mask(values: np.ndarray) -> np.ndarray:
+    """Samples within one sample of a step of 1.5 kW or more (F8)."""
+    n = len(values)
+    mask = np.zeros(n, dtype=bool)
+    if n < 2:
+        return mask
+    diff = np.diff(values)
+    steps = np.flatnonzero(np.isfinite(diff) & (np.abs(diff) >= 1500.0)) + 1
+    for j in steps:
+        mask[max(0, int(j) - 2): min(n, int(j) + 2)] = True
+    return mask
+
+
+def _residual_counts(values: Sequence[float]) -> dict[str, int]:
+    """The F8 counts over one residual series (counts only, D-20).
+
+    ``below_minus_50w``: samples below -50 W; ``below_minus_50w_beside_1500w_step``:
+    such a sample within one sample of a step of 1.5 kW or more; ``short_dips`` /
+    ``short_spikes``: a 1-2 sample excursion of at least 300 W below/above both
+    neighbours, back within 1-2 samples (F8).
+    """
+    v = np.asarray(values, dtype=np.float64)
+    n = len(v)
+    finite = np.isfinite(v)
+    below = finite & (v < -50.0)
+    beside = _beside_step_mask(v)
+    short_dips = 0
+    short_spikes = 0
+    i = 1
+    while i < n - 1:
+        matched = False
+        for width in (1, 2):
+            end = i + width
+            if end >= n:
+                continue
+            seg = v[i:end]
+            if not (
+                np.isfinite(v[i - 1])
+                and np.isfinite(v[end])
+                and np.isfinite(seg).all()
+            ):
+                continue
+            pre = float(v[i - 1])
+            post = float(v[end])
+            if (seg <= pre - 300.0).all() and (seg <= post - 300.0).all():
+                short_dips += 1
+                i = end + 1
+                matched = True
+                break
+            if (seg >= pre + 300.0).all() and (seg >= post + 300.0).all():
+                short_spikes += 1
+                i = end + 1
+                matched = True
+                break
+        if not matched:
+            i += 1
     return {
-        "devices": {d.name: _device_figures(result, d) for d in result.scored.devices},
+        "below_minus_50w": int(below.sum()),
+        "below_minus_50w_beside_1500w_step": int((below & beside).sum()),
+        "short_dips": short_dips,
+        "short_spikes": short_spikes,
+    }
+
+
+def _zoh_at(rows: Sequence[tuple[int, Any]], query_ms: np.ndarray) -> np.ndarray:
+    """Zero-order hold of raw rows at arbitrary query times (ms)."""
+    out = np.full(len(query_ms), np.nan, dtype=np.float64)
+    if not rows:
+        return out
+    r_ts = np.array([int(r[0]) for r in rows], dtype=np.int64)
+    r_w = np.array(
+        [np.nan if r[1] is None else float(r[1]) for r in rows], dtype=np.float64
+    )
+    idx = np.searchsorted(r_ts, query_ms, side="right") - 1
+    valid = idx >= 0
+    out[valid] = r_w[idx[valid]]
+    return out
+
+
+def _gross_at_polls(inputs: _Inputs) -> tuple[np.ndarray, np.ndarray] | None:
+    """Gross power at the meter's own poll times (STACK.md F8 step 2)."""
+    conn = inputs.conn
+    layout = load_gross_layout(conn)
+    if not layout:
+        return None
+    rows_by_ch: dict[int, list[tuple[int, Any]]] = {}
+    for _role, _transform, chs in layout:
+        for ch in chs:
+            if int(ch) in rows_by_ch:
+                continue
+            rows_by_ch[int(ch)] = [
+                (int(ts), w)
+                for ts, w in _query(
+                    conn,
+                    "SELECT ts, w FROM samples WHERE ch = ? ORDER BY ts",
+                    (int(ch),),
+                )
+            ]
+    poll_ch = next(
+        (int(chs[0]) for role, _t, chs in layout if str(role) == "grid" and chs),
+        int(layout[0][2][0]),
+    )
+    poll_rows = rows_by_ch.get(poll_ch, [])
+    if not poll_rows:
+        return None
+    t_ms = np.array([int(ts) for ts, _w in poll_rows], dtype=np.int64)
+    total = np.zeros(len(t_ms), dtype=np.float64)
+    for role, transform, chs in layout:
+        ids = [int(c) for c in chs]
+        if transform == "direct":
+            val = _zoh_at(rows_by_ch.get(ids[0], []), t_ms)
+        elif transform == "inverted":
+            val = -_zoh_at(rows_by_ch.get(ids[0], []), t_ms)
+        elif transform == "from_minus_to":
+            if len(ids) < 2:
+                continue
+            val = _zoh_at(rows_by_ch.get(ids[0], []), t_ms) - _zoh_at(
+                rows_by_ch.get(ids[1], []), t_ms
+            )
+        else:
+            continue
+        if str(role) == "solar":
+            val = np.where(np.isnan(val), 0.0, val)
+            val = np.maximum(val, 0.0)
+        total = total + val
+    return t_ms.astype(np.float64) / 1000.0, total
+
+
+def _f8_estimate(
+    rows: Sequence[tuple[int, Any]],
+    polls: tuple[np.ndarray, np.ndarray] | None,
+) -> dict[str, Any]:
+    """The STACK.md F8 interval-consistency vote for one plug (numpy only).
+
+    Each plug step (>= 500 W) bounds the delay to the one gross poll interval
+    inside +-150 s whose gross change matches the step within 35 % and beats
+    the runner-up; the delays vote on a 1 s grid from -150 to 150 s. Returns
+    ``lag_s``, ``consistency`` (winning votes / matched steps) and ``width_s``
+    (the plateau at 90 % of the maximum).
+    """
+    out: dict[str, Any] = {"lag_s": None, "consistency": 0.0, "width_s": None}
+    if len(rows) < 2 or polls is None:
+        return out
+    poll_t, gross = polls
+    if len(poll_t) < 2:
+        return out
+    r_ts = np.array([int(r[0]) for r in rows], dtype=np.float64) / 1000.0
+    r_w = np.array(
+        [np.nan if r[1] is None else float(r[1]) for r in rows], dtype=np.float64
+    )
+    d = np.diff(r_w)
+    ev = np.flatnonzero(np.isfinite(d) & (np.abs(d) >= 500.0))
+    if ev.size == 0:
+        return out
+    d_gross = np.diff(gross)
+    t_cur = poll_t[1:]
+    t_prev = poll_t[:-1]
+    ok = np.isfinite(d_gross)
+    lows: list[float] = []
+    highs: list[float] = []
+    for k in ev:
+        step = float(d[int(k)])
+        t_plug = float(r_ts[int(k) + 1])
+        window = (t_cur >= t_plug - 150.0) & (t_cur <= t_plug + 150.0) & ok
+        cand = np.flatnonzero(window)
+        if cand.size == 0:
+            continue
+        errs = np.abs(d_gross[cand] - step)
+        best_pos = int(np.argmin(errs))
+        best_err = float(errs[best_pos])
+        if best_err > 0.35 * abs(step):
+            continue
+        if cand.size > 1:
+            runner = float(np.partition(errs, 1)[1])
+            if runner <= best_err:
+                continue
+        j = int(cand[best_pos])
+        lows.append(t_plug - float(t_cur[j]))
+        highs.append(t_plug - float(t_prev[j]))
+    n_matched = len(lows)
+    if n_matched == 0:
+        return out
+    lags = np.arange(-150, 151, dtype=np.float64)
+    lows_a = np.array(lows, dtype=np.float64)
+    highs_a = np.array(highs, dtype=np.float64)
+    votes = ((lows_a[:, None] <= lags) & (lags < highs_a[:, None])).sum(axis=0)
+    max_votes = int(votes.max())
+    if max_votes <= 0:
+        return out
+    lag = float(lags[int(np.argmax(votes))])
+    width = int(np.count_nonzero(votes >= 0.9 * max_votes))
+    return {
+        "lag_s": round(lag, 3),
+        "consistency": round(max_votes / float(n_matched), 4),
+        "width_s": width,
+    }
+
+
+def _plug_context(inputs: _Inputs) -> dict[str, Any]:
+    """Raw metered rows and each plug's F8 estimate, cached per replay input."""
+    cached = getattr(inputs, "_plug_context", None)
+    if cached is not None:
+        return cached
+    conn = inputs.conn
+    metered_ids = set(inputs.model.metered_entity_ids)
+    rows = _query(conn, "SELECT id, entity_id FROM channels WHERE kind = 'metered'")
+    channels = [(int(cid), str(eid)) for cid, eid in rows if str(eid) in metered_ids]
+    polls = _gross_at_polls(inputs) if channels else None
+    plugs: list[dict[str, Any]] = []
+    for cid, eid in sorted(channels):
+        raw = [
+            (int(ts), None if w is None else float(w))
+            for ts, w in _query(
+                conn,
+                "SELECT ts, w FROM samples WHERE ch = ? ORDER BY ts",
+                (cid,),
+            )
+        ]
+        plugs.append({"eid": str(eid), "rows": raw, "f8": _f8_estimate(raw, polls)})
+    context = {"plugs": plugs}
+    setattr(inputs, "_plug_context", context)
+    return context
+
+
+def _r2_plug_shifts(inputs: _Inputs) -> dict[str, float]:
+    """R2 (D-03): per-plug learned delay, keyed by plug entity id (seconds).
+
+    Only plugs whose F8 estimate has consistency at least 0.5 and plateau width
+    at most 12 s are shifted, and the shift is the negative of the reported lag
+    (a plug that reports its switch after the meter poll is read where the
+    meter shows the step). A zero lag needs no shift; the rest stay as read.
+    """
+    shifts: dict[str, float] = {}
+    for plug in _plug_context(inputs)["plugs"]:
+        f8 = plug.get("f8") or {}
+        lag = f8.get("lag_s")
+        width = f8.get("width_s")
+        consistency = float(f8.get("consistency") or 0.0)
+        if lag is None or width is None:
+            continue
+        if consistency < R2_MIN_CONSISTENCY or float(width) > R2_MAX_WIDTH_S:
+            continue
+        if float(lag) == 0.0:
+            continue
+        shifts[str(plug["eid"])] = -float(lag)
+    return shifts
+
+
+def _row_residual_figures(result: _Result) -> dict[str, Any]:
+    """Residual figures for one row (F8 counts, per ranked plug; counts only)."""
+    values = np.asarray(result.offline_grid_values, dtype=np.float64)
+    counts = _residual_counts(values)
+    context = _plug_context(result.inputs)
+    plugs = context["plugs"]
+    n = len(values)
+    by_plug: list[dict[str, Any]] = []
+    if plugs and n:
+        grid_ms = int(result.first_grid_ms) + np.arange(n, dtype=np.int64) * int(
+            result.step_ms
+        )
+        prev_ms = grid_ms - int(result.step_ms)
+        changes = np.zeros((len(plugs), n), dtype=np.float64)
+        for index, plug in enumerate(plugs):
+            now = _plug_lookup_ms(plug["rows"], grid_ms, METERED_HOLD_MS)
+            before = _plug_lookup_ms(plug["rows"], prev_ms, METERED_HOLD_MS)
+            now = np.where(np.isfinite(now), now, 0.0)
+            before = np.where(np.isfinite(before), before, 0.0)
+            changes[index] = np.abs(now - before)
+        below = np.flatnonzero(np.isfinite(values) & (values < -50.0))
+        beside = _beside_step_mask(values)
+        negatives = [0] * len(plugs)
+        beside_counts = [0] * len(plugs)
+        for i in below:
+            column = changes[:, int(i)]
+            if column.size == 0:
+                continue
+            index = int(np.argmax(column))
+            if float(column[index]) <= 0.0:
+                continue
+            negatives[index] += 1
+            if bool(beside[int(i)]):
+                beside_counts[index] += 1
+        order = sorted(range(len(plugs)), key=lambda index: (-negatives[index], index))
+        rank = 0
+        for index in order:
+            if negatives[index] <= 0:
+                continue
+            rank += 1
+            f8 = plugs[index]["f8"]
+            by_plug.append(
+                {
+                    "plug": f"plug {rank}",
+                    "negatives": int(negatives[index]),
+                    "negatives_beside_1500w_step": int(beside_counts[index]),
+                    "lag_s": f8["lag_s"],
+                    "consistency": f8["consistency"],
+                    "width_s": f8["width_s"],
+                }
+            )
+    return {**counts, "by_plug": by_plug}
+
+
+def _median_or_none(values: Sequence[float]) -> float | None:
+    if not values:
+        return None
+    return round(float(statistics.median(values)), 3)
+
+
+def _latency_figures(result: _Result) -> dict[str, Any]:
+    """Detection-start latency in grid steps, per device and pooled (D-04, D-35).
+
+    Measured from each run's start in the frozen run list (ground truth), never
+    from the residual: ``detection.on_ms - run.start_ms`` over the step, so a
+    hold that shifts detection shows in full.
+    """
+    step_ms = float(result.step_ms)
+    devices: dict[str, Any] = {}
+    pooled: list[float] = []
+    for device in result.scored.devices:
+        runs: list[float | None] = []
+        for match in device.matches:
+            # 26.1 D-16: a settled run is known only at its end; a latency
+            # would read as late by the run's own length.
+            if match.detection is None or match.detection.closed == events.SETTLED:
+                runs.append(None)
+                continue
+            value = round(
+                (int(match.detection.on_ms) - int(match.run.start_ms)) / step_ms, 3
+            )
+            runs.append(value)
+            pooled.append(value)
+        values = [value for value in runs if value is not None]
+        devices[device.name] = {
+            "median": _median_or_none(values),
+            "largest": max(values) if values else None,
+            "runs": runs,
+        }
+    return {
+        "devices": devices,
         "pooled": {
+            "median": _median_or_none(pooled),
+            "largest": max(pooled) if pooled else None,
+        },
+    }
+
+
+def _row_figures(result: _Result) -> dict[str, Any]:
+    devices = {d.name: _device_figures(result, d) for d in result.scored.devices}
+    pooled_vector = "".join(
+        devices[name]["hit_vector"] for name in sorted(devices)
+    )
+    return {
+        "devices": devices,
+        "pooled": {
+            "hit_vector": pooled_vector,
             "runs": {
                 "clear": result.scored.pooled.clear_runs,
             },
@@ -1334,6 +1923,8 @@ def _row_figures(result: _Result) -> dict[str, Any]:
             "false_detections": result.scored.false_alarm.false_detections,
             "known_period_detections": result.scored.false_alarm.known_period_detections,
         },
+        "residual": _row_residual_figures(result),
+        "latency_steps": _latency_figures(result),
     }
 
 
@@ -1345,6 +1936,12 @@ def _totals_payload(
     buffer_sha256: Mapping[str, str | None],
     devices_sha256: str,
     spread: Mapping[str, Any] | None,
+    relearn: _Result | None = None,
+    relearn_info: Mapping[str, Any] | None = None,
+    corrected: _Result | None = None,
+    corrected_info: Mapping[str, Any] | None = None,
+    variant: Mapping[str, Any] | None = None,
+    holdout: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     inputs = live.inputs
     versions = {
@@ -1357,10 +1954,26 @@ def _totals_payload(
     rows: dict[str, Any] = {"live": _row_figures(live)}
     if learning is not None:
         rows["learning residual"] = _row_figures(learning)
+    if relearn is not None:
+        rows["re-learned"] = _row_figures(relearn)
+    if corrected is not None:
+        rows["corrected"] = _row_figures(corrected)
     payload: dict[str, Any] = {
         "schema": 1,
         "code": dict(code),
         "versions": versions,
+        # D-15: every totals file names its variant outside ``settings``.
+        "variant": (
+            dict(variant)
+            if variant is not None
+            else {
+                "relearn": False,
+                "corrected": False,
+                "legacy_phase_read": "first",
+                "plug_rule": "current",
+                "publish_rule": LIVE_PUBLISH_RULE,
+            }
+        ),
         "buffer_sha256": dict(buffer_sha256),
         "devices_sha256": devices_sha256,
         "run_list_sha256": _run_list_sha256(live.runs),
@@ -1382,8 +1995,18 @@ def _totals_payload(
         "not_scored": {name: reason for name, _uuid, reason in live.not_scored},
         "rows": rows,
     }
+    if inputs.unverified_runs:
+        payload["unverified_runs"] = {
+            name: dict(facts) for name, facts in inputs.unverified_runs.items()
+        }
     if spread is not None:
         payload["spread"] = dict(spread)
+    if relearn_info is not None:
+        payload["relearn"] = dict(relearn_info)
+    if corrected_info is not None:
+        payload["corrected"] = dict(corrected_info)
+    if holdout is not None:
+        payload["holdout"] = dict(holdout)
     return payload
 
 
@@ -1398,6 +2021,12 @@ def _report_payload(
     buffer_sha256: Mapping[str, str | None],
     devices_sha256: str,
     spread: Mapping[str, Any] | None,
+    relearn: _Result | None = None,
+    relearn_info: Mapping[str, Any] | None = None,
+    corrected: _Result | None = None,
+    corrected_info: Mapping[str, Any] | None = None,
+    variant: Mapping[str, Any] | None = None,
+    holdout: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The full report, which may hold run times because it stays beside the data."""
     payload = _totals_payload(
@@ -1407,6 +2036,12 @@ def _report_payload(
         buffer_sha256=buffer_sha256,
         devices_sha256=devices_sha256,
         spread=spread,
+        relearn=relearn,
+        relearn_info=relearn_info,
+        corrected=corrected,
+        corrected_info=corrected_info,
+        variant=variant,
+        holdout=holdout,
     )
     payload["run_list"] = [
         {
@@ -1531,10 +2166,15 @@ def _compare_rows(
     lines: list[str] = []
     rows_earlier = earlier.get("rows") or {}
     rows_later = later.get("rows") or {}
-    labels = [label for label in ("live", "learning residual") if label in rows_earlier or label in rows_later]
+    labels = [
+        label
+        for label in ("live", "learning residual", "re-learned", "corrected")
+        if label in rows_earlier or label in rows_later
+    ]
     for label in labels:
         left = rows_earlier.get(label) or {}
         right = rows_later.get(label) or {}
+        in_both = label in rows_earlier and label in rows_later
         left_dev = left.get("devices") or {}
         right_dev = right.get("devices") or {}
         names = sorted(set(left_dev) | set(right_dev))
@@ -1553,14 +2193,176 @@ def _compare_rows(
             lines.append(
                 f"  {name}: hits clear {delta_hits:+d}, energy_wh {delta_energy:+.3f}"
             )
+            if in_both:
+                lines.append(f"  {name}: {_flips_text(a, b)}")
+            # 26.1 D-16: a file written before the kind existed reads as 0.
+            settled_a = int((a.get("detections") or {}).get("settled", 0))
+            settled_b = int((b.get("detections") or {}).get("settled", 0))
+            if settled_a or settled_b:
+                lines.append(
+                    f"  {name}: settled at the switch-off: {settled_a} -> {settled_b}"
+                )
         left_pool = left.get("pooled") or {}
         right_pool = right.get("pooled") or {}
         delta = int(right_pool.get("hits", {}).get("clear", 0)) - int(
             left_pool.get("hits", {}).get("clear", 0)
         )
         lines.append(f"  pooled: hits clear {delta:+d}")
+        if in_both:
+            lines.append(f"  pooled: {_flips_text(left_pool, right_pool)}")
+        lines.extend(_compare_residual_lines(left, right))
+        lines.extend(_compare_latency_lines(left, right))
     lines.append("run list changes")
     lines.extend(_changed_runs(earlier, later))
+    return lines
+
+
+def _flip_counts(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> tuple[int, int] | None:
+    """(hit->miss, miss->hit) flips of two hit vectors on the same run list (D-04)."""
+    a = left.get("hit_vector")
+    b = right.get("hit_vector")
+    if not isinstance(a, str) or not isinstance(b, str) or len(a) != len(b):
+        return None
+    if any(ch not in "01" for ch in a) or any(ch not in "01" for ch in b):
+        return None
+    hit_to_miss = sum(1 for x, y in zip(a, b) if x == "1" and y == "0")
+    miss_to_hit = sum(1 for x, y in zip(a, b) if x == "0" and y == "1")
+    return hit_to_miss, miss_to_hit
+
+
+def _flips_text(left: Mapping[str, Any], right: Mapping[str, Any]) -> str:
+    counts = _flip_counts(left, right)
+    if counts is None:
+        return "flips: not available"
+    return f"flips hit->miss {counts[0]}, flips miss->hit {counts[1]}"
+
+
+def _fmt_num(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return "n/a" if value is None else str(value)
+    if isinstance(value, (int, float)):
+        return f"{round(float(value), 3):g}"
+    return str(value)
+
+
+def _signed_value(value: Any) -> str:
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "n/a"
+    return f"{round(float(value), 3):+g}"
+
+
+def _signed_delta(earlier: Any, later: Any) -> str:
+    if (
+        earlier is None
+        or later is None
+        or isinstance(earlier, bool)
+        or isinstance(later, bool)
+        or not isinstance(earlier, (int, float))
+        or not isinstance(later, (int, float))
+    ):
+        return "n/a"
+    return f"{round(float(later) - float(earlier), 3):+g}"
+
+
+_RESIDUAL_COUNT_LABELS = (
+    ("below_minus_50w", "below -50 W"),
+    ("below_minus_50w_beside_1500w_step", "beside 1.5 kW step"),
+    ("short_dips", "short dips"),
+    ("short_spikes", "short spikes"),
+)
+
+
+def _compare_residual_lines(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> list[str]:
+    """Residual counts side by side and the ranked plugs of the later row (D-03, D-05)."""
+    left_res = left.get("residual")
+    right_res = right.get("residual")
+    if not isinstance(left_res, Mapping) and not isinstance(right_res, Mapping):
+        return ["  residual: not available"]
+    lres = left_res if isinstance(left_res, Mapping) else {}
+    rres = right_res if isinstance(right_res, Mapping) else {}
+    lines: list[str] = []
+    for key, label in _RESIDUAL_COUNT_LABELS:
+        lv = lres.get(key)
+        rv = rres.get(key)
+        if lv is None and rv is None:
+            lines.append(f"  residual {label}: not available")
+        elif lv is None:
+            lines.append(f"  residual {label}: - -> {rv}")
+        elif rv is None:
+            lines.append(f"  residual {label}: {lv} -> -")
+        else:
+            lines.append(f"  residual {label}: {lv} -> {rv} ({int(rv) - int(lv):+d})")
+    entries = rres.get("by_plug")
+    side = "later"
+    if not isinstance(entries, list):
+        earlier_entries = lres.get("by_plug")
+        entries = earlier_entries if isinstance(earlier_entries, list) else []
+        side = "earlier"
+    lines.append(f"  by_plug ({side}):" + ("" if entries else " none"))
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        lines.append(
+            f"    {entry.get('plug')}: negatives {entry.get('negatives')}, "
+            f"beside step {entry.get('negatives_beside_1500w_step', 0)}, "
+            f"lag_s {_fmt_num(entry.get('lag_s'))}, "
+            f"consistency {_fmt_num(entry.get('consistency'))}, "
+            f"width_s {_fmt_num(entry.get('width_s'))}"
+        )
+    return lines
+
+
+def _compare_latency_lines(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> list[str]:
+    """Detection-start latency side by side, per device and pooled (D-04, D-35)."""
+    left_lat = left.get("latency_steps")
+    right_lat = right.get("latency_steps")
+    if not isinstance(left_lat, Mapping) and not isinstance(right_lat, Mapping):
+        return ["  latency: not available"]
+    llat = left_lat if isinstance(left_lat, Mapping) else {}
+    rlat = right_lat if isinstance(right_lat, Mapping) else {}
+    lines = ["  latency (grid steps, earlier -> later):"]
+    left_dev = llat.get("devices") if isinstance(llat.get("devices"), Mapping) else {}
+    right_dev = rlat.get("devices") if isinstance(rlat.get("devices"), Mapping) else {}
+    for name in sorted(set(left_dev) | set(right_dev)):
+        a = left_dev.get(name) if isinstance(left_dev.get(name), Mapping) else {}
+        b = right_dev.get(name) if isinstance(right_dev.get(name), Mapping) else {}
+        a_runs = a.get("runs") if isinstance(a.get("runs"), list) else []
+        b_runs = b.get("runs") if isinstance(b.get("runs"), list) else []
+        deltas = [
+            float(y) - float(x)
+            for x, y in zip(a_runs, b_runs)
+            if x is not None
+            and y is not None
+            and isinstance(x, (int, float))
+            and isinstance(y, (int, float))
+            and not isinstance(x, bool)
+            and not isinstance(y, bool)
+        ]
+        largest_delta = max(deltas) if deltas else None
+        grew = sum(1 for value in deltas if value > 1.0)
+        lines.append(
+            f"    {name}: median {_fmt_num(a.get('median'))} -> "
+            f"{_fmt_num(b.get('median'))} "
+            f"({_signed_delta(a.get('median'), b.get('median'))}), "
+            f"largest single-run {_fmt_num(a.get('largest'))} -> "
+            f"{_fmt_num(b.get('largest'))} "
+            f"({_signed_delta(a.get('largest'), b.get('largest'))}), "
+            f"largest per-run delta {_signed_value(largest_delta)}, "
+            f"runs growing >1 step: {grew}"
+        )
+    a_pool = llat.get("pooled") if isinstance(llat.get("pooled"), Mapping) else {}
+    b_pool = rlat.get("pooled") if isinstance(rlat.get("pooled"), Mapping) else {}
+    lines.append(
+        f"    pooled: median {_fmt_num(a_pool.get('median'))} -> "
+        f"{_fmt_num(b_pool.get('median'))} "
+        f"({_signed_delta(a_pool.get('median'), b_pool.get('median'))})"
+    )
     return lines
 
 
@@ -1629,13 +2431,16 @@ def _residual_steps(
     suppress: bool,
     residual: Sequence[float],
     t0_s: float,
-) -> list[StepRecord]:
+    *,
+    legacy_phase_read: str = "first",
+) -> tuple[list[StepRecord], dict[str, dict[str, int]]]:
     """Step the detector over the on-read residual series (the second row, D-21)."""
     detector = OnlineDetector(
         model_set.models,
         grid_s=grid_s,
         threshold_w=model_set.threshold_w,
         suppress_alignment=bool(suppress),
+        legacy_phase_read=legacy_phase_read,
     )
     steps: list[StepRecord] = []
     open_edge: dict[str, float] = {}
@@ -1664,31 +2469,35 @@ def _residual_steps(
                 on_edge_ts=edge_ts,
             )
         )
-    return steps
+    return steps, detector.unknown_entries
 
 
-def _learning_residual(
-    inputs: _Inputs,
+def _load_learning_series(
     work: Path,
-    active: ModelSet,
+    inputs: _Inputs,
     grid_s: int,
-    suppress: bool,
-) -> _Result:
-    """The same scoring over ``load_residual``, as the labelled second row (D-21)."""
+    plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+):
+    """The learning residual series over the whole copy, on the replay grid."""
     step_ms = grid_s * 1000
     start_ms = (int(inputs.first_sample_ms) // step_ms) * step_ms
     conn = open_readonly(str(work / BUFFER_FILE))
     try:
         rows = conn.execute("SELECT MAX(ts) FROM samples").fetchone()
         last_ms = int(rows[0])
-        entity_of = {
-            int(row[0]): str(row[1]) for row in conn.execute("SELECT id, entity_id FROM channels")
-        }
         kind_of = {
-            int(row[0]): str(row[1])
-            for row in conn.execute("SELECT id, kind FROM channels")
+            int(row[0]): (str(row[1]), str(row[2]))
+            for row in conn.execute("SELECT id, kind, entity_id FROM channels")
         }
-        metered = [ch for ch, kind in kind_of.items() if kind == "metered"]
+        metered = [ch for ch, (kind, _eid) in kind_of.items() if kind == "metered"]
+        plug_shift_ms: dict[int, int] | None = None
+        if plug_shift_by_eid:
+            plug_shift_ms = {
+                ch: int(round(float(plug_shift_by_eid[eid]) * 1000.0))
+                for ch, (kind, eid) in kind_of.items()
+                if kind == "metered" and eid in plug_shift_by_eid
+            }
         phase_role = {
             int(row[0]): str(row[1])
             for row in conn.execute("SELECT id, role FROM channels WHERE kind = 'phase'")
@@ -1703,13 +2512,659 @@ def _learning_residual(
             step_ms,
             metered,
             phase_channels,
+            plug_rule=plug_rule,
+            plug_shift_ms=plug_shift_ms,
         )
     finally:
         conn.close()
+    return series, start_ms, step_ms
 
+
+def _learning_residual(
+    inputs: _Inputs,
+    work: Path,
+    active: ModelSet,
+    grid_s: int,
+    suppress: bool,
+    *,
+    legacy_phase_read: str = "first",
+    plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+) -> _Result:
+    """The same scoring over ``load_residual``, as the labelled second row (D-21)."""
+    series, start_ms, _step_ms = _load_learning_series(
+        work,
+        inputs,
+        grid_s,
+        plug_rule=plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+    )
     residual = [float(value) for value in series.residual.tolist()]
-    steps = _residual_steps(active, grid_s, suppress, residual, start_ms / 1000.0)
-    return _evaluate(inputs, active, steps, grid_s, suppress, "learning residual")
+    steps, unknown_entries = _residual_steps(
+        active,
+        grid_s,
+        suppress,
+        residual,
+        start_ms / 1000.0,
+        legacy_phase_read=legacy_phase_read,
+    )
+    return _evaluate(
+        inputs,
+        active,
+        steps,
+        grid_s,
+        suppress,
+        "learning residual",
+        unknown_entries=unknown_entries,
+    )
+
+
+def _whole_copy_table(
+    work: Path,
+    inputs: _Inputs,
+    grid_s: int,
+    suppress: bool,
+    plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """The episode table, series and day bounds of the whole copy on the replay grid."""
+    series, start_ms, step_ms = _load_learning_series(
+        work,
+        inputs,
+        grid_s,
+        plug_rule=plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+    )
+    day_ms = 86_400_000
+    first_day = (int(start_ms) // day_ms) * day_ms
+    last_ms = int(start_ms) + max(0, len(series.residual) - 1) * int(step_ms)
+    day_bounds = list(range(first_day, last_ms + 2 * day_ms, day_ms))
+    first_weekday = datetime.fromtimestamp(first_day / 1000, tz=timezone.utc).weekday()
+    enabled_event_types = ("step", "cycle_shape", "continuous") + (
+        () if suppress else ("short_event",)
+    )
+    table, _all_rle, threshold_w = build_episode_table(
+        series.residual,
+        series.phases,
+        int(start_ms),
+        int(step_ms),
+        day_bounds,
+        first_weekday,
+        enabled_event_types,
+    )
+    # The transient session-only clustering columns are not used by the fit.
+    table.pop("peak_w", None)
+    table.pop("n_segments", None)
+    return {
+        "series": series,
+        "residual": series.residual,
+        "phases": series.phases,
+        "start_ms": int(start_ms),
+        "step_ms": int(step_ms),
+        "day_bounds_ms": day_bounds,
+        "first_weekday": int(first_weekday),
+        "enabled_event_types": enabled_event_types,
+        "table": table,
+        "threshold_w": float(threshold_w),
+    }
+
+
+def _relearn_table(
+    work: Path,
+    inputs: _Inputs,
+    grid_s: int,
+    suppress: bool,
+    plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+) -> tuple[dict[str, Any], float]:
+    """The episode table of the whole copy on the replay grid, every row block 0."""
+    context = _whole_copy_table(
+        work,
+        inputs,
+        grid_s,
+        suppress,
+        plug_rule=plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+    )
+    table = context["table"]
+    table["block"] = np.zeros(len(table["start_i"]), dtype=np.int32)
+    return table, float(context["threshold_w"])
+
+
+def _measured_refit_grid(inputs: _Inputs, grid_s: int) -> tuple[int | None, bool]:
+    """The DET-13 grid rule shared by the re-learned and corrected rows.
+
+    The replay grid is passed to the refit only when stored medians give a
+    measured interval (``_gross_median`` not None); on an assumed interval no
+    grid is passed and the second value is False (plan 26-17, D-31).
+    """
+    measured = _gross_median(inputs) is not None
+    return (grid_s if measured else None), measured
+
+
+def _with_active_artefact(
+    record: Mapping[str, Any], artefact: Mapping[str, Any]
+) -> dict[str, Any]:
+    """A copy of a device record whose active version carries ``artefact``."""
+    try:
+        active_v = int(record.get("active_v") or 0)
+    except (TypeError, ValueError):
+        active_v = 0
+    versions: list[Any] = []
+    for entry in record.get("versions") or []:
+        if isinstance(entry, Mapping) and entry.get("v") == active_v:
+            updated = dict(entry)
+            updated["artefact"] = dict(artefact)
+            versions.append(updated)
+        else:
+            versions.append(entry)
+    out = dict(record)
+    out["versions"] = versions
+    return out
+
+
+def _relearn_row(
+    inputs: _Inputs,
+    work: Path,
+    conn: sqlite3.Connection,
+    grid_s: int,
+    suppress: bool,
+    *,
+    legacy_phase_read: str = "first",
+    live_plug_rule: str = "emit",
+    learning_plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+    publish_rule: str = LIVE_PUBLISH_RULE,
+) -> tuple[_Result, dict[str, Any]]:
+    """Re-fit each active switched device offline and replay it (D-24).
+
+    One episode table serves every device. A device whose re-fit produces no
+    artefact keeps its stored version (program devices always do) and is named
+    under ``relearn.kept`` with the reason. No gate and no dismissed-row demotion
+    run here (D-24: no gates); the corrected-range stage of plan 26-14 does both.
+    """
+    table, threshold_w = _relearn_table(
+        work,
+        inputs,
+        grid_s,
+        suppress,
+        plug_rule=learning_plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+    )
+    devices: dict[str, Any] = dict(inputs.devices)
+    stats: dict[str, dict[str, int]] = {}
+    kept: dict[str, str] = {}
+    # DET-13 (D-31): pass the replay grid to the shared re-grid rule only when
+    # the replay grid was measured (stored medians exist), never an assumed 30 s.
+    relearn_grid, measured_grid = _measured_refit_grid(inputs, grid_s)
+    regridded = 0
+    for uuid, record in sorted(inputs.devices.items()):
+        if record.get("status") != "confirmed":
+            continue
+        name = str(record.get("name") or uuid)
+        raw = active_artefact(record)
+        current: SignatureArtefact | None = None
+        if raw is not None:
+            try:
+                current = SignatureArtefact.from_dict(raw)
+            except (KeyError, TypeError, ValueError, IndexError):
+                current = None
+        if current is None:
+            kept[name] = "not_switched" if raw is not None else "no_artefact"
+            continue
+        new_art, info = refit_device_ranges(
+            current,
+            table,
+            threshold_w,
+            provenance={"source": "relearn"},
+            grid_s=relearn_grid,
+        )
+        stats[name] = {
+            "n_union": int(info.get("n_union", 0)),
+            "states_refitted": int(info.get("states_refitted", 0)),
+            "phase_check_dropped": len(info.get("phase_check_dropped") or []),
+        }
+        if new_art is None:
+            kept[name] = str(info.get("reason") or "kept")
+            continue
+        if (
+            relearn_grid is not None
+            and _artefact_grid_s({"extraction": current.extraction}) != grid_s
+            and _artefact_grid_s({"extraction": new_art.extraction}) == grid_s
+        ):
+            regridded += 1
+        devices[uuid] = _with_active_artefact(record, new_art.to_dict())
+    models = compile_model_set(devices, grid_s)
+    if not models.models:
+        raise ReplayError(
+            f"no confirmed device of this copy can be modelled on the {grid_s} s grid"
+        )
+    chain = _chain(
+        inputs,
+        conn,
+        schedule=[(None, models)],
+        grid_s=grid_s,
+        suppress=suppress,
+        legacy_phase_read=legacy_phase_read,
+        plug_rule=live_plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+        publish_rule=publish_rule,
+    )
+    result = _evaluate(
+        inputs,
+        models,
+        chain.steps,
+        grid_s,
+        suppress,
+        "re-learned",
+        unknown_entries=chain.detector.unknown_entries,
+    )
+    info_out = {
+        "kept": kept,
+        "devices": stats,
+        "grid_assumed": not measured_grid,
+        "regridded": regridded,
+    }
+    return result, info_out
+
+
+def _corrected_table(
+    work: Path,
+    inputs: _Inputs,
+    grid_s: int,
+    suppress: bool,
+    plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """The range_refit stage's split table over the whole copy (plan 26-15).
+
+    Builds the same whole-copy episode table as the re-learned row, then splits
+    the data days the way the ``range_refit`` stage does for a learning run
+    (``holdout_calendar_days`` 0: the last 30 % of the data days validate the
+    gate), marks the blocks and computes the block residual energies. None when
+    fewer than two data days can be split, the stage's ``insufficient_data``
+    exit.
+    """
+    context = _whole_copy_table(
+        work,
+        inputs,
+        grid_s,
+        suppress,
+        plug_rule=plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+    )
+    residual = context["residual"]
+    table = context["table"]
+    step_ms = context["step_ms"]
+    start_ms = context["start_ms"]
+    day_bounds = context["day_bounds_ms"]
+    total_days = len(day_bounds) - 1
+    holdout_from_day = calendar_holdout_start(total_days, 0)
+    valid_days = data_days(residual, start_ms, step_ms, day_bounds)
+    n_dropped = total_days - len(valid_days)
+    try:
+        split = split_days(
+            valid_days,
+            train_fraction=0.7,
+            holdout_from_day=holdout_from_day,
+            n_dropped=n_dropped,
+        )
+    except ValueError:
+        return None
+    table["block"] = block_of(start_ms + table["start_i"] * step_ms, day_bounds, split)
+    return {
+        **context,
+        "split": split,
+        "block_residual": {
+            "train": residual_energy_wh(
+                residual, start_ms, step_ms, day_bounds, split.train
+            ),
+            "val": residual_energy_wh(
+                residual, start_ms, step_ms, day_bounds, split.val
+            ),
+        },
+    }
+
+
+def _corrected_row(
+    inputs: _Inputs,
+    work: Path,
+    conn: sqlite3.Connection,
+    grid_s: int,
+    suppress: bool,
+    *,
+    legacy_phase_read: str = "first",
+    live_plug_rule: str = "emit",
+    learning_plug_rule: str = "grid",
+    plug_shift_by_eid: Mapping[str, float] | None = None,
+    publish_rule: str = LIVE_PUBLISH_RULE,
+) -> tuple[_Result, dict[str, Any]]:
+    """Apply the range_refit stage's corrected ranges and replay them (DET-07).
+
+    Each confirmed device's active artefact is offered to the stage's own
+    ``range_refit_device`` on the stage's split table and D-17 gate (plan
+    26-15), so the row shows what an accepted update would detect. A gated
+    artefact replaces that device's active version in this row only; every
+    other device keeps its stored version and is named under
+    ``corrected.kept`` with the reason (``worse_than_active`` for a gate
+    rejection, ``not_switched`` / ``no_legacy_phase_state`` / ... otherwise).
+
+    The grid rule is ``--relearn``'s exactly, through the shared
+    ``_measured_refit_grid`` helper (DET-13): the replay grid is passed only
+    when stored medians give a measured interval; without medians no grid is
+    passed, ``corrected.grid_assumed`` is true and a device stored on another
+    grid stays unmodelled in this row as in the live row.
+    """
+    context = _corrected_table(
+        work,
+        inputs,
+        grid_s,
+        suppress,
+        plug_rule=learning_plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+    )
+    refit_grid, measured_grid = _measured_refit_grid(inputs, grid_s)
+    devices: dict[str, Any] = dict(inputs.devices)
+    kept: dict[str, str] = {}
+    stats: dict[str, dict[str, int]] = {}
+    regridded = 0
+    for uuid, record in sorted(inputs.devices.items()):
+        if record.get("status") != "confirmed":
+            continue
+        name = str(record.get("name") or uuid)
+        raw = active_artefact(record)
+        if raw is None:
+            kept[name] = "no_artefact"
+            continue
+        if context is None:
+            kept[name] = "insufficient_data"
+            continue
+        entry = range_refit_device(
+            raw,
+            context["table"],
+            context["threshold_w"],
+            device_uuid=uuid,
+            block_residual_wh=context["block_residual"],
+            validated=False,
+            residual=context["residual"],
+            phases=context["phases"] or None,
+            day_bounds_ms=context["day_bounds_ms"],
+            start_ms=context["start_ms"],
+            step_ms=context["step_ms"],
+            suppress_alignment=bool(suppress),
+            val_days=context["split"].val,
+            grid_s=refit_grid,
+        )
+        n_union = int(entry.get("n_union") or 0)
+        reason = str(entry.get("reason") or "kept")
+        if n_union > 0 or reason not in ("not_switched", "no_legacy_phase_state"):
+            stats[name] = {
+                "n_union": n_union,
+                "states_refitted": int(entry.get("states_refitted") or 0),
+                "phase_check_dropped": len(entry.get("phase_check_dropped") or []),
+            }
+        art_raw = entry.get("artefact")
+        if reason == "gated" and entry.get("passed") is True and isinstance(art_raw, Mapping):
+            art = SignatureArtefact.from_dict(art_raw).to_dict()
+            if _artefact_grid_s({"extraction": art.get("extraction") or {}}) != grid_s:
+                # No grid was passed on an assumed interval (or the DET-13
+                # guard kept the old grid): the device stays unmodelled here
+                # as in the live row.
+                kept[name] = "grid_mismatch"
+                continue
+            try:
+                current_art: SignatureArtefact | None = SignatureArtefact.from_dict(raw)
+            except (KeyError, TypeError, ValueError):
+                current_art = None
+            if (
+                refit_grid is not None
+                and current_art is not None
+                and _artefact_grid_s({"extraction": current_art.extraction}) != grid_s
+            ):
+                regridded += 1
+            devices[uuid] = _with_active_artefact(record, art)
+        else:
+            kept[name] = reason
+    models = compile_model_set(devices, grid_s)
+    if not models.models:
+        raise ReplayError(
+            f"no confirmed device of this copy can be modelled on the {grid_s} s grid"
+        )
+    chain = _chain(
+        inputs,
+        conn,
+        schedule=[(None, models)],
+        grid_s=grid_s,
+        suppress=suppress,
+        legacy_phase_read=legacy_phase_read,
+        plug_rule=live_plug_rule,
+        plug_shift_by_eid=plug_shift_by_eid,
+        publish_rule=publish_rule,
+    )
+    result = _evaluate(
+        inputs,
+        models,
+        chain.steps,
+        grid_s,
+        suppress,
+        "corrected",
+        unknown_entries=chain.detector.unknown_entries,
+    )
+    info_out = {
+        "kept": kept,
+        "devices": stats,
+        "grid_assumed": not measured_grid,
+        "regridded": regridded,
+    }
+    return result, info_out
+
+
+# --- the holdout figures (DET-08 / D-07, plan 26-10) -----------------------
+
+
+def _holdout_day_bounds_ms(conn: sqlite3.Connection) -> list[int]:
+    """UTC day bounds covering the copied buffer's samples, deterministic."""
+    row = _query(conn, "SELECT MIN(ts), MAX(ts) FROM samples")[0]
+    if row[0] is None or row[1] is None:
+        return []
+    day_ms = 86_400_000
+    first = (int(row[0]) // day_ms) * day_ms
+    last = (int(row[1]) // day_ms) * day_ms + day_ms
+    return list(range(first, last + day_ms, day_ms))
+
+
+def _holdout_shadow(work: Path) -> dict[str, Any] | None:
+    """The copied shadow set, or None when absent or of another schema version."""
+    data = _read_store(work, SHADOW_STORE)
+    if not isinstance(data, Mapping) or data.get("schema_version") != SHADOW_SCHEMA_VERSION:
+        return None
+    return dict(data)
+
+
+def _holdout_plug_classes(work: Path) -> dict[str, str]:
+    """The copied validation Store's plug class map (previous class per plug)."""
+    data = _read_store(work, VALIDATION_STORE)
+    classes = data.get("plug_classes")
+    if not isinstance(classes, Mapping):
+        return {}
+    return {str(k): str(v) for k, v in classes.items()}
+
+
+def _holdout_report(
+    work: Path,
+    base_job: Mapping[str, Any],
+    learning_rule: str,
+) -> dict[str, Any]:
+    """Run the worker's validate stage for one residual rule over the copy.
+
+    Only privacy-safe figures leave here: class names, counts and NDE/MAE per
+    plug, with no entity id (T-26-17).
+    """
+    stage_dir = work / f"holdout-{learning_rule}"
+    job = dict(base_job)
+    job["stage_dir"] = str(stage_dir)
+    job["plug_rule"] = learning_rule
+    report = validate_stage(job)
+    status = str(report.get("status") or "refused")
+    reason = report.get("reason")
+    classes: list[dict[str, Any]] = []
+    plugs: list[dict[str, Any]] = []
+    if status == "ok":
+        for entry in report.get("classes") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            klass = entry.get("class")
+            if not isinstance(klass, str) or not klass:
+                continue
+            classes.append(
+                {
+                    "class": klass,
+                    "peers": int(entry.get("peers", 0) or 0),
+                    "passing": int(entry.get("passing", 0) or 0),
+                    "nde": _json_number(entry.get("median_nde")),
+                    "mae_w": _json_number(entry.get("median_mae_w")),
+                    "energy_error_pct": _json_number(entry.get("median_error_pct")),
+                    "n_events": int(entry.get("n_events", 0) or 0),
+                }
+            )
+        classes.sort(key=lambda c: c["class"])
+        for entry in report.get("devices") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            entity_id = str(entry.get("entity_id") or "")
+            if not entity_id:
+                continue
+            klass = entry.get("class")
+            plugs.append(
+                {
+                    "_entity_id": entity_id,
+                    "class": klass if isinstance(klass, str) else None,
+                    "nde": _json_number(entry.get("nde")),
+                    "mae_w": _json_number(entry.get("mae_w")),
+                    "energy_error_pct": _json_number(entry.get("energy_error_pct")),
+                    "n_events": int(entry.get("n_events", 0) or 0),
+                    "passes": bool(entry.get("passes")),
+                }
+            )
+    return {
+        "learning_rule": learning_rule,
+        "status": status,
+        "reason": str(reason) if reason is not None else None,
+        "classes": classes,
+        "plugs": plugs,
+    }
+
+
+def _json_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _holdout_section(
+    work: Path,
+    inputs: _Inputs,
+    conn: sqlite3.Connection,
+    grid_s: int,
+    suppress: bool,
+    learning_rule: str,
+) -> dict[str, Any]:
+    """DET-08 / D-07: plug-holdout NDE and MAE before and after the rule.
+
+    The old learning rule is always compared with the shipped rule (the
+    variant's learning rule; under 26-09's today's-rules branch both are
+    "grid"). Each validate run reads the copied stores' shadow set; without
+    one the reason is recorded instead. No entity id leaves this section
+    (T-26-17): plugs are ranked "plug 1", "plug 2", ... by the after rule's
+    NDE (worst first) and the same rank is used in both columns.
+    """
+    shadow = _holdout_shadow(work)
+    if shadow is None:
+        return {"reason": "no_shadow_set"}
+    day_bounds = _holdout_day_bounds_ms(conn)
+    phase_role = {
+        int(row[0]): str(row[1])
+        for row in _query(conn, "SELECT id, role FROM channels WHERE kind = 'phase'")
+    }
+    phase_channels = {
+        role: ch for ch, role in phase_role.items() if role in ("l1", "l2", "l3")
+    }
+    enabled = ["step", "cycle_shape", "continuous"] + (
+        [] if suppress else ["short_event"]
+    )
+    base_job: dict[str, Any] = {
+        "buffer_path": str(work / BUFFER_FILE),
+        "grid_s": int(grid_s),
+        "day_bounds_ms": day_bounds,
+        "enabled_event_types": enabled,
+        "phase_channels": phase_channels,
+        "shadow": shadow,
+        "plug_classes": _holdout_plug_classes(work),
+    }
+    old_rule = LEGACY_RESIDUAL_RULE
+    before = _holdout_report(work, base_job, old_rule)
+    after = _holdout_report(work, base_job, learning_rule)
+
+    after_by_id = {p["_entity_id"]: p for p in after["plugs"]}
+    before_by_id = {p["_entity_id"]: p for p in before["plugs"]}
+    entity_ids = set(after_by_id) | set(before_by_id)
+
+    def _rank_key(entity_id: str) -> tuple[Any, ...]:
+        after_plug = after_by_id.get(entity_id, {})
+        before_plug = before_by_id.get(entity_id, {})
+        after_nde = after_plug.get("nde")
+        before_nde = before_plug.get("nde")
+        return (
+            after_nde is None,
+            -(after_nde if after_nde is not None else 0.0),
+            before_nde is None,
+            -(before_nde if before_nde is not None else 0.0),
+            entity_id,
+        )
+
+    ordered_ids = sorted(entity_ids, key=_rank_key)
+    rank_of = {entity_id: rank for rank, entity_id in enumerate(ordered_ids, start=1)}
+
+    def _public_plugs(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for plug in sorted(report["plugs"], key=lambda p: rank_of[p["_entity_id"]]):
+            out.append(
+                {
+                    "plug": f"plug {rank_of[plug['_entity_id']]}",
+                    "class": plug["class"],
+                    "nde": plug["nde"],
+                    "mae_w": plug["mae_w"],
+                    "energy_error_pct": plug["energy_error_pct"],
+                    "n_events": plug["n_events"],
+                    "passes": plug["passes"],
+                }
+            )
+        return out
+
+    section: dict[str, Any] = {
+        "before_rule": old_rule,
+        "after_rule": learning_rule,
+        "before": {
+            "learning_rule": before["learning_rule"],
+            "status": before["status"],
+            "reason": before["reason"],
+            "classes": before["classes"],
+            "plugs": _public_plugs(before),
+        },
+        "after": {
+            "learning_rule": after["learning_rule"],
+            "status": after["status"],
+            "reason": after["reason"],
+            "classes": after["classes"],
+            "plugs": _public_plugs(after),
+        },
+    }
+    has_figures = bool(
+        before["classes"] or before["plugs"] or after["classes"] or after["plugs"]
+    )
+    if not has_figures and before["status"] == "ok" and after["status"] == "ok":
+        section["reason"] = "no_linked_plugs"
+    return section
 
 
 # --- the run ----------------------------------------------------------------
@@ -1724,19 +3179,114 @@ def score_directory(
     policy: str = "active",
     spread: bool = False,
     totals_path: str | Path | None = None,
+    relearn: bool = False,
+    corrected: bool = False,
+    legacy_phase_read: str = "first",
+    plug_rule: str = "current",
+    holdout: bool = False,
+    publish_rule: str = LIVE_PUBLISH_RULE,
 ) -> str:
     """Copy, open, replay, write the report and the totals; the copy never outlives it."""
     source = Path(data_dir)
+    if plug_rule not in PLUG_RULE_LIVE:
+        raise ReplayError(f"unknown plug rule {plug_rule!r}")
+    if publish_rule not in PUBLISH_RULES:
+        raise ReplayError(f"unknown publish rule {publish_rule!r}")
+    live_rule = PLUG_RULE_LIVE[plug_rule]
+    learning_rule = PLUG_RULE_LEARNING[plug_rule]
 
     def worker(work: Path, conn: sqlite3.Connection, src: Path) -> str:
-        live = _score_copy(work, conn, src, policy=policy, progress=bool(spread))
-        learning = _learning_residual(live.inputs, work, live.model_set, live.grid_s, live.suppression)
+        # R2 (D-03): the per-plug delays are learned from this copy's raw rows
+        # before any shift is applied, then threaded through every row.
+        r2_shifts: dict[str, float] | None = None
+        if plug_rule == "r2":
+            probe = _Inputs(work, conn, src)
+            r2_shifts = _r2_plug_shifts(probe)
+        live = _score_copy(
+            work,
+            conn,
+            src,
+            policy=policy,
+            progress=bool(spread),
+            legacy_phase_read=legacy_phase_read,
+            plug_rule=live_rule,
+            plug_shift_by_eid=r2_shifts,
+            publish_rule=publish_rule,
+        )
+        learning = _learning_residual(
+            live.inputs,
+            work,
+            live.model_set,
+            live.grid_s,
+            live.suppression,
+            legacy_phase_read=legacy_phase_read,
+            plug_rule=learning_rule,
+            plug_shift_by_eid=r2_shifts,
+        )
+        relearn_result: _Result | None = None
+        relearn_info: dict[str, Any] | None = None
+        if relearn:
+            relearn_result, relearn_info = _relearn_row(
+                live.inputs,
+                work,
+                conn,
+                live.grid_s,
+                live.suppression,
+                legacy_phase_read=legacy_phase_read,
+                live_plug_rule=live_rule,
+                learning_plug_rule=learning_rule,
+                plug_shift_by_eid=r2_shifts,
+                publish_rule=publish_rule,
+            )
+        corrected_result: _Result | None = None
+        corrected_info: dict[str, Any] | None = None
+        if corrected:
+            corrected_result, corrected_info = _corrected_row(
+                live.inputs,
+                work,
+                conn,
+                live.grid_s,
+                live.suppression,
+                legacy_phase_read=legacy_phase_read,
+                live_plug_rule=live_rule,
+                learning_plug_rule=learning_rule,
+                plug_shift_by_eid=r2_shifts,
+                publish_rule=publish_rule,
+            )
+        variant: dict[str, Any] = {
+            "relearn": bool(relearn),
+            "corrected": bool(corrected),
+            "legacy_phase_read": legacy_phase_read,
+            "plug_rule": plug_rule,
+            "publish_rule": publish_rule,
+        }
+        if r2_shifts is not None:
+            variant["r2_shifted_plugs"] = len(r2_shifts)
+        holdout_section: dict[str, Any] | None = None
+        if holdout:
+            holdout_section = _holdout_section(
+                work,
+                live.inputs,
+                conn,
+                live.grid_s,
+                live.suppression,
+                learning_rule,
+            )
         spread_info: dict[str, Any] | None = None
         if spread:
             counts: list[int] = []
             for shift in SPREAD_SHIFTS:
                 other = _score_copy(
-                    work, conn, src, policy=policy, plug_shift_s=shift, progress=True
+                    work,
+                    conn,
+                    src,
+                    policy=policy,
+                    plug_shift_s=shift,
+                    progress=True,
+                    legacy_phase_read=legacy_phase_read,
+                    plug_rule=live_rule,
+                    plug_shift_by_eid=r2_shifts,
+                    publish_rule=publish_rule,
                 )
                 counts.extend(row.detections for row in other.scored.off_days)
             spread_info = {
@@ -1760,6 +3310,12 @@ def score_directory(
             buffer_sha256=buffer_sha,
             devices_sha256=devices_sha,
             spread=spread_info,
+            relearn=relearn_result,
+            relearn_info=relearn_info,
+            corrected=corrected_result,
+            corrected_info=corrected_info,
+            variant=variant,
+            holdout=holdout_section,
         )
         _atomic_write_text(json_path, json.dumps(report, indent=2, sort_keys=True) + "\n")
         _atomic_write_text(text_path, _render_result(live) + "\n")
@@ -1772,6 +3328,12 @@ def score_directory(
                 buffer_sha256=buffer_sha,
                 devices_sha256=devices_sha,
                 spread=spread_info,
+                relearn=relearn_result,
+                relearn_info=relearn_info,
+                corrected=corrected_result,
+                corrected_info=corrected_info,
+                variant=variant,
+                holdout=holdout_section,
             )
             _atomic_write_text(
                 Path(totals_path), json.dumps(totals, indent=2, sort_keys=True) + "\n"
@@ -1896,6 +3458,15 @@ def _render(
     lines.append(f"Not scored ({len(not_scored)})")
     for name, uuid, reason in not_scored:
         lines.append(f"  {name} ({uuid}): {reason}")
+
+    if inputs.unverified_runs:
+        lines.append("")
+        lines.append(f"Unverified runs left out ({len(inputs.unverified_runs)})")
+        for name, facts in sorted(inputs.unverified_runs.items()):
+            lines.append(
+                f"  {name}: {facts['reason']} ({facts['runs']} runs, "
+                f"{facts['complete_periods']} complete periods)"
+            )
 
     lines.append("")
     lines.append("Pooled")
@@ -2231,6 +3802,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="repeat the live row with the plug rows shifted by -3, -1, 1 and 3 s",
     )
     score.add_argument(
+        "--relearn",
+        action="store_true",
+        help="re-fit each active switched device offline and add the re-learned row (D-24)",
+    )
+    score.add_argument(
+        "--corrected",
+        action="store_true",
+        help="apply the range_refit stage's corrected ranges per legacy phase-gated device and add the corrected row (DET-07)",
+    )
+    score.add_argument(
+        "--holdout",
+        action="store_true",
+        help="run the validate stage over the copy with the old and the shipped learning rule and record holdout NDE/MAE (DET-08, D-07)",
+    )
+    score.add_argument(
+        "--legacy-read",
+        choices=("first", "either"),
+        default="first",
+        help="phase reading for unstamped legacy states: the 0.8.0 first difference (default) or either reading (D-02)",
+    )
+    score.add_argument(
+        "--plug-rule",
+        choices=PLUG_RULE_CHOICES,
+        default="current",
+        help="plug/meter timing rule pair: current (live emit + learning grid), r1 (emit + emit), r2 (r1 plus each qualifying plug's learned delay) or r3 (hold + hold) (D-24)",
+    )
+    score.add_argument(
+        "--publish-rule",
+        choices=PUBLISH_RULES,
+        default=LIVE_PUBLISH_RULE,
+        help="when the mirror publishes a settled gross set: now (at the write that completes it) or q1 (after the gross writes have been quiet) (26.2 D-03)",
+    )
+    score.add_argument(
         "--totals",
         metavar="PATH",
         default=None,
@@ -2262,6 +3866,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 policy=args.versions,
                 spread=bool(args.spread),
                 totals_path=args.totals,
+                relearn=bool(args.relearn),
+                corrected=bool(args.corrected),
+                legacy_phase_read=args.legacy_read,
+                plug_rule=args.plug_rule,
+                holdout=bool(args.holdout),
+                publish_rule=args.publish_rule,
             )
         elif args.command == "draft":
             text = draft_directory(args.data_dir, args.device, args.start, args.end)

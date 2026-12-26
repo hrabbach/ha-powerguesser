@@ -1,6 +1,6 @@
 """BufferWriter adapter managing in-memory batches and executor flushes."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import asyncio
 import logging
@@ -14,7 +14,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import FLUSH_INTERVAL, RETENTION_FIRST_RUN_S, RETENTION_INTERVAL
 from .engine.buffer import RETENTION_DAYS, BufferDB
-from .engine.settle import STALE_AFTER_S, ZERO_W_EPS
+from .engine.settle import STALE_AFTER_S
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -65,10 +65,12 @@ class BufferWriter:
         # never deleted), so this set only grows — a solar channel that left the
         # Energy preferences still writes no marker.
         self.gap_exempt_channels: frozenset[int] = frozenset()
-        # Solar and battery channels (settle.ZERO_HELD_ROLES): one silent at 0 W
-        # gets no stale marker, because the settle aligner holds it at 0 W instead
-        # of timing it out (P1 D-20 as amended on 2026-12-21 and, F2, 2026-12-22).
-        self.zero_held_channels: frozenset[int] = frozenset()
+        # Channel id -> band in W, for the channels of a role in settle.HELD_BAND_W
+        # (solar 0.5 W, battery 5 W): one silent within its band gets no stale
+        # marker, because the settle aligner holds it at that value instead of
+        # timing it out (P1 D-20 as amended on 2026-12-21 and, F2, 2026-12-22;
+        # 26.2 D-08, D-12).
+        self.held_band_w: Mapping[int, float] = {}
         # Overflow loss records, in memory only, outside ``_pending``: channel id ->
         # (oldest dropped timestamp, newest dropped row). At most two rows per
         # channel (one for solar). A NULL marker at the oldest dropped timestamp is
@@ -162,10 +164,11 @@ class BufferWriter:
     def mark_stale(self, now_ms: int) -> None:
         """Record a NULL stale marker for any silent re-reporting non-metered channel.
 
-        A solar or battery channel whose last value is 0 W (within ZERO_W_EPS) is
-        skipped: the settle aligner holds it like an on-change source instead of
-        timing it out (P1 D-20 as amended on 2026-12-21 and, F2, on 2026-12-22), and a
-        replay of the buffer must see the same held value, not a gap. A gross channel
+        A channel whose last recorded value is within its band (held_band_w: solar
+        0.5 W, battery 5 W) is skipped: the settle aligner holds it like an
+        on-change source instead of timing it out (P1 D-20 as amended on 2026-12-21
+        and, F2, on 2026-12-22; 26.2 D-12), and a replay of the buffer must see the
+        same held value, not a gap (26.2 D-08). A gross channel
         whose interval is not measured yet is skipped for the same reason (P2 D-15 as
         amended by F1 on 2026-12-21).
         """
@@ -179,10 +182,11 @@ class BufferWriter:
             state = self._channel_states.get(ch)
             if state is None or state.last_ts_ms is None or state.last_null or state.stale_marked:
                 continue
+            band = self.held_band_w.get(ch)
             if (
-                ch in self.zero_held_channels
+                band is not None
                 and state.last_w is not None
-                and abs(state.last_w) <= ZERO_W_EPS
+                and abs(state.last_w) <= band
             ):
                 continue
             threshold = self.stale_after_ms(ch)

@@ -20,6 +20,7 @@ import pytest
 
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
+from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
@@ -31,7 +32,9 @@ from pytest_homeassistant.common import (
 
 from custom_components.powerguesser.const import (
     DEVICES_STORE_KEY,
+    DEVICE_STATE_SAVE_DELAY_S,
     DEVICE_STATE_STORE_KEY,
+    DEVICE_TRANSITION_SAVE_DELAY_S,
     DOMAIN,
     LEARNING_STORES_VERSION,
     PROFILE_STORE_KEY,
@@ -754,7 +757,10 @@ async def test_restart_with_changed_interval_enters_unknown(
     _kettle_on(hass)
     await hass.async_block_till_done()
     if scenario == "same":
-        await _drive_reported(hass, freezer, 4, 15, 2500)
+        # DET-09 (D-13/D-21) holds a switched run's energy until the state's
+        # dur.lo (60 s for this candidate) or a verified fall, so the kettle
+        # is driven 90 s before the credited-energy precondition.
+        await _drive_reported(hass, freezer, 6, 15, 2500)
     else:
         await _drive_grid(hass, freezer, 4)
     assert hass.states.get(power_eid).state == "2000.0"
@@ -828,6 +834,45 @@ async def test_restart_with_changed_interval_enters_unknown(
     assert float(hass.states.get(energy_eid).state) == pytest.approx(
         energy_before, abs=1e-6
     )
+
+
+async def test_restart_with_a_changed_interval_drops_the_stored_one(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """26.2 D-13: 30 s in use and a meter stored at 15 s is a real change: the hub
+    starts on 15 s and the device learned on 30 s reads grid_mismatch."""
+    candidate = make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0)
+    candidate["extraction"]["grid_s"] = GRID_S
+    entry, entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        [candidate],
+        grid_s=GRID_S,
+    )
+    power_eid, _energy_eid, dev_uuid = entities["Kettle"]
+    _kettle_on(hass)
+    await hass.async_block_till_done()
+    await _drive_grid(hass, freezer, 4)
+    assert hass.states.get(power_eid).state == "2000.0"
+
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    _seed_profile(hass_storage, 15.0)
+    hass_storage[PROFILE_STORE_KEY]["data"]["effective_s"] = GRID_S
+    await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.runtime_data.profile_coordinator.data.effective_s == 15.0
+    assert hass.states.get(power_eid).state == "unavailable"
+    assert entry.runtime_data.devices.unavailable_reason(dev_uuid) == "grid_mismatch"
 
 
 async def _setup_entry_minimal(
@@ -1198,6 +1243,7 @@ async def test_preview_device_attributes_null_but_present(
         "unattributed_edges",
         "update_available",
         "overlap_refused",
+        "overlap_resolved",
     ]
     assert list(_extra(hass, energy_eid).keys()) == list(STATIC_ATTR_KEYS)
 
@@ -1317,8 +1363,16 @@ async def test_overlap_refused_power_only(
     assert _extra(hass, power_a)["overlap_refused"] == 0
 
     # two identical boxes: a 2000 W rise fits both, so it is refused and counted
-    # for every competing device (D-07)
+    # for every competing device (D-07), at the switch-off (26.1 D-01, D-13)
     _kettle_on(hass)
+    await hass.async_block_till_done()
+    await _drive_grid(hass, freezer, 5)
+
+    for power_eid in (power_a, power_b):
+        assert _extra(hass, power_eid)["overlap_refused"] == 0
+        assert _extra(hass, power_eid)["unattributed_edges"] == 0
+
+    _kettle_off(hass)
     await hass.async_block_till_done()
     await _drive_grid(hass, freezer, 5)
 
@@ -1328,6 +1382,231 @@ async def test_overlap_refused_power_only(
         assert isinstance(attrs["overlap_refused"], int)
         assert attrs["unattributed_edges"] == 1
         assert "overlap_refused" not in _extra(hass, energy_eid)
+
+
+def _overlap_pair_candidates() -> list[dict[str, Any]]:
+    """Two devices with the same 2000 W step: one short, one long (GitHub #7)."""
+    return [
+        make_switched_candidate("sig-short", "Short", rise_w=2000.0),
+        make_switched_candidate("sig-long", "Long", rise_w=2000.0, dur_s=1200.0),
+    ]
+
+
+def _state_value(hass: HomeAssistant, entity_id: str) -> str:
+    state = hass.states.get(entity_id)
+    assert state is not None
+    return state.state
+
+
+async def test_settled_run_gets_late_energy_and_counts_it(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """26.1 D-14/D-17: the run's energy arrives at its end, on one device only."""
+    entry, entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        _overlap_pair_candidates(),
+    )
+    power_short, energy_short, _us = entities["Short"]
+    power_long, energy_long, _ul = entities["Long"]
+    await _drive_grid(hass, freezer, 2)
+    assert float(_state_value(hass, energy_short)) == 0.0
+
+    powers: set[str] = set()
+    short_totals: list[float] = []
+    long_totals: list[float] = []
+
+    async def _watch(steps: int) -> None:
+        for _ in range(steps * 3):
+            await _tick(hass, freezer, 10)
+            powers.add(_state_value(hass, power_short))
+            powers.add(_state_value(hass, power_long))
+            short_totals.append(float(_state_value(hass, energy_short)))
+            long_totals.append(float(_state_value(hass, energy_long)))
+
+    _kettle_on(hass)
+    await hass.async_block_till_done()
+    await _watch(5)
+    assert entry.runtime_data.devices._detector.holding
+    assert set(short_totals) == {0.0}
+    _kettle_off(hass)
+    await hass.async_block_till_done()
+    await _watch(5)
+
+    # 2000 W over the 5 grid steps of the run, in one update
+    run_kwh = 2000.0 * 5 * GRID_S / 3_600_000.0
+    assert powers == {"0.0"}
+    assert sorted(set(short_totals)) == [0.0, pytest.approx(run_kwh, abs=1e-6)]
+    assert short_totals == sorted(short_totals)
+    assert set(long_totals) == {0.0}
+
+    for power_eid, energy_eid, resolved in (
+        (power_short, energy_short, 1),
+        (power_long, energy_long, 0),
+    ):
+        attrs = _extra(hass, power_eid)
+        assert attrs["overlap_resolved"] == resolved
+        assert isinstance(attrs["overlap_resolved"], int)
+        assert attrs["overlap_refused"] == 0
+        keys = list(attrs.keys())
+        assert keys.index("overlap_resolved") == keys.index("overlap_refused") + 1
+        assert "overlap_resolved" not in _extra(hass, energy_eid)
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _extra(hass, power_short)["overlap_resolved"] == 1
+    assert _extra(hass, power_long)["overlap_resolved"] == 0
+    assert float(_state_value(hass, energy_short)) == pytest.approx(run_kwh, abs=1e-6)
+
+
+async def test_reload_during_held_run_counts_it_refused_once(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """26.1 D-12/D-13: a held run is never continued, and counts as refused once."""
+    entry, entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        _overlap_pair_candidates(),
+    )
+    await _drive_grid(hass, freezer, 2)
+
+    _kettle_on(hass)
+    await hass.async_block_till_done()
+    # seconds after the hold, well inside every save delay
+    await _drive_grid(hass, freezer, 2)
+    assert entry.runtime_data.devices._detector.holding
+    for power_eid, _energy_eid, _uuid in entities.values():
+        assert _extra(hass, power_eid)["overlap_refused"] == 0
+
+    # a clean stop of Home Assistant writes the pending record
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+    await hass.async_block_till_done()
+    assert "held" in hass_storage[DEVICE_STATE_STORE_KEY]["data"]["detector"]
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not entry.runtime_data.devices._detector.holding
+
+    def _assert_refused_once() -> None:
+        for power_eid, energy_eid, _uuid in entities.values():
+            attrs = _extra(hass, power_eid)
+            assert attrs["overlap_refused"] == 1
+            assert attrs["overlap_resolved"] == 0
+            assert float(_state_value(hass, energy_eid)) == 0.0
+
+    _assert_refused_once()
+    await _drive_grid(hass, freezer, 2)
+    _kettle_off(hass)
+    await hass.async_block_till_done()
+    await _drive_grid(hass, freezer, 5)
+    _assert_refused_once()
+
+
+async def test_held_and_settled_runs_are_saved_with_the_short_delay(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """26.1 D-12: a hold and a settlement change no ON set, yet are saved soon."""
+    entry, entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        _overlap_pair_candidates(),
+    )
+    devices = entry.runtime_data.devices
+    await _drive_grid(hass, freezer, 2)
+    base_w = devices.hub.coordinator.data.signed_residual_w
+
+    delays: list[tuple[float, bool]] = []
+    real_delay_save = devices._state_store.async_delay_save
+
+    def _record(data_func: Any, delay: float = 0) -> None:
+        delays.append((delay, "held" in data_func()["detector"]))
+        real_delay_save(data_func, delay)
+
+    monkeypatch.setattr(devices._state_store, "async_delay_save", _record)
+
+    # the start of a hold: short delay; the following steps: the normal one
+    _kettle_on(hass)
+    await hass.async_block_till_done()
+    await _drive_grid(hass, freezer, 4)
+    held = [delay for delay, holding in delays if holding]
+    assert held[0] == DEVICE_TRANSITION_SAVE_DELAY_S
+    assert held[1:] and set(held[1:]) == {DEVICE_STATE_SAVE_DELAY_S}
+
+    _kettle_off(hass)
+    await hass.async_block_till_done()
+    await _drive_grid(hass, freezer, 5)
+    assert not devices._detector.holding
+
+    # a whole run inside one batch: nothing is held before or after it, and
+    # the settlement is not on the last step
+    power_short, _energy_short, _us = entities["Short"]
+    assert _extra(hass, power_short)["overlap_resolved"] == 1
+    start = dt_util.utcnow().timestamp()
+    devices._resampler.push(start, base_w + 2000.0, None)
+    devices._resampler.push(start + 5 * GRID_S, base_w, None)
+    freezer.tick(timedelta(seconds=12 * GRID_S))
+    delays.clear()
+    devices._drain_step(dt_util.utcnow().timestamp(), base_w, None)
+
+    assert devices._last_step.settled == ()
+    assert not devices._detector.holding
+    assert devices.live_attributes(entities["Short"][2])["overlap_resolved"] == 2
+    assert delays == [(DEVICE_TRANSITION_SAVE_DELAY_S, False)]
+
+
+async def test_a_bad_stored_settled_count_reads_as_zero(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """26.1: the attribute ignores a non-integer count, as restore() does."""
+    entry, entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        [make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0)],
+    )
+    devices = entry.runtime_data.devices
+    uuid = entities["Kettle"][2]
+    # before the first profile publish the state is the stored dict as loaded
+    monkeypatch.setattr(devices, "_last_step", None)
+
+    for stored, shown in (("x", 0), (None, 0), (3, 3)):
+        monkeypatch.setattr(
+            devices, "_detector_state", {"overlap_resolved_by_device": {uuid: stored}}
+        )
+        assert devices.live_attributes(uuid)["overlap_resolved"] == shown
 
 
 async def test_unrecorded_attributes_contract(
@@ -1350,6 +1629,7 @@ async def test_unrecorded_attributes_contract(
             "unattributed_edges",
             "update_available",
             "overlap_refused",
+            "overlap_resolved",
             "validation_session_start",
             "validation_session_end",
         }
@@ -1392,6 +1672,7 @@ async def test_attribute_order_stable_and_no_accuracy_wording(
         "unattributed_edges",
         "update_available",
         "overlap_refused",
+        "overlap_resolved",
     ]
     expected_energy = list(STATIC_ATTR_KEYS)
 

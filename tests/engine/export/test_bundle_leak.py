@@ -6,6 +6,7 @@ The classes are the ones the Share page's ``share.excluded`` line names; a parit
 test reads that copy, so a class added to one and not the other fails.
 """
 
+from copy import deepcopy
 import json
 from pathlib import Path
 import re
@@ -74,6 +75,31 @@ def test_ignored_fields_change_nothing(tmp_path: Path) -> None:
     assert build_bundle(seeded)[0] == build_bundle(base)[0]
 
 
+def test_share_basis_stamp_stays_out_of_the_bundle(tmp_path: Path) -> None:
+    """D-08: a stamped artefact's bundle is byte-identical to the unstamped one's.
+
+    ``share_basis`` is a local-only stamp (bundle schema v1 is closed); it must
+    never appear in the bundle bytes.
+    """
+    base = make_job(tmp_path)
+    stamped = deepcopy(base)
+    for target in stamped["targets"]:
+        for each in target["states"]:
+            each["share_basis"] = "whole"
+    assert any(
+        each.get("share_basis") == "whole"
+        for target in stamped["targets"]
+        for each in target["states"]
+    )
+
+    raw_base, _sections, refused_base = build_bundle(base)
+    raw_stamped, _sections2, refused_stamped = build_bundle(stamped)
+
+    assert refused_base is None and refused_stamped is None
+    assert raw_stamped == raw_base
+    assert b"share_basis" not in raw_stamped
+
+
 def test_excluded_classes_have_canaries() -> None:
     """The canary classes are exactly the classes the Share page's never-line names."""
     assert tuple(CANARY_CLASSES) == EXCLUDED_CLASSES
@@ -86,6 +112,37 @@ def test_excluded_classes_have_canaries() -> None:
         rest = rest.replace(label, "")
     # nothing else: a class added to the copy without a canary leaves words behind
     assert re.sub(r"Never in the file:|and your|[,.\s]", "", rest) == "", rest
+
+
+def test_regrid_provenance_and_extraction_stay_out_of_the_bundle(tmp_path: Path) -> None:
+    """D-08: a re-gridded or kept_old_grid artefact bundles byte-identically.
+
+    ``provenance.regrid``/``regrid_reason`` and the extraction grid are local
+    bookkeeping; the closed bundle schema v1 neither carries them nor changes
+    when they are present.
+    """
+    base = make_job(tmp_path)
+    regridded = deepcopy(base)
+    kept = deepcopy(base)
+    for target in regridded["targets"]:
+        target["extraction"] = {"grid_s": 10, "edge_threshold_w": 120.0}
+        target["provenance"] = {"source": "union", "aliases": []}
+    for target in kept["targets"]:
+        target["provenance"] = {
+            "source": "phase_range",
+            "regrid": "kept_old_grid",
+            "regrid_reason": "state_without_rows",
+        }
+
+    raw_base, _sections, refused_base = build_bundle(base)
+    raw_regridded, _sections2, refused_regridded = build_bundle(regridded)
+    raw_kept, _sections3, refused_kept = build_bundle(kept)
+
+    assert refused_base is None and refused_regridded is None and refused_kept is None
+    assert raw_regridded == raw_base
+    assert raw_kept == raw_base
+    assert b"regrid" not in raw_regridded
+    assert b"regrid" not in raw_kept
 
 
 @pytest.mark.parametrize("klass", EXCLUDED_CLASSES)

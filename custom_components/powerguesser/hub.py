@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable, Mapping
 import dataclasses
+from datetime import datetime
 import functools
 import logging
 import math
@@ -15,7 +16,14 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     UnitOfPower,
 )
-from homeassistant.core import Event, EventStateChangedData, HomeAssistant, State, callback
+from homeassistant.core import (
+    Event,
+    EventStateChangedData,
+    HassJob,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
@@ -68,15 +76,20 @@ from .engine.intervals import (
     IntervalProfiler,
     ProfileSnapshot,
     ProfileSource,
+    SourceProfile,
     effective_interval,
     gate,
+    meter_measured,
 )
 from .engine.model import Problem, Role, Severity, Snapshot, SourceModel
 from .engine.prefs import build_source_model
+from .engine.residual import ResidualBuilder
 from .engine.selfcheck import SignSelfCheck, evaluate_plausibility
 from .engine.settle import (
+    HELD_BAND_W,
+    LIVE_PUBLISH_RULE,
+    METER_ROLES,
     STALE_AFTER_S,
-    ZERO_HELD_ROLES,
     ReReportDetector,
     SettleAligner,
 )
@@ -162,15 +175,27 @@ class PowerGuesserHub:
             hass, PROFILE_STORE_VERSION, PROFILE_STORE_KEY
         )
         self._stored_profiles: dict[str, Any] = {}
+        # The effective sample interval in use, in whole seconds; None while assumed or
+        # while no meter is measured yet. Kept over a restart, so a small shift does
+        # not rebuild the detector (26.2 D-13).
+        self._present_interval_s: int | None = None
         self.model: SourceModel = SourceModel()
         self.aligner: SettleAligner = SettleAligner({})
         self.over_attribution = OverAttribution()
         self.self_check = SignSelfCheck()
         self._cached_active_checks: frozenset[str] = frozenset()
         self._metered_values: dict[str, float | None] = {}
+        # One residual builder for the detector input and the displayed snapshot
+        # (DET-08, D-03): the live rule "emit" counts a NULL plug row as 0 W at
+        # once (no metered hold: compute_snapshot parity, 26-07 regression fix),
+        # and under the publish rule it reads the plugs as of the sample's time
+        # stamp (26.2 D-16).
+        self._residual_builder = ResidualBuilder(
+            "emit", hold_ms=0, publish_rule=LIVE_PUBLISH_RULE
+        )
         # Active plug sessions (Plan 06-06): the plug value per session plug
         # entity, and the subset whose target is a candidate and is therefore
-        # merged into the live metered mapping (D-25).
+        # subtracted live by the builder like a metered plug (D-25).
         self._session_values: dict[str, float | None] = {}
         self._session_metered_plugs: set[str] = set()
         # Earliest planned end date across the active sessions, cached at every
@@ -184,6 +209,11 @@ class PowerGuesserHub:
         self._unsub_grace: Callable[[], None] | None = None
         self._unsub_er: Callable[[], None] | None = None
         self._unsub_tick: Callable[[], None] | None = None
+        # The one-shot timer that publishes after the quiet time (26.2 D-04), the
+        # deadline it is armed for, and a tick that fell while a publish waited.
+        self._unsub_settle: Callable[[], None] | None = None
+        self._settle_at: float = 0.0
+        self._tick_deferred: bool = False
         self._last_available: bool | None = None
         self._structural_ready: bool = False
 
@@ -231,9 +261,14 @@ class PowerGuesserHub:
         )
 
         self._stored_profiles = {}
+        self._present_interval_s = None
         stored = await self._profile_store.async_load()
         if isinstance(stored, dict) and isinstance(stored.get("sources"), dict):
             self._stored_profiles = stored["sources"]
+            # A stored number decides the detection grid: only a finite one of at least 1.
+            in_use_s = stored.get("effective_s")
+            if type(in_use_s) in (int, float) and 1 <= in_use_s < math.inf:
+                self._present_interval_s = round(in_use_s)
 
         # Awaited before the bootstrap task exists, so its first waiting publish has the report
         self._stored_bootstrap_report = await self.hass.async_add_executor_job(
@@ -327,8 +362,8 @@ class PowerGuesserHub:
 
         # Active plug sessions (Plan 06-06, D-09/D-10/D-25): one session channel
         # per plug entity, the plug tracked and recorded on it, and — for a
-        # candidate target only — the plug value merged into the live metered
-        # mapping so the remainder drops by it exactly once. A device target is
+        # candidate target only — the plug value given to the residual builder
+        # so the remainder drops by it exactly once. A device target is
         # recorded but not subtracted live, so the device's own sensor and drift
         # evidence keep running.
         session_specs: list[ChannelSpec] = []
@@ -407,7 +442,7 @@ class PowerGuesserHub:
         metered_channels: set[int] = set()
         session_channels: set[int] = set()
         solar_channels: set[int] = set()
-        zero_held_channels: set[int] = set()
+        held_band_w: dict[int, float] = {}
         for spec in specs:
             key = (spec.entity_id, spec.role)
             if key in id_map:
@@ -422,8 +457,8 @@ class PowerGuesserHub:
                     session_channels.add(ch_id)
                 if spec.role == Role.SOLAR:
                     solar_channels.add(ch_id)
-                if spec.role in ZERO_HELD_ROLES:
-                    zero_held_channels.add(ch_id)
+                if spec.role in HELD_BAND_W:
+                    held_band_w[ch_id] = HELD_BAND_W[spec.role]
 
         self._entity_channels = {e: tuple(ch_ids) for e, ch_ids in entity_channels.items()}
         self._channel_entities = channel_entities
@@ -441,9 +476,10 @@ class PowerGuesserHub:
         self.writer.gap_exempt_channels = self.writer.gap_exempt_channels | frozenset(
             solar_channels
         )
-        # The aligner holds a solar or battery source silent at 0 W instead of timing
-        # it out, so its channel gets no stale marker (D1 parity; F2 adds battery).
-        self.writer.zero_held_channels = frozenset(zero_held_channels)
+        # The aligner holds a solar or battery source silent within its band instead
+        # of timing it out, so its channel gets no stale marker (D1 parity; F2 adds
+        # battery; 26.2 D-12 gives it 5 W).
+        self.writer.held_band_w = held_band_w
         self.writer.re_reporting = lambda ch: (
             self.modes[self._channel_entities[ch]].re_reporting
             if ch in self._channel_entities and self._channel_entities[ch] in self.modes
@@ -528,6 +564,9 @@ class PowerGuesserHub:
             stale_after=self._stale_after_s,
             profiled_interval=self._profiled_interval_s,
             settle_wait=self._settle_wait_s,
+            publish_rule=LIVE_PUBLISH_RULE,
+            meter_wait=self._meter_wait_s,
+            regular=self._gaps_regular,
         )
         self._metered_values = {e: None for e in self.model.metered_entity_ids}
 
@@ -562,10 +601,28 @@ class PowerGuesserHub:
 
         # Seed gross entities
         now_ts = dt_util.utcnow().timestamp()
+        self._residual_builder = ResidualBuilder(
+            "emit",
+            hold_ms=0,
+            roles={
+                eid: channel.role
+                for channel in self.model.gross_channels
+                for eid in channel.entity_ids
+            },
+            publish_rule=LIVE_PUBLISH_RULE,
+        )
+        for entity_id in self.model.metered_entity_ids:
+            self._residual_builder.seed_plug(entity_id, self._metered_values.get(entity_id))
+        for plug in self._session_metered_plugs:
+            self._residual_builder.seed_plug(plug, self._session_values.get(plug))
         for entity_id in self.model.gross_entity_ids:
             state = self.hass.states.get(entity_id)
             ts = state.last_reported_timestamp if state else now_ts
-            self._handle_gross_sample(entity_id, state, ts, reported=False)
+            self._handle_gross_sample(entity_id, state, ts, reported=False, seed=True)
+        # The seeded set has no quiet time to wait for.
+        if self.aligner.release_pending():
+            self._publish_current_state(now_ts)
+        self._arm_settle_timer()
 
         # Seed newly activated channels in the buffer
         for ch in newly:
@@ -662,7 +719,9 @@ class PowerGuesserHub:
             self._session_end_task = None
 
     def _clear_trackers(self) -> None:
-        """Cancel tracked state listeners."""
+        """Cancel tracked state listeners and a pending publish."""
+        self._cancel_settle_timer()
+        self._tick_deferred = False
         for unsub in self._unsub_trackers:
             unsub()
         self._unsub_trackers.clear()
@@ -780,16 +839,35 @@ class PowerGuesserHub:
     def _on_tick(self, _now: Any) -> None:
         """Periodic staleness and on-change evaluation tick."""
         now_ts = dt_util.utcnow().timestamp()
+        # A publish that is due goes out first: else a tick just after its deadline
+        # takes a silent source as failed and the settled value is never shown.
+        self._release_due(now_ts)
         self._check_session_end_dates()
         self.writer.mark_stale(round(now_ts * 1000))
+        self._tick_deferred = False
         if self.aligner.on_tick(now_ts):
             self._publish_current_state(now_ts)
+            self._arm_settle_timer()
+            return
+        self._arm_settle_timer()
+        if self.aligner.settling:
+            # The detector gets no row now: an old value would be stamped later
+            # than the sample that follows. The publish repeats its row (26.2).
+            self._tick_deferred = True
             return
         # No aligner publish: still drain due detector grid points so energy
-        # accrues and ON/OFF changes surface at grid cadence (Plan 04-04).
+        # accrues and ON/OFF changes surface at grid cadence (Plan 04-04). While a
+        # write waits for the meter, the row keeps its old time stamp (26.2 D-19).
+        self._drain_devices(now_ts, keep_stamp=self.aligner.awaits_meter)
+
+    @callback
+    def _drain_devices(self, now_ts: float, *, keep_stamp: bool = False) -> None:
+        """Push the last row once more and drain the grid points due by now_ts."""
         devices = getattr(self, "devices", None)
         if devices is not None and self.coordinator.data is not None:
-            updated = devices.on_tick(now_ts, self.coordinator.data)
+            updated = devices.on_tick(
+                now_ts, self.coordinator.data, keep_stamp=keep_stamp
+            )
             if updated is not None:
                 self.coordinator.async_set_updated_data(updated)
 
@@ -820,17 +898,13 @@ class PowerGuesserHub:
         """Produce a snapshot from aligner status and publish to coordinator."""
         align_status = self.aligner.status(ts)
         emit_ts = align_status.emit_ts or ts
-        metered_values: Mapping[str, float | None] = self._metered_values
-        if self._session_metered_plugs:
-            # D-25: only a candidate-target session plug is subtracted live; a
-            # device-target plug is recorded but never merged here.
-            metered_values = {
-                **self._metered_values,
-                **{
-                    plug: self._session_values.get(plug)
-                    for plug in self._session_metered_plugs
-                },
-            }
+        # The builder holds the metered plugs and those of candidate sessions (a
+        # device-target plug is recorded but never subtracted, D-25). Sensors,
+        # plausibility check and detector see the values of the sample's time
+        # stamp; without a gross value there is no sample, so the present ones.
+        metered_values = self._residual_builder.values_at(
+            ts if align_status.blocking else emit_ts
+        )
         snapshot = compute_snapshot(
             self.model,
             align_status.values,
@@ -852,11 +926,34 @@ class PowerGuesserHub:
             snapshot = dataclasses.replace(snapshot, plausibility=plausibility)
             self._reconcile_issues(active_checks=active_checks)
 
+        # The detector input takes its plug sum from the shared residual builder
+        # (rule "emit"), the same values as the displayed snapshot's.
+        detector_snapshot = snapshot
+        if snapshot.available and snapshot.gross_w is not None:
+            sample = self._residual_builder.on_gross_emit(emit_ts)
+            if sample is not None:
+                detector_signed = snapshot.gross_w - sample.metered_w
+                detector_snapshot = dataclasses.replace(
+                    snapshot,
+                    signed_residual_w=detector_signed,
+                    remainder_w=max(0.0, detector_signed),
+                    clipped=detector_signed < 0.0,
+                )
         devices = getattr(self, "devices", None)
         if devices is not None:
-            snapshot = devices.apply_snapshot(
-                snapshot, emit_ts, self._phase_values()
+            adjusted = devices.apply_snapshot(
+                detector_snapshot, emit_ts, self._phase_values()
             )
+            if snapshot.available and snapshot.signed_residual_w is not None:
+                snapshot = dataclasses.replace(
+                    adjusted,
+                    signed_residual_w=snapshot.signed_residual_w,
+                    remainder_w=max(
+                        0.0, snapshot.signed_residual_w - adjusted.estimated_w
+                    ),
+                )
+            else:
+                snapshot = adjusted
 
         if self._last_available is not None and self._last_available != snapshot.available:
 
@@ -869,6 +966,74 @@ class PowerGuesserHub:
                 _LOGGER.info("PowerGuesser became available")
         self._last_available = snapshot.available
         self.coordinator.async_set_updated_data(snapshot)
+
+    @callback
+    def _arm_settle_timer(self) -> None:
+        """Have the timer fire at the aligner's release deadline, or not at all.
+
+        A timer armed for this or an earlier time stays: it arms itself again, so
+        writes do not create timers. One armed for a later time is replaced.
+        """
+        deadline = self.aligner.release_deadline
+        if deadline is None or self._stopped:
+            self._cancel_settle_timer()
+            return
+        if self._unsub_settle is not None:
+            if self._settle_at <= deadline:
+                return
+            self._cancel_settle_timer()
+        self._settle_at = deadline
+        self._unsub_settle = async_call_later(
+            self.hass,
+            max(0.0, deadline - dt_util.utcnow().timestamp()),
+            HassJob(
+                self._on_settle_deadline,
+                "powerguesser settle",
+                cancel_on_shutdown=True,
+            ),
+        )
+
+    @callback
+    def _cancel_settle_timer(self) -> None:
+        """Cancel the settle timer, if one is armed."""
+        if self._unsub_settle is not None:
+            self._unsub_settle()
+            self._unsub_settle = None
+
+    @callback
+    def _on_settle_deadline(self, fired: datetime) -> None:
+        """Publish what is due and arm the timer for what is not."""
+        self._unsub_settle = None
+        self._release_due(fired.timestamp())
+        self._arm_settle_timer()
+
+    @callback
+    def _release_due(self, now: float) -> None:
+        """Publish what is due by now (LiveChain.release_due does the same).
+
+        It runs before a write is taken and before a tick, so a late timer changes
+        nothing in the order. A tick that was postponed is made up for with the row
+        just published, stamped with the deadline. The publish is as of the
+        deadline, so a late timer does not change the source ages.
+        """
+        while (
+            deadline := self.aligner.release_deadline
+        ) is not None and deadline <= now:
+            if self.aligner.on_deadline(deadline):
+                self._publish_current_state(deadline)
+                if self._tick_deferred:
+                    self._tick_deferred = False
+                    self._drain_devices(deadline)
+
+    def _meter_wait_s(self, entity_id: str) -> float | None:
+        """Return how long a meter is waited for after its last write, or None."""
+        profiler = self.profilers.get(entity_id)
+        return profiler.meter_wait_s() if profiler is not None else None
+
+    def _gaps_regular(self, entity_id: str) -> bool:
+        """Return False for an entity whose gaps are known to be irregular."""
+        profiler = self.profilers.get(entity_id)
+        return profiler.regular if profiler is not None else True
 
     def _stale_after_s(self, entity_id: str) -> float:
         """Return dynamic staleness timeout for an entity (D-15)."""
@@ -892,12 +1057,11 @@ class PowerGuesserHub:
             eid: profiler.snapshot(eid)
             for eid, profiler in self.profilers.items()
         }
-        gross_profiles = [
-            sources[eid]
-            for eid in self.model.gross_entity_ids
-            if eid in sources
-        ]
-        eff_s, assumed = effective_interval(gross_profiles)
+        eff_s, assumed = effective_interval(
+            self._gross_profiles(sources),
+            meter_ids=self._meter_ids(),
+            current_s=self._present_interval_s,
+        )
         enabled, disabled = gate(eff_s, assumed)
         return ProfileSnapshot(
             sources=sources,
@@ -906,6 +1070,21 @@ class PowerGuesserHub:
             enabled=enabled,
             disabled=disabled,
         )
+
+    def _gross_profiles(
+        self, sources: Mapping[str, SourceProfile]
+    ) -> list[SourceProfile]:
+        """Return the profiles of the gross sources."""
+        return [sources[eid] for eid in self.model.gross_entity_ids if eid in sources]
+
+    def _meter_ids(self) -> set[str]:
+        """Return the entities of the grid or home meter."""
+        return {
+            eid
+            for channel in self.model.gross_channels
+            if channel.role in METER_ROLES
+            for eid in channel.entity_ids
+        }
 
     @callback
     def _profile_store_data(self) -> dict[str, Any]:
@@ -923,12 +1102,23 @@ class PowerGuesserHub:
                     "p90_s": profiler.p90_s,
                     "mode": mode_str,
                 }
-        return {"sources": sources}
+        data: dict[str, Any] = {"sources": sources}
+        if self._present_interval_s is not None:
+            data["effective_s"] = self._present_interval_s
+        return data
 
     @callback
     def _republish_profiles(self) -> None:
         """Publish updated profiles to profile_coordinator when publish key changes."""
         snapshot = self._build_profile_snapshot()
+        # A value another source set before any meter was measured is shown but not
+        # kept, else the keep band would hold the meter to it (26.2 D-13).
+        if snapshot.assumed:
+            self._present_interval_s = None
+        elif meter_measured(
+            self._gross_profiles(snapshot.sources), meter_ids=self._meter_ids()
+        ):
+            self._present_interval_s = round(snapshot.effective_s)
         source_keys = tuple(
             (
                 eid,
@@ -957,6 +1147,7 @@ class PowerGuesserHub:
         entity_id = event.data["entity_id"]
         new_state = event.data.get("new_state")
         ts = new_state.last_reported_timestamp if new_state else dt_util.utcnow().timestamp()
+        self._release_due(ts)
 
         _LOGGER.debug("Tracked entity state changed: %s", entity_id)
         val = parse_watts(new_state)
@@ -970,8 +1161,11 @@ class PowerGuesserHub:
             self._handle_gross_sample(entity_id, new_state, ts, reported=False)
         elif entity_id in self._metered_values:
             self._metered_values[entity_id] = val
+            self._residual_builder.on_plug(ts, entity_id, val)
         elif entity_id in self._session_values:
             self._session_values[entity_id] = val
+            if entity_id in self._session_metered_plugs:
+                self._residual_builder.on_plug(ts, entity_id, val)
 
     @callback
     def _on_state_reported(self, event: Event[dict[str, Any]]) -> None:
@@ -979,6 +1173,7 @@ class PowerGuesserHub:
         entity_id = event.data["entity_id"]
         last_reported_dt = event.data.get("last_reported")
         ts = last_reported_dt.timestamp() if last_reported_dt else dt_util.utcnow().timestamp()
+        self._release_due(ts)
 
         state = self.hass.states.get(entity_id)
         _LOGGER.debug("Tracked entity state reported: %s", entity_id)
@@ -993,8 +1188,11 @@ class PowerGuesserHub:
             self._handle_gross_sample(entity_id, state, ts, reported=True)
         elif entity_id in self._metered_values:
             self._metered_values[entity_id] = val
+            self._residual_builder.on_plug(ts, entity_id, val)
         elif entity_id in self._session_values:
             self._session_values[entity_id] = val
+            if entity_id in self._session_metered_plugs:
+                self._residual_builder.on_plug(ts, entity_id, val)
 
     @callback
     def _observe_profile(
@@ -1029,10 +1227,16 @@ class PowerGuesserHub:
         ts: float,
         *,
         reported: bool,
+        seed: bool = False,
     ) -> None:
-        """Process a gross entity sample through the aligner and coordinator."""
+        """Process a gross entity sample through the aligner and coordinator.
+
+        The rebuild's seed arms no timer: the rebuild publishes when all are in.
+        """
         val = parse_watts(state)
         settled = self.aligner.on_sample(entity_id, val, ts, reported=reported)
         if settled:
             self._publish_current_state(ts)
+        if not seed:
+            self._arm_settle_timer()
 

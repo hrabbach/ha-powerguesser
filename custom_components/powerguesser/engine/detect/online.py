@@ -16,12 +16,20 @@ ambiguous is refused and counted as ``overlap_refused``.
 
 from collections import deque
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import math
 import statistics
 
+from ..capture.constants import PREVIEW_DUR_TOL, PREVIEW_W_TOL
 from ..learning.artefact import SignatureArtefact
-from ..learning.episodes import MAX_PAIR_S, PAIR_ABS_W, PAIR_TOL
+from ..learning.episodes import (
+    LEGACY_PHASE_READ,
+    MAX_PAIR_S,
+    MERGE_SAMPLES,
+    PAIR_ABS_W,
+    PAIR_TOL,
+    phase_shares,
+)
 from .joint import (
     JOINT_PREFILTER,
     Explanation,
@@ -50,6 +58,42 @@ STUCK_FACTOR = 1.5
 LOW_RESIDUAL_FRACTION = 0.5
 LOW_RESIDUAL_STEPS = 4
 
+# Plan 26-12 (D-29, owner pick z1-sum-falls window=MERGE_SAMPLES+1): consecutive
+# unmatched fall edges within this many grid steps of the first are summed while
+# exactly one switched device is ON and nothing else explains them; the device
+# closes unverified when the sum is within its pairing tolerance (DET-10).
+UNMATCHED_FALL_WINDOW = MERGE_SAMPLES + 1
+
+# Plan 26-13 (DET-11): the fixed paths into the unknown state, one per call
+# site, so the replay can say which path puts a device there.
+UNKNOWN_REASONS = (
+    "gap",
+    "stuck",
+    "post_gap",
+    "diverge",
+    "overdue",
+    "max_run",
+    "restore",
+    "set_models",
+)
+
+# Plan 26-13 (DET-11, owner pick B1): the unknown exit relative to the
+# household base load.  A rolling window of the last UNKNOWN_BASE_WINDOW_S
+# seconds of finite residual values gives the base level (its
+# UNKNOWN_BASE_PERCENTILE-th percentile, once UNKNOWN_BASE_MIN_SAMPLES finite
+# values are held).  The absolute LOW_RESIDUAL_FRACTION * min_step threshold
+# stays a floor; a device whose base load sits above that floor leaves unknown
+# when the residual is back within LOW_RESIDUAL_FRACTION of the detector's
+# edge threshold of the base level, and the window has come down by at least
+# one edge threshold from its recent high (evidence, never elapsed time).
+UNKNOWN_BASE_WINDOW_S = 1800.0
+UNKNOWN_BASE_PERCENTILE = 10.0
+UNKNOWN_BASE_MIN_SAMPLES = 10
+
+# 26.1 D-25 (c): the block test of a held run widens each phase share range by
+# this much per side, within 0..1.
+HELD_PHASE_TOL = 0.15
+
 # Plan 05-05 (D-15 live proxy): the closed-episode evidence log is bounded so
 # the detector can run forever in HA without growth (RESEARCH Pitfall 7);
 # DeviceRuntime drains it every batch.
@@ -66,6 +110,7 @@ class StateModel:
     dur: tuple[float, float]
     plateau: tuple[float, float, float]
     phase_share: tuple[tuple[str, float, float], ...] | None
+    whole_step: bool = False
 
 
 def _check_finite(values: Iterable[float], what: str) -> None:
@@ -86,8 +131,15 @@ class DeviceModel:
     min_step_w: float
 
     @classmethod
-    def from_artefact(cls, key: str, artefact: Mapping) -> "DeviceModel":
-        """Compile a stored SignatureArtefact v1 dict, rejecting corrupt boxes."""
+    def from_artefact(
+        cls, key: str, artefact: Mapping, *, threshold_w: float | None = None
+    ) -> "DeviceModel":
+        """Compile a stored SignatureArtefact v1 dict, rejecting corrupt boxes.
+
+        D-25 / D-32: with ``threshold_w`` given, a state whose rise p50 lies
+        below the detector's effective edge threshold is refused with a
+        ValueError naming the state; without it the behaviour is unchanged.
+        """
         art = SignatureArtefact.from_dict(artefact)
         if art.kind != "switched":
             raise ValueError(f"artefact kind {art.kind!r} is not detectable in Phase 4")
@@ -127,12 +179,22 @@ class DeviceModel:
                     dur=dur,
                     plateau=plateau,
                     phase_share=phase_share,
+                    whole_step=(st.share_basis == "whole"),
                 )
             )
 
+        if threshold_w is not None:
+            limit = float(threshold_w)
+            for st in states:
+                if st.rise[1] < limit:
+                    raise ValueError(
+                        f"state {st.name!r} rise p50 {st.rise[1]!r} is below the "
+                        f"edge threshold {limit!r}"
+                    )
+
         extraction = art.extraction
         grid_s = int(extraction.get("grid_s", 0) or 0)
-        threshold_w = float(extraction.get("edge_threshold_w", 0.0) or 0.0)
+        stored_threshold_w = float(extraction.get("edge_threshold_w", 0.0) or 0.0)
         max_dur_hi = max(st.dur[1] for st in states)
         max_on_s = min(STUCK_FACTOR * max_dur_hi, float(MAX_PAIR_S))
         min_step_w = min(st.rise[1] for st in states)
@@ -140,7 +202,7 @@ class DeviceModel:
             key=str(key),
             states=tuple(states),
             grid_s=grid_s,
-            threshold_w=threshold_w,
+            threshold_w=stored_threshold_w,
             max_on_s=max_on_s,
             min_step_w=min_step_w,
         )
@@ -253,6 +315,37 @@ def compile_model(key: str, artefact: Mapping) -> DeviceModel | ProgramModel:
     raise ValueError(f"artefact kind {kind!r} is not detectable")
 
 
+def filter_models_by_threshold(
+    models: Iterable[DeviceModel | ProgramModel],
+    artefacts: Mapping[str, Mapping],
+    threshold_w: float,
+) -> tuple[list[DeviceModel | ProgramModel], set[str]]:
+    """D-25 / D-32: drop switched models whose rise p50 is below ``threshold_w``.
+
+    One shared check for the live compile, the mirror and the replay, so the
+    three cannot drift.  ``artefacts`` maps each model key to the stored
+    artefact it was compiled from; a switched model that fails moves to the
+    returned error-key set and is dropped from the kept list.  Program models
+    are not checked here (D-25 covers switched states).  T is the detector's
+    effective threshold, computed by the caller before this pass; it is never
+    recomputed after a model moves to the errors.
+    """
+    kept: list[DeviceModel | ProgramModel] = []
+    errors: set[str] = set()
+    limit = float(threshold_w)
+    for model in models:
+        if isinstance(model, DeviceModel):
+            artefact = artefacts.get(model.key)
+            if artefact is not None:
+                try:
+                    DeviceModel.from_artefact(model.key, artefact, threshold_w=limit)
+                except ValueError:
+                    errors.add(model.key)
+                    continue
+        kept.append(model)
+    return kept, errors
+
+
 def _fall_box_match(box: tuple[float, float, float], delta: float) -> bool:
     """score.py negative-bound fall rule (inclusive bounds)."""
     lo, _, hi = box
@@ -290,6 +383,19 @@ def state_keys(data: Mapping | None) -> frozenset[str]:
 
 
 @dataclass(frozen=True, slots=True)
+class SettledRun:
+    """One held switch-on decided at its switch-off (26.1 D-16, D-17).
+
+    ``start_ts`` is the grid time of the sample before the switch-on. There is
+    no end time: the run ends on the step that reports it.
+    """
+
+    key: str
+    start_ts: float
+    energy_wh: float
+
+
+@dataclass(frozen=True, slots=True)
 class StepResult:
     """One grid step's attribution outcome."""
 
@@ -308,6 +414,9 @@ class StepResult:
     # 0 so every existing caller and comparison keeps working.
     overlap_refused: int = 0
     joint_attributed: int = 0
+    # 26.1 D-16/D-17: the held runs settled on this step. Their energy is part
+    # of ``energy_wh_delta`` too.
+    settled: tuple[SettledRun, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -348,6 +457,7 @@ class _Runtime:
         "rise_delta",
         "rise_index",
         "rise_shares",
+        "rise_shares_whole",
         "nan_seen",
         "just_on",
         "episode_start_wh",
@@ -370,6 +480,8 @@ class _Runtime:
         # clear_run (lifetime counters, like `unattributed`).
         "overlap_refused",
         "joint_attributed",
+        # 26.1 D-14: runs settled at the switch-off, a lifetime counter too
+        "overlap_resolved",
     )
 
     def __init__(self) -> None:
@@ -387,6 +499,7 @@ class _Runtime:
         self.rise_delta = 0.0
         self.rise_index: int | None = None
         self.rise_shares: tuple[float, float, float] | None = None
+        self.rise_shares_whole: tuple[float, float, float] | None = None
         self.nan_seen = False
         self.just_on = False
         self.episode_start_wh = 0.0
@@ -406,6 +519,7 @@ class _Runtime:
         self.in_box_ticks = 0
         self.overlap_refused = 0
         self.joint_attributed = 0
+        self.overlap_resolved = 0
 
     def clear_run(self) -> None:
         """Reset every ON/unknown transition counter and episode buffer."""
@@ -416,6 +530,7 @@ class _Runtime:
         self.plateau = []
         self.rise_index = None
         self.rise_shares = None
+        self.rise_shares_whole = None
         self.nan_seen = False
         self.just_on = False
         self.program_phase = "idle"
@@ -433,13 +548,39 @@ class _Runtime:
         self.in_box_ticks = 0
 
 
+@dataclass(slots=True)
+class _HeldRun:
+    """One switch-on held until its switch-off decides it (26.1 D-01, D-06).
+
+    ``keys`` are the held devices and ``competing`` is the refusal as ``pick``
+    returned it, counted only if the run is finally refused (D-13). ``rt`` is a
+    scratch runtime for the box check; it is never one of the detector's
+    runtimes, so no device is switched on. ``samples`` holds, per reading of the
+    run, ``(sample index, reading, what the devices already on leave over)``.
+    ``parts`` are the unexplained switch-offs of another size, ``(edge index,
+    |delta|)``, kept to see a switch-off in steps (D-08), and ``cap_s`` is the
+    longest learned duration among the held devices (D-11). ``rt.low_count``
+    counts the readings that say the load is gone. ``counted_at`` is the index
+    of the step that processed the switch-on, for the overlap report (D-13).
+    """
+
+    keys: tuple[str, ...]
+    competing: tuple[tuple[str, ...], ...]
+    rt: _Runtime
+    cap_s: float
+    counted_at: int
+    samples: list[tuple[int, float, float]] = field(default_factory=list)
+    parts: list[tuple[int, float]] = field(default_factory=list)
+
+
 class OnlineDetector:
     """Streaming box-based attribution over a gridded residual (D-06..D-09).
 
     ``unknown=`` seeds the D-28/D-29 unknown flag (parked for keys without a
     model).  One private helper ``_enter_unknown`` is the only way into the
-    unknown state; one helper ``_low_residual_due`` owns the D-29b/D-30a
-    predicate; one helper ``_post_gap_check`` is the one-shot D-31 check.
+    unknown state; ``_low_residual_due`` owns the D-29b (ON) predicate and
+    ``_unknown_residual_due`` the D-30a/DET-11 unknown exit at the rolling
+    base level; one helper ``_post_gap_check`` is the one-shot D-31 check.
     """
 
     def __init__(
@@ -450,7 +591,13 @@ class OnlineDetector:
         threshold_w: float,
         suppress_alignment: bool = True,
         unknown: Iterable[str] = (),
+        legacy_phase_read: str = LEGACY_PHASE_READ,
     ) -> None:
+        if legacy_phase_read not in ("first", "either"):
+            raise ValueError(
+                f"legacy_phase_read must be 'first' or 'either', got {legacy_phase_read!r}"
+            )
+        self._legacy_phase_read = legacy_phase_read
         self._grid_s = int(grid_s)
         self._threshold_w = float(threshold_w)
         self._edges = StreamEdges(self._threshold_w, suppress_alignment)
@@ -464,6 +611,16 @@ class OnlineDetector:
         self._runtimes: dict[str, _Runtime] = {}
         self._energy: dict[str, float] = {}
         self._unattributed_total = 0
+        # DET-11: per-device count of every entry into the unknown state, by
+        # path. In memory only: never written to state().
+        self._unknown_entries: dict[str, dict[str, int]] = {}
+        # DET-11 (B1): rolling window of recent finite residual values, the
+        # base-level estimate for the unknown exit (persisted in state()).
+        base_window_len = max(
+            UNKNOWN_BASE_MIN_SAMPLES,
+            int(round(UNKNOWN_BASE_WINDOW_S / max(self._grid_s, 1))),
+        )
+        self._base_window: deque[float] = deque(maxlen=base_window_len)
         self._forced_off = 0
         self._overlap_refused_total = 0
         self._joint_attributed_total = 0
@@ -475,10 +632,26 @@ class OnlineDetector:
         self._ring: deque[tuple[int, float, float, tuple | None]] = deque(maxlen=4)
         self._episode_log: dict[str, list] = {}
         self._closed_log: deque[ClosedEpisode] = deque(maxlen=CLOSED_LOG_MAX)
+        # D-29 Z1: the bounded record of consecutive unmatched fall edges
+        # (edge index, |fall|) for the one switched device currently ON.
+        self._fall_ramp_key: str | None = None
+        self._fall_ramp: list[tuple[int, float]] = []
+        # 26.1 D-06: at most one held run; D-17: the runs settled since the
+        # last report.
+        self._held_run: _HeldRun | None = None
+        self._settled: list[SettledRun] = []
+        # D-13: the switch-on indices of held runs refused later, drained only
+        # by the overlap report, so it is bounded
+        self._late_overlap: deque[int] = deque(maxlen=CLOSED_LOG_MAX)
         for key in unknown:
             self._runtime(str(key)).unknown = True
 
     # -- internal helpers -------------------------------------------------
+
+    def _reset_fall_ramp(self) -> None:
+        """Clear the D-29 Z1 consecutive unmatched-fall record."""
+        self._fall_ramp_key = None
+        self._fall_ramp = []
 
     def _runtime(self, key: str) -> _Runtime:
         rt = self._runtimes.get(key)
@@ -488,21 +661,72 @@ class OnlineDetector:
             self._energy.setdefault(key, 0.0)
         return rt
 
-    def _enter_unknown(self, key: str) -> None:
-        """Single entry point into the D-28/D-29/D-42 unknown state."""
+    def _enter_unknown(self, key: str, reason: str) -> None:
+        """Single entry point into the D-28/D-29/D-42 unknown state.
+
+        ``reason`` is one of ``UNKNOWN_REASONS``; every real entry (not an
+        already-unknown device) is counted per device and path in memory.
+        """
+        if reason not in UNKNOWN_REASONS:
+            raise ValueError(
+                f"unknown reason {reason!r} is not one of {UNKNOWN_REASONS}"
+            )
         rt = self._runtime(key)
         was_on = rt.on
         rt.clear_run()
         rt.program_phase = "unknown"
         if not rt.unknown:
             rt.unknown = True
+            counts = self._unknown_entries.setdefault(key, {})
+            counts[reason] = counts.get(reason, 0) + 1
             if was_on:
                 self._forced_off += 1
+            # 26.1 D-08, D-25 (b): a held device that becomes unknown ends the
+            # held run; one that already was unknown does not get here
+            if self._held_run is not None and key in self._held_run.keys:
+                self._drop_held_run()
 
     def _low_residual_due(self, key: str, value: float, step_w: float) -> bool:
-        """One predicate+persistence for the D-29b (ON) and D-30a (unknown) rules."""
+        """D-29b (ON): LOW_RESIDUAL_STEPS samples under 0.5 x the ON power."""
         rt = self._runtime(key)
         if math.isnan(value) or value >= LOW_RESIDUAL_FRACTION * step_w:
+            rt.low_count = 0
+            return False
+        rt.low_count += 1
+        return rt.low_count >= LOW_RESIDUAL_STEPS
+
+    def _base_level(self) -> float | None:
+        """DET-11 (B1): rolling low percentile of the recent finite residual."""
+        if len(self._base_window) < UNKNOWN_BASE_MIN_SAMPLES:
+            return None
+        values = sorted(self._base_window)
+        k = (len(values) - 1) * UNKNOWN_BASE_PERCENTILE / 100.0
+        lo = int(math.floor(k))
+        hi = int(math.ceil(k))
+        if lo == hi:
+            return values[lo]
+        return values[lo] + (values[hi] - values[lo]) * (k - lo)
+
+    def _unknown_exit_threshold(self, step_w: float) -> float:
+        """D-30a / DET-11 (B1): residual level under which an unknown device is low.
+
+        The absolute 0.5 x step threshold stays a floor; with the rolling base
+        level known (and the window come down from a higher level by at least
+        one edge threshold), the residual is low when it is back within half
+        the detector's edge threshold of the base level.
+        """
+        threshold = LOW_RESIDUAL_FRACTION * step_w
+        base = self._base_level()
+        if base is not None and max(self._base_window) - base >= self._threshold_w:
+            threshold = max(
+                threshold, base + LOW_RESIDUAL_FRACTION * self._threshold_w
+            )
+        return threshold
+
+    def _unknown_residual_due(self, key: str, value: float, step_w: float) -> bool:
+        """D-30a / DET-11 (B1): LOW_RESIDUAL_STEPS finite samples at the low level."""
+        rt = self._runtime(key)
+        if math.isnan(value) or value >= self._unknown_exit_threshold(step_w):
             rt.low_count = 0
             return False
         rt.low_count += 1
@@ -515,7 +739,7 @@ class OnlineDetector:
             if rt is not None and (rt.on or rt.unknown):
                 continue
             if value >= LOW_RESIDUAL_FRACTION * model.min_step_w:
-                self._enter_unknown(key)
+                self._enter_unknown(key, "post_gap")
         self._post_gap_armed = False
 
     def _ring_at(self, index: int) -> tuple[float, float, tuple | None] | None:
@@ -524,28 +748,47 @@ class OnlineDetector:
                 return entry
         return None
 
-    def _edge_phase_ok(self, state: StateModel, edge_index: int) -> bool:
-        """Phase-share gate mirroring compute_features/score.replay."""
-        if state.phase_share is None:
-            return True
+    def _shares_at(
+        self, edge_index: int, offset: int
+    ) -> tuple[float, float, float] | None:
+        """Phase shares between ``edge_index`` and ``edge_index + offset``."""
         pre = self._ring_at(edge_index)
-        post = self._ring_at(edge_index + 1)
+        post = self._ring_at(edge_index + offset)
         if pre is None or post is None or pre[3] is None or post[3] is None:
-            return True  # no live phases: check skipped
-        tot = 0.0
-        comps = []
-        for k in range(3):
-            d = abs(float(post[3][k]) - float(pre[3][k]))
-            comps.append(d)
-            tot += d
-        if tot <= 0.0:
-            return True  # shares NaN: constraint skipped, as score.replay
-        shares = {"l1": comps[0] / tot, "l2": comps[1] / tot, "l3": comps[2] / tot}
-        for ph, plo, phi in state.phase_share:
-            sh = shares[ph]
-            if not (plo <= sh <= phi):
+            return None
+        return phase_shares(pre[3], post[3])
+
+    @staticmethod
+    def _shares_ok(
+        state: StateModel, shares: tuple[float, float, float] | None
+    ) -> bool:
+        """True when one reading fits the state's phase ranges; None skips the check."""
+        if shares is None:
+            return True
+        by_phase = {"l1": shares[0], "l2": shares[1], "l3": shares[2]}
+        for ph, plo, phi in state.phase_share or ():
+            if not (plo <= by_phase[ph] <= phi):
                 return False
         return True
+
+    def _edge_phase_ok(self, state: StateModel, edge) -> bool:
+        """Phase-share gate over the shared phase_shares arithmetic (DET-05).
+
+        A state stamped ``share_basis: "whole"`` reads the whole step
+        (``edge.index + edge.span``); a legacy state reads the first difference
+        (``edge.index + 1``), or, under ``legacy_phase_read="either"``, passes
+        when either reading is inside its range.  None means 'check skipped'.
+        """
+        if state.phase_share is None:
+            return True
+        first = self._shares_at(edge.index, 1)
+        if state.whole_step:
+            return self._shares_ok(state, self._shares_at(edge.index, edge.span))
+        if self._legacy_phase_read == "either":
+            return self._shares_ok(state, first) or self._shares_ok(
+                state, self._shares_at(edge.index, edge.span)
+            )
+        return self._shares_ok(state, first)
 
     # -- program runtime (DET-02, D-01..D-04 as amended by D-42) -------------
 
@@ -572,6 +815,7 @@ class OnlineDetector:
         rt.rise_delta = delta
         rt.rise_index = edge.index
         rt.rise_shares = None
+        rt.rise_shares_whole = None
         rt.edge_ts = rt.stage_since_ts
         rt.low_count = 0
         rt.just_on = False
@@ -607,7 +851,9 @@ class OnlineDetector:
         rt.on_w = reported_level(measured, model.stages[new_stage].level)
         rt.level_w = measured
 
-    def _program_diverge(self, key: str, model: ProgramModel, rt: _Runtime) -> None:
+    def _program_diverge(
+        self, key: str, model: ProgramModel, rt: _Runtime, reason: str
+    ) -> None:
         """D-04/D-42: a diverging, abandoned or decaying run enters the unknown state."""
         score = rt.in_box_ticks / rt.run_ticks if rt.run_ticks > 0 else 0.0
         self._closed_log.append(
@@ -619,7 +865,7 @@ class OnlineDetector:
                 unattributed=int(rt.unattributed),
             )
         )
-        self._enter_unknown(key)
+        self._enter_unknown(key, reason)
 
     def _program_end(self, key: str, model: ProgramModel, rt: _Runtime, edge) -> None:
         """Matched terminal fall (D-42 proven-off): verified close, then OFF at 0 W."""
@@ -659,7 +905,10 @@ class OnlineDetector:
         model = self._programs[key]
         rt = self._runtime(key)
         pre = self._ring_at(edge.index)
-        if rt.program_phase == "idle":
+        if rt.program_phase == "idle" or rt.unknown:
+            # DET-11 (B2): an unknown program re-arms on an unambiguous
+            # stage-1 entry rise exactly like an idle one (_program_start
+            # clears the unknown flag and resets the run).
             self._program_start(key, model, edge, delta)
             return
         if stage is not None:
@@ -700,7 +949,15 @@ class OnlineDetector:
         for key, model in self._programs.items():
             rt = self._runtime(key)
             if rt.unknown:
-                continue  # an unknown program offers no rise explanations
+                # DET-11 (B2): an unknown program re-arms on an unambiguous
+                # stage-1 entry rise: it offers the stage-1 entry box as a
+                # singleton candidate when the delta lies inside it and does
+                # not join the subset pool otherwise.
+                box = model.stages[0].entry
+                if box[0] <= delta <= box[2]:
+                    singletons.append((_norm_distance(delta, box), key, True))
+                    explanations.append((key, 0, box))
+                continue
             if rt.program_phase == "idle":
                 boxes = [(0, model.stages[0].entry)]
             elif rt.program_phase in ("pending", "running"):
@@ -754,8 +1011,9 @@ class OnlineDetector:
                 continue
             if rt.unknown:
                 # D-42 proven-off exit: the P4 D-30a sustained-low-remainder
-                # rule, counted from the unknown entry (clear_run resets it).
-                if self._low_residual_due(key, value, model.min_step_w):
+                # rule, counted from the unknown entry (clear_run resets it),
+                # relative to the rolling base level (DET-11, B1).
+                if self._unknown_residual_due(key, value, model.min_step_w):
                     rt.unknown = False
                     rt.clear_run()
                 continue
@@ -786,10 +1044,11 @@ class OnlineDetector:
             # running
             rt.level_w = measured
             time_in = grid_ts - rt.stage_since_ts
-            if stage_overdue(time_in, st.dur, STUCK_FACTOR) or (
-                grid_ts - rt.run_start_ts > model.max_run_s
-            ):
-                self._program_diverge(key, model, rt)
+            if stage_overdue(time_in, st.dur, STUCK_FACTOR):
+                self._program_diverge(key, model, rt, "overdue")
+                continue
+            if grid_ts - rt.run_start_ts > model.max_run_s:
+                self._program_diverge(key, model, rt, "max_run")
                 continue
             if in_box(measured, st.level):
                 rt.in_box_ticks += 1
@@ -812,14 +1071,14 @@ class OnlineDetector:
                 rt.out_steps += 1
                 rt.advance_steps = 0
                 if rt.out_steps >= PROGRAM_DIVERGE_STEPS:
-                    self._program_diverge(key, model, rt)
+                    self._program_diverge(key, model, rt, "diverge")
                     continue
             rt.on_w = reported_level(measured, st.level)
 
     # -- edge attribution --------------------------------------------------
 
     def _best_rise_state(
-        self, model: DeviceModel, edge_index: int, delta: float
+        self, model: DeviceModel, edge, delta: float
     ) -> tuple[int, tuple[float, float, float]] | None:
         """The best-fitting phase-passing rise state (subset explanation box).
 
@@ -830,12 +1089,243 @@ class OnlineDetector:
         cands = [
             (_norm_distance(delta, st.rise), si, st.rise)
             for si, st in enumerate(model.states)
-            if self._edge_phase_ok(st, edge_index)
+            if self._edge_phase_ok(st, edge)
         ]
         if not cands:
             return None
         _dist, si, box = min(cands, key=lambda c: (c[0], c[1]))
         return si, box
+
+    @staticmethod
+    def _reference_state(model: DeviceModel, delta: float) -> tuple[int, float]:
+        """Power reference state of a switch-on and the power reported for it.
+
+        D-06: the state with the nearest rise p50 over all states. The measured
+        step is reported when it lies inside that state's box, otherwise the box
+        p50 bounds the reported power.
+        """
+        si = min(
+            range(len(model.states)),
+            key=lambda i: (abs(delta - model.states[i].rise[1]), i),
+        )
+        lo, p50, hi = model.states[si].rise
+        return si, delta if (lo <= delta <= hi) else p50
+
+    # -- held runs (26.1 D-01..D-18) -----------------------------------------
+
+    def _holdable_keys(
+        self,
+        singletons: list[tuple[float, str, bool]],
+        competing: tuple[tuple[str, ...], ...],
+    ) -> tuple[str, ...] | None:
+        """The devices a refused switch-on is held for, or None (D-01, D-02).
+
+        It is held only when every competitor is a single switched device.
+        ``pick``'s payload holds every containing single device, and every
+        containing program and combination within the margin; no program or
+        combination that misses the step is offered, so a near miss is always a
+        single switched device. ``pick`` does not return the near misses, so
+        they are added here (case b, and blockers in case a).
+        """
+        if not all(len(e) == 1 and e[0] in self._models for e in competing):
+            return None
+        best = min(dist for dist, key, _c in singletons if (key,) in competing)
+        near = {
+            key
+            for dist, key, contains in singletons
+            if not contains and dist - best < AMBIGUITY_MARGIN
+        }
+        return tuple(sorted({entry[0] for entry in competing} | near))
+
+    def _hold_run(
+        self,
+        keys: tuple[str, ...],
+        competing: tuple[tuple[str, ...], ...],
+        edge,
+        delta: float,
+    ) -> None:
+        """Hold an unclear switch-on for its switch-off (D-01, D-06).
+
+        Everything about the switch-on is read now, because the ring keeps only
+        4 entries.
+        """
+        rt = _Runtime()
+        pre = self._ring_at(edge.index)
+        rt.pre_edge = pre[2] if pre is not None else math.nan
+        rt.edge_ts = pre[1] if pre is not None else None
+        rt.rise_delta = delta
+        rt.rise_index = edge.index
+        rt.rise_shares, rt.rise_shares_whole = self._rise_shares(
+            edge.index, edge.span
+        )
+        rt.nan_seen = not math.isfinite(rt.pre_edge)
+        longest = max(st.dur[1] for key in keys for st in self._models[key].states)
+        self._held_run = _HeldRun(
+            keys=keys,
+            competing=competing,
+            rt=rt,
+            cap_s=min(longest, float(MAX_PAIR_S)),
+            counted_at=self._index,
+        )
+
+    def _widened_state(self, state: StateModel) -> StateModel:
+        """A copy of one state's box for the block test (D-04, D-05, D-25 c).
+
+        Watts and duration widen by the capture-preview tolerances. A state
+        without a phase range keeps none, so it skips the phase check when it
+        blocks as well as when it wins (D-05).
+        """
+
+        def _watts(box: tuple[float, float, float]) -> tuple[float, float, float]:
+            lo, p50, hi = box
+            floor = self._threshold_w / 2.0
+            new_lo = lo - max(PREVIEW_W_TOL * abs(lo), floor)
+            new_hi = hi + max(PREVIEW_W_TOL * abs(hi), floor)
+            if hi <= 0:
+                # A positive upper bound would switch _fall_box_match to its
+                # absolute rule and the widened box would stop blocking.
+                new_hi = min(new_hi, 0.0)
+            return (new_lo, p50, new_hi)
+
+        lo, hi = state.dur
+        phase_share = state.phase_share
+        if phase_share is not None:
+            phase_share = tuple(
+                (
+                    ph,
+                    max(0.0, plo - HELD_PHASE_TOL),
+                    min(1.0, phi + HELD_PHASE_TOL),
+                )
+                for ph, plo, phi in phase_share
+            )
+        return replace(
+            state,
+            rise=_watts(state.rise),
+            fall=_watts(state.fall),
+            plateau=_watts(state.plateau),
+            dur=(
+                max(0.0, lo - max(PREVIEW_DUR_TOL * lo, float(self._grid_s))),
+                hi + max(PREVIEW_DUR_TOL * hi, float(self._grid_s)),
+            ),
+            phase_share=phase_share,
+        )
+
+    def _decide_held_run(self, edge) -> bool:
+        """Settle the held run at this switch-off, or drop it (D-03, D-04, D-10).
+
+        The winner is the only held device whose widened box the run passes, and
+        it must pass its real box too. Anything else is refused, without a guess
+        (D-18); so is a run without one stored reading. True when it was settled.
+        """
+        held = self._held_run
+        rt = held.rt
+        samples = [s for s in held.samples if s[0] <= edge.index]
+        if samples:
+            rt.plateau = [value for _i, value, _left in samples]
+            passing = []
+            for key in held.keys:
+                model = self._models[key]
+                widened = tuple(self._widened_state(st) for st in model.states)
+                if self._verify_episode(rt, model, edge, states=widened):
+                    passing.append(key)
+            if len(passing) == 1 and self._verify_episode(
+                rt, self._models[passing[0]], edge
+            ):
+                self._settle_held_run(passing[0], samples, edge)
+                return True
+        self._drop_held_run()
+        return False
+
+    def _settle_held_run(
+        self, key: str, samples: list[tuple[int, float, float]], edge
+    ) -> None:
+        """Book the whole run on the one device left (D-13, D-15, D-17).
+
+        The device gets its step from switch-on to switch-off, but never more
+        than the devices already on leave over at that reading; a half-way
+        reading therefore counts with the smaller value. No ``ClosedEpisode``:
+        settled runs do not feed the drift check.
+        """
+        held, self._held_run = self._held_run, None
+        rt = held.rt
+        rt.state_index, rt.on_w = self._reference_state(
+            self._models[key], rt.rise_delta
+        )
+        energy_wh = (
+            sum(min(rt.on_w, left) for _i, _value, left in samples)
+            * self._grid_s
+            / 3600.0
+        )
+        device = self._runtime(key)
+        if device.unknown:
+            device.unknown = False  # D-25 (b)
+            device.clear_run()
+        device.overlap_resolved += 1  # D-14
+        self._energy[key] = self._energy.get(key, 0.0) + energy_wh
+        self._settled.append(
+            SettledRun(key=key, start_ts=float(rt.edge_ts), energy_wh=energy_wh)
+        )
+        self._episode_log.setdefault(key, []).append(
+            self._make_episode(rt, edge, energy_wh)
+        )
+
+    def _drop_held_run(self) -> None:
+        """End the held run without a settlement and count it once (D-13).
+
+        The record is cleared before anything is counted.
+        """
+        held, self._held_run = self._held_run, None
+        if held is not None:
+            self._refuse_edge(held.competing)
+            if len(held.competing) >= 2:
+                self._late_overlap.append(held.counted_at)
+
+    @staticmethod
+    def _about_held_size(held: _HeldRun, watts: float) -> bool:
+        """True when ``watts`` is about the held step (the pairing tolerance)."""
+        step = held.rt.rise_delta
+        return abs(watts - step) <= max(PAIR_TOL * step, PAIR_ABS_W)
+
+    def _note_held_part(self, edge_index: int, fall_abs: float) -> None:
+        """Keep an unexplained switch-off of another size (D-08).
+
+        Two or more of them within ``UNMATCHED_FALL_WINDOW`` that add up to
+        about the held size are the held load switching off in steps.
+        """
+        held = self._held_run
+        held.parts = [
+            (i, fall)
+            for i, fall in held.parts
+            if edge_index - i <= UNMATCHED_FALL_WINDOW
+        ]
+        held.parts.append((edge_index, fall_abs))
+        total = sum(fall for _i, fall in held.parts)
+        if len(held.parts) >= 2 and self._about_held_size(held, total):
+            self._drop_held_run()
+
+    def _check_held_run(self, value: float) -> None:
+        """The two ends of a held run that no edge announces (D-08, D-11).
+
+        The load is gone when ``LOW_RESIDUAL_STEPS`` readings are below
+        ``LOW_RESIDUAL_FRACTION`` of the held step, whatever the level before
+        it was. The run is too long once the longest learned duration has
+        passed; the switch-off edge arrives late, so ``MERGE_SAMPLES + 1`` grid
+        steps are added (D-25 d).
+        """
+        held = self._held_run
+        if held is None:
+            return
+        rt = held.rt
+        if value < LOW_RESIDUAL_FRACTION * rt.rise_delta:
+            rt.low_count += 1
+        else:
+            rt.low_count = 0
+        elapsed = (self._index - 1 - rt.rise_index) * self._grid_s
+        limit = held.cap_s + (MERGE_SAMPLES + 1) * self._grid_s
+        if rt.low_count >= LOW_RESIDUAL_STEPS or elapsed > limit:
+            self._drop_held_run()
+
+    # -- switched attribution ---------------------------------------------------
 
     def _attribute_rise(
         self,
@@ -856,16 +1346,7 @@ class OnlineDetector:
         rt = self._runtime(key)
         rt.unknown = False
         rt.on = True
-        # Power reference state: nearest rise p50 over all states (D-06).  The
-        # measured step is reported when it lies inside that state's box,
-        # otherwise the box p50 bounds the reported power.
-        ref_si = min(
-            range(len(model.states)),
-            key=lambda si: (abs(delta - model.states[si].rise[1]), si),
-        )
-        rt.state_index = ref_si
-        lo, p50, hi = model.states[ref_si].rise
-        rt.on_w = delta if (lo <= delta <= hi) else p50
+        rt.state_index, rt.on_w = self._reference_state(model, delta)
         if on_w is not None:
             rt.on_w = float(on_w)
         pre = self._ring_at(edge.index)
@@ -873,7 +1354,9 @@ class OnlineDetector:
         rt.edge_ts = pre[1] if pre is not None else None
         rt.rise_delta = delta if rise_delta is None else float(rise_delta)
         rt.rise_index = edge.index
-        rt.rise_shares = self._rise_shares(edge.index)
+        rt.rise_shares, rt.rise_shares_whole = self._rise_shares(
+            edge.index, edge.span
+        )
         rt.nan_seen = not math.isfinite(rt.pre_edge)
         rt.low_count = 0
         rt.just_on = True
@@ -901,7 +1384,18 @@ class OnlineDetector:
         self._unattributed_total += 1
 
     def _process_rise(self, edge) -> None:
+        # D-29 Z1: any rise edge (for example another load switching on)
+        # resets the unmatched-fall record; falls across a rise are not summed.
+        self._reset_fall_ramp()
         delta = edge.delta_w
+        # 26.1 D-07, D-08: a load of about the held size switching on ends the
+        # held run, whoever gets it; switch-offs before a rise are not summed
+        held = self._held_run
+        had_held = held is not None
+        if held is not None:
+            held.parts = []
+            if self._about_held_size(held, delta):
+                self._drop_held_run()
         # ONE candidate list (D-41): the existing singleton loop stays the
         # producer of the singleton entries (k = 1, no penalty), the subset
         # search adds every containing 2..3 explanation of the prefiltered pool.
@@ -921,10 +1415,10 @@ class OnlineDetector:
                 si
                 for si, st in enumerate(model.states)
                 if st.rise[0] <= delta <= st.rise[2]
-                and self._edge_phase_ok(st, edge.index)
+                and self._edge_phase_ok(st, edge)
             ]
             singletons.append((dist, key, bool(states)))
-            best = self._best_rise_state(model, edge.index, delta)
+            best = self._best_rise_state(model, edge, delta)
             if best is not None:
                 si, box = best
                 explanations.append((key, si, box))
@@ -940,10 +1434,22 @@ class OnlineDetector:
             self._unattributed_total += 1
             return
         if action == "refuse":
+            keys = self._holdable_keys(singletons, payload)
+            if keys is not None:
+                if not had_held:
+                    # 26.1 D-01: decided at the switch-off, counted only if it
+                    # is refused there (D-13)
+                    self._hold_run(keys, payload, edge, delta)
+                    return
+                # D-09, D-25 (a): a second unclear switch-on ends the held run
+                # and is not held either
+                self._drop_held_run()
             self._refuse_edge(payload)
             return
 
         keys = payload[0]
+        if self._held_run is not None and set(keys) & set(self._held_run.keys):
+            self._drop_held_run()  # D-08: a held device is detected on its own
         if len(keys) == 1:
             target_key = keys[0]
             if target_key in self._programs:
@@ -966,20 +1472,42 @@ class OnlineDetector:
                 self._attribute_rise(key, edge, delta, on_w=shares[key])
         self._joint_attributed_total += 1
 
-    def _rise_shares(self, edge_index: int) -> tuple[float, float, float] | None:
-        pre = self._ring_at(edge_index)
-        post = self._ring_at(edge_index + 1)
-        if pre is None or post is None or pre[3] is None or post[3] is None:
+    def _rise_shares(
+        self, edge_index: int, span: int = 1
+    ) -> tuple[
+        tuple[float, float, float] | None, tuple[float, float, float] | None
+    ]:
+        """(first-difference, whole-step) rise phase shares; None skips the check."""
+        first = self._shares_at(edge_index, 1)
+        whole = self._shares_at(edge_index, span) if span != 1 else first
+        return first, whole
+
+    def _ramp_with(
+        self, edge, fall_abs: float
+    ) -> tuple[str, list[tuple[int, float]], bool] | None:
+        """The D-29 Z1 record with this fall added; nothing is changed.
+
+        Returns ``(key, record, closes)`` while exactly one switched device is
+        ON, else None; ``closes`` says the summed falls are within that
+        device's pairing tolerance.
+        """
+        on_keys = [
+            key
+            for key in self._models
+            if key in self._runtimes and self._runtimes[key].on
+        ]
+        if len(on_keys) != 1:
             return None
-        tot = 0.0
-        comps = []
-        for k in range(3):
-            d = abs(float(post[3][k]) - float(pre[3][k]))
-            comps.append(d)
-            tot += d
-        if tot <= 0.0:
-            return None
-        return (comps[0] / tot, comps[1] / tot, comps[2] / tot)
+        key = on_keys[0]
+        rt = self._runtimes[key]
+        parts = self._fall_ramp if self._fall_ramp_key == key else []
+        parts = [
+            (i, fall) for i, fall in parts if edge.index - i <= UNMATCHED_FALL_WINDOW
+        ]
+        parts.append((edge.index, fall_abs))
+        total = sum(fall for _index, fall in parts)
+        tol = max(PAIR_TOL * rt.on_w, PAIR_ABS_W)
+        return key, parts, abs(total - rt.on_w) <= tol
 
     def _process_fall(self, edge) -> None:
         delta = edge.delta_w
@@ -987,6 +1515,7 @@ class OnlineDetector:
         singletons: list[tuple[float, str, bool]] = []
         explanations: list[Explanation] = []
         unknown_candidates: list[str] = []
+        tol_matches: list[str] = []
         for key, model in self._models.items():
             rt = self._runtimes.get(key)
             if rt is None:
@@ -996,6 +1525,10 @@ class OnlineDetector:
                 # search (minus on_w widened by the pairing tolerance), while
                 # the singleton entry keeps today's fall-box + tolerance gate.
                 tol = max(PAIR_TOL * rt.on_w, PAIR_ABS_W)
+                if abs(fall_abs - rt.on_w) <= tol:
+                    # DET-10 / D-18: ON device whose power the fall matches
+                    # within the pairing tolerance (used only when no candidate).
+                    tol_matches.append(key)
                 explanations.append(
                     (key, rt.state_index, (-(rt.on_w + tol), -rt.on_w, -(rt.on_w - tol)))
                 )
@@ -1039,9 +1572,63 @@ class OnlineDetector:
         pool = prefilter(delta, explanations, JOINT_PREFILTER)
         subsets = best_subsets(delta, pool, relative=True)
         candidates_n = len(singletons) + len(unknown_candidates) + len(subsets)
+
+        # 26.1 D-06, D-08, D-10: the devices already on decide first. The first
+        # switch-off of about the held size decides the held run, unless one of
+        # them or an unknown device outside the held ones can explain it too
+        # (D-25 e).
+        held = self._held_run
+        if held is not None:
+            ramp = None if unknown_candidates else self._ramp_with(edge, fall_abs)
+            on_claims = bool(singletons or subsets or tol_matches) or (
+                ramp is not None and ramp[2]
+            )
+            if self._about_held_size(held, fall_abs):
+                if on_claims or any(k not in held.keys for k in unknown_candidates):
+                    self._drop_held_run()
+                elif self._decide_held_run(edge):
+                    # D-06: a settled run uses the switch-off up, but it may
+                    # also be the first step of an ON device's switch-off, so
+                    # the Z1 record ends up as without the held run
+                    if ramp is None:
+                        self._reset_fall_ramp()
+                    else:
+                        self._fall_ramp_key, self._fall_ramp = ramp[0], ramp[1]
+                    return
+            elif not on_claims and not unknown_candidates:
+                self._note_held_part(edge.index, fall_abs)
+
         if candidates_n == 0:
+            # DET-10 / D-18: a switch-off matching exactly one ON device within
+            # the pairing tolerance (no other candidate) closes that device
+            # unverified at once (T-26-20: two ON devices within tolerance stay
+            # refused and counted).
+            if len(tol_matches) == 1:
+                self._reset_fall_ramp()
+                self._finish_on_episode(tol_matches[0], edge, force_unverified=True)
+                return
+            # D-29 Z1 (owner pick z1-sum-falls window=MERGE_SAMPLES+1):
+            # consecutive unmatched falls within the window are summed while
+            # exactly one switched device is ON and nothing else explains
+            # them; the device closes unverified when the sum is within its
+            # pairing tolerance.  Two or more ON devices, and a fall with no ON
+            # device, never sum (Pitfall 10).
+            ramp = self._ramp_with(edge, fall_abs)
+            if ramp is not None:
+                key, parts, closes = ramp
+                self._fall_ramp_key, self._fall_ramp = key, parts
+                if closes:
+                    self._reset_fall_ramp()
+                    self._finish_on_episode(key, edge, force_unverified=True)
+                    return
+                self._unattributed_total += 1
+                return
+            self._reset_fall_ramp()
             self._unattributed_total += 1
             return
+
+        # Any candidate (explained, refused or unknown) resets the Z1 record.
+        self._reset_fall_ramp()
 
         if unknown_candidates:
             # D-07 literal: a fall with an unknown device among >= 2 candidates
@@ -1097,16 +1684,37 @@ class OnlineDetector:
                 self._finish_on_episode(key, edge, fall_delta=shares[key])
         self._joint_attributed_total += 1
 
-    def _finish_on_episode(self, key: str, edge, *, fall_delta: float | None = None) -> None:
+    def _finish_on_episode(
+        self,
+        key: str,
+        edge,
+        *,
+        fall_delta: float | None = None,
+        force_unverified: bool = False,
+    ) -> None:
         """Attributed fall: verify against the full box rule, then turn OFF.
 
         ``fall_delta`` is the D-36 split share of a jointly attributed fall;
         without it the whole edge delta is verified, exactly as before.
+        ``force_unverified`` is the DET-10/D-18 close of an unmatched fall
+        (no box matched, only the pairing tolerance): it takes the unverified
+        branch directly, which drops the DET-09 pending bucket via clear_run.
         """
         rt = self._runtime(key)
         model = self._models[key]
-        verified = self._verify_episode(rt, model, edge, fall_delta=fall_delta)
+        verified = (
+            False
+            if force_unverified
+            else self._verify_episode(rt, model, edge, fall_delta=fall_delta)
+        )
+        committed = 0.0
         if verified:
+            # D-21: a verified matching fall commits any held bucket first, so
+            # the episode energy equals 0.8.0's value and nothing is lost.
+            if rt.pending_wh > 0.0:
+                committed = rt.pending_wh
+                rt.pending_wh = 0.0
+                self._energy[key] = self._energy.get(key, 0.0) + committed
             energy_now = self._energy.get(key, 0.0)
             ep = self._make_episode(rt, edge, energy_now - rt.episode_start_wh)
             self._episode_log.setdefault(key, []).append(ep)
@@ -1132,6 +1740,10 @@ class OnlineDetector:
                 )
             )
         rt.clear_run()
+        if committed > 0.0:
+            # clear_run zeroes the reporting channel; re-arm it so _report
+            # puts the bucket in this step's energy_wh_delta (D-13: rises only)
+            rt.committed_wh = committed
 
     def _make_episode(self, rt: _Runtime, edge, energy_wh: float):
         from .replay import OnlineEpisode
@@ -1150,12 +1762,15 @@ class OnlineDetector:
         edge,
         *,
         fall_delta: float | None = None,
+        states: tuple[StateModel, ...] | None = None,
     ) -> bool:
         """Full score.replay switched rule over every state (first match wins).
 
         ``fall_delta`` is the D-36 share of a jointly attributed fall edge, so a
         jointly closed episode is verified against the member's own part of the
-        edge rather than the summed delta no single box explains.
+        edge rather than the summed delta no single box explains. ``states``
+        replaces the model's states for the block test of a held run (26.1
+        D-04).
         """
         delta = edge.delta_w if fall_delta is None else float(fall_delta)
         if rt.nan_seen or rt.rise_index is None:
@@ -1171,7 +1786,7 @@ class OnlineDetector:
             if len(post) > keep:
                 post = post[:keep]
             plateau_w = statistics.median(post) - rt.pre_edge
-        for st in model.states:
+        for st in model.states if states is None else states:
             lo, p50, hi = st.rise
             if not (lo <= rt.rise_delta <= hi):
                 continue
@@ -1181,14 +1796,17 @@ class OnlineDetector:
                 continue
             if not (st.plateau[0] <= plateau_w <= st.plateau[2]):
                 continue
-            if st.phase_share is not None and rt.rise_shares is not None:
-                shares = {"l1": rt.rise_shares[0], "l2": rt.rise_shares[1], "l3": rt.rise_shares[2]}
-                ok = True
-                for ph, plo, phi in st.phase_share:
-                    if not (plo <= shares[ph] <= phi):
-                        ok = False
-                        break
-                if not ok:
+            if st.phase_share is not None:
+                if st.whole_step:
+                    if not self._shares_ok(st, rt.rise_shares_whole):
+                        continue
+                elif self._legacy_phase_read == "either":
+                    if not (
+                        self._shares_ok(st, rt.rise_shares)
+                        or self._shares_ok(st, rt.rise_shares_whole)
+                    ):
+                        continue
+                elif not self._shares_ok(st, rt.rise_shares):
                     continue
             return True
         return False
@@ -1217,6 +1835,14 @@ class OnlineDetector:
         return frozenset(k for k, rt in self._runtimes.items() if rt.unknown)
 
     @property
+    def unknown_entries(self) -> dict[str, dict[str, int]]:
+        """Per-device count of every entry into the unknown state, by path.
+
+        Read-only and in memory only: never persisted in ``state()``.
+        """
+        return {key: dict(counts) for key, counts in self._unknown_entries.items()}
+
+    @property
     def energy_wh(self) -> Mapping[str, float]:
         """Committed per-device energy (Wh), monotonic."""
         return dict(self._energy)
@@ -1225,6 +1851,22 @@ class OnlineDetector:
         """Return verified episodes accumulated since the previous drain."""
         out = self._episode_log
         self._episode_log = {}
+        return out
+
+    @property
+    def holding(self) -> bool:
+        """True while a switch-on is held for its switch-off (26.1 D-01)."""
+        return self._held_run is not None
+
+    def drain_late_overlap(self) -> list[int]:
+        """Switch-on step indices of held runs refused since the last drain.
+
+        Only runs with two or more competing entries, the ones that count as
+        ``overlap_refused``. The index is that of the step that processed the
+        switch-on (26.1 D-13); replay_online puts the count back there.
+        """
+        out = list(self._late_overlap)
+        self._late_overlap.clear()
         return out
 
     def drain_closed(self) -> list[ClosedEpisode]:
@@ -1252,26 +1894,37 @@ class OnlineDetector:
 
     def _step_nan(self, grid_ts: float, value: float, phases: tuple | None) -> StepResult:
         edges = self._edges.push(value)
+        self._ring.append((self._index, grid_ts, value, phases))
         for edge in edges:
             self._process_edge(edge)
-        self._ring.append((self._index, grid_ts, value, phases))
+        # D-29 Z1: a NaN step resets the unmatched-fall record (including any
+        # edge the flush above emitted on the NaN push).
+        self._reset_fall_ramp()
+        # 26.1 D-12: one missing reading ends a held run; a switch-off flushed
+        # above may still have settled it
+        self._drop_held_run()
         self._index += 1
         self._gap_nan += 1
         if self._gap_nan > GAP_HOLD_STEPS:
             for key, rt in list(self._runtimes.items()):
                 if rt.on:
-                    self._enter_unknown(key)
+                    self._enter_unknown(key, "gap")
             self._post_gap_armed = True
         for key, rt in self._runtimes.items():
             if rt.on:
                 rt.nan_seen = True  # the ON period spans a blind sample
+            # a missing reading breaks consecutive low-residual evidence
+            rt.low_count = 0
         return self._report(grid_ts, math.nan, energy=False)
 
     def _step_finite(self, grid_ts: float, value: float, phases: tuple | None) -> StepResult:
         edges = self._edges.push(value)
+        self._ring.append((self._index, grid_ts, value, phases))
+        if math.isfinite(value):
+            # DET-11 (B1): the rolling base-level window holds finite readings
+            self._base_window.append(float(value))
         for edge in edges:
             self._process_edge(edge)
-        self._ring.append((self._index, grid_ts, value, phases))
         self._index += 1
         self._gap_nan = 0
 
@@ -1280,7 +1933,10 @@ class OnlineDetector:
             rt = self._runtimes.get(key)
             if rt is not None and rt.on and rt.edge_ts is not None:
                 if grid_ts - rt.edge_ts >= model.max_on_s:
-                    self._enter_unknown(key)
+                    self._enter_unknown(key, "stuck")
+
+        # 26.1 D-08, D-11: a held run whose load is gone or that lasts too long
+        self._check_held_run(value)
 
         # program stage rules (divergence, advance, promotion, D-30a exit)
         if self._programs:
@@ -1299,7 +1955,7 @@ class OnlineDetector:
                     rt.clear_run()  # evidence the load is gone: plain OFF at 0 W
                     self._forced_off += 1
             elif rt.unknown:
-                if self._low_residual_due(key, value, model.min_step_w):
+                if self._unknown_residual_due(key, value, model.min_step_w):
                     rt.unknown = False
                     rt.clear_run()
 
@@ -1368,24 +2024,68 @@ class OnlineDetector:
                         rt.just_on = False
                     else:
                         intervals = 1
+                    # D-09/D-13/D-21: a switched run holds its energy until it
+                    # reaches the reference state's dur.lo; a restored ON
+                    # device (rise_index None) or a state without one credits
+                    # directly. Programs are not in self._models and are
+                    # unchanged. The bucket is committed on the first tick at
+                    # or past dur.lo, reported in this step's delta.
+                    model = self._models.get(key)
+                    held = (
+                        model is not None
+                        and rt.rise_index is not None
+                        and rt.edge_ts is not None
+                        and 0 <= rt.state_index < len(model.states)
+                        and grid_ts - rt.edge_ts < model.states[rt.state_index].dur[0]
+                    )
+                    if not held and rt.pending_wh > 0.0:
+                        bucket = rt.pending_wh
+                        rt.pending_wh = 0.0
+                        self._energy[key] = self._energy.get(key, 0.0) + bucket
+                        energy_delta[key] += bucket
                     if not math.isfinite(rt.pre_edge):
                         continue
                     if value - rt.pre_edge < 0.5 * rt.on_w:
                         continue  # fall seen with lag: no energy past last high sample
                     add = device_w[key] * dt_h * intervals
-                    if add > 0.0:
+                    if add <= 0.0:
+                        continue
+                    if held:
+                        rt.pending_wh += add
+                    else:
                         self._energy[key] = self._energy.get(key, 0.0) + add
-                        energy_delta[key] = add
-            for key in on_keys:
-                rt = self._runtimes[key]
-                if rt.committed_wh > 0.0:
-                    # promotion committed the pending energy back-dated to the
-                    # first matched edge (D-02); report it on this tick
-                    energy_delta[key] += rt.committed_wh
-                    rt.committed_wh = 0.0
+                        energy_delta[key] += add
         else:
             for key in on_keys:
                 self._runtimes[key].just_on = False
+
+        held = self._held_run
+        if held is not None:
+            # 26.1 D-17: per reading of the held run, what the devices already
+            # on leave over. A reading older than this step gets this step's
+            # device powers too: edges come out in order, so at the hold every
+            # earlier switch-off is applied, while at the reading's own step the
+            # last switch-off before the run was not known yet.
+            last = held.samples[-1][0] if held.samples else held.rt.rise_index
+            taken = sum(device_w.values())
+            for index, _ts, reading, _phases in self._ring:
+                if index > last and math.isfinite(reading):
+                    held.samples.append((index, reading, max(0.0, reading - taken)))
+
+        for key in all_keys:
+            rt = self._runtimes.get(key)
+            if rt is not None and rt.committed_wh > 0.0:
+                # a verified fall (D-21) or a program promotion (D-02) committed
+                # the pending energy; report it on this tick
+                energy_delta[key] += rt.committed_wh
+                rt.committed_wh = 0.0
+
+        # 26.1 D-17: a settled run's energy is reported on the step of its
+        # switch-off, also when that step has no reading
+        settled = tuple(self._settled)
+        self._settled = []
+        for run in settled:
+            energy_delta[run.key] += run.energy_wh
 
         return StepResult(
             grid_ts=grid_ts,
@@ -1407,22 +2107,25 @@ class OnlineDetector:
             estimated_w=sum(device_w.values()),
             overlap_refused=self._overlap_refused_total,
             joint_attributed=self._joint_attributed_total,
+            settled=settled,
         )
 
     def flush(self) -> None:
         """Finalise trailing stream edges (end-of-segment decision)."""
         for edge in self._edges.flush():
             self._process_edge(edge)
+        self._drop_held_run()  # 26.1 D-13: the end of the data
 
     def set_models(self, models) -> None:
         """Replace the model set, parking flags of dropped ON/unknown keys."""
+        self._drop_held_run()  # 26.1 D-12: its devices or boxes may change
         new_models = {m.key: m for m in models}
         for key in list(self._models):
             if key in new_models:
                 continue
             rt = self._runtimes.get(key)
             if rt is not None and (rt.on or rt.unknown):
-                self._enter_unknown(key)  # parked unknown flag (D-29a)
+                self._enter_unknown(key, "set_models")  # parked unknown flag (D-29a)
             else:
                 self._runtimes.pop(key, None)
                 self._energy.pop(key, None)
@@ -1431,7 +2134,7 @@ class OnlineDetector:
                 continue
             rt = self._runtimes.get(key)
             if rt is not None and (rt.on or rt.unknown):
-                self._enter_unknown(key)  # parked unknown flag (D-29a)
+                self._enter_unknown(key, "set_models")  # parked unknown flag (D-29a)
             else:
                 self._runtimes.pop(key, None)
                 self._energy.pop(key, None)
@@ -1485,7 +2188,7 @@ class OnlineDetector:
                     "unattributed": 0,
                     "unverified": 0,
                 }
-        return {
+        out = {
             "grid_s": self._grid_s,
             "last_grid_ts": self._last_grid_ts,
             "unattributed_total": self._unattributed_total,
@@ -1497,10 +2200,20 @@ class OnlineDetector:
             # and a missing key restores as 0.
             "overlap_refused_total": self._overlap_refused_total,
             "joint_attributed_total": self._joint_attributed_total,
+            # DET-11 (B1): the rolling base-level window survives a restart
+            # (the restored unknown exit can compare against the pre-restart
+            # household base level at once).
+            "base_window": [float(v) for v in self._base_window],
             "overlap_refused_by_device": {
                 key: rt.overlap_refused
                 for key, rt in sorted(self._runtimes.items())
                 if rt.overlap_refused
+            },
+            # 26.1 D-14
+            "overlap_resolved_by_device": {
+                key: rt.overlap_resolved
+                for key, rt in sorted(self._runtimes.items())
+                if rt.overlap_resolved
             },
             "devices": devices,
             "energy_wh": {
@@ -1508,6 +2221,12 @@ class OnlineDetector:
                 for key in sorted(set(self._runtimes) | set(self._models) | set(self._programs))
             },
         }
+        # 26.1 D-12, D-13: only what a restart needs to count the run as refused
+        if self._held_run is not None:
+            out["held"] = {
+                "competing": [list(entry) for entry in self._held_run.competing]
+            }
+        return out
 
     def _restore_program(self, key: str, rt: _Runtime, d: Mapping, on: bool) -> None:
         """Restore a program key: running at its stored stage, pending as idle."""
@@ -1535,16 +2254,46 @@ class OnlineDetector:
         rt.rise_delta = rt.on_w
         rt.rise_index = None
         rt.rise_shares = None
+        rt.rise_shares_whole = None
         rt.nan_seen = False
         rt.just_on = False
         rt.episode_start_wh = self._energy.get(key, 0.0)
 
+    def _refuse_stored_run(self, record: object, covered: frozenset[str]) -> None:
+        """Count a held run found in a stored state as refused (26.1 D-13).
+
+        A record of another shape, or one that names a key the state does not
+        cover, counts nothing, so a hand-edited store creates no device.
+        """
+        competing = record.get("competing") if isinstance(record, Mapping) else None
+        if not isinstance(competing, list) or not competing:
+            return
+        for entry in competing:
+            if not isinstance(entry, list) or not entry:
+                return
+            if not all(isinstance(key, str) and key in covered for key in entry):
+                return
+        self._refuse_edge(tuple(tuple(entry) for entry in competing))
+
     def restore(self, data: Mapping | None, now_ts: float) -> None:
-        """Restore covered keys only (D-30b); a changed grid is a rebuild (D-26)."""
+        """Restore covered keys only (D-30b); a changed grid is a rebuild (D-26).
+
+        26.1 D-12: a held run is never continued. A stored one is counted as
+        refused, once. It is only as recent as the last save: a hard crash
+        inside the save delay loses the record and its count.
+        """
+        self._held_run = None
         covered = state_keys(data)
         if not covered:
             return
         assert data is not None
+        self._reset_fall_ramp()
+        raw_window = data.get("base_window")
+        self._base_window.clear()
+        if isinstance(raw_window, (list, tuple)):
+            for item in raw_window:
+                if isinstance(item, (int, float)) and math.isfinite(float(item)):
+                    self._base_window.append(float(item))
         # restore global counters first: the device loop below may increment
         # them (a grid rebuild counts a forced OFF per stored ON device)
         self._unattributed_total = int(data.get("unattributed_total", 0) or 0)
@@ -1554,6 +2303,9 @@ class OnlineDetector:
         by_device = data.get("overlap_refused_by_device")
         if not isinstance(by_device, Mapping):
             by_device = {}
+        resolved = data.get("overlap_resolved_by_device")
+        if not isinstance(resolved, Mapping):
+            resolved = {}
         grid_match = data.get("grid_s") == self._grid_s
         last_grid_ts = data.get("last_grid_ts")
         gap = last_grid_ts is not None and (
@@ -1568,12 +2320,14 @@ class OnlineDetector:
             rt.unattributed = int(d.get("unattributed", 0) or 0)
             rt.unverified = int(d.get("unverified", 0) or 0)
             rt.overlap_refused = int(by_device.get(key, 0) or 0)
+            count = resolved.get(key)
+            rt.overlap_resolved = count if isinstance(count, int) else 0
             rt.seq = int(d.get("attributed_seq", 0) or 0)
             rt.low_count = 0
             on = bool(d.get("on", False))
             if on and (gap or not grid_match):
                 rt.on = True  # the stored ON period ends here: count it (D-29a)
-                self._enter_unknown(key)
+                self._enter_unknown(key, "restore")
                 continue
             if key in self._programs:
                 self._restore_program(key, rt, d, on)
@@ -1589,11 +2343,15 @@ class OnlineDetector:
             rt.state_index = -1 if _si is None else int(_si)
             if on:
                 # episode buffers are not persisted: the episode counts as
-                # unverified at its fall
+                # unverified at its fall. The pending bucket is not persisted
+                # either (A4): a restored ON device credits directly from the
+                # restore, so its baseline is 0 W (never subtracts, D-13).
                 rt.rise_delta = rt.on_w
                 rt.rise_index = None
-                rt.pre_edge = math.nan
+                rt.pre_edge = 0.0
+                rt.pending_wh = 0.0
                 rt.rise_shares = None
+                rt.rise_shares_whole = None
                 rt.nan_seen = False
                 rt.just_on = False
                 rt.episode_start_wh = self._energy.get(key, 0.0)
@@ -1606,6 +2364,8 @@ class OnlineDetector:
                 v = energy.get(key)
                 if isinstance(v, (int, float)) and math.isfinite(float(v)):
                     self._energy[key] = max(self._energy.get(key, 0.0), float(v))
+        # after the device loop, which overwrites the per-device counters
+        self._refuse_stored_run(data.get("held"), covered)
         stored_armed = bool(data.get("post_gap_armed", False))
         self._post_gap_armed = stored_armed or gap
         # Restore the global attribution counter so the D-06 clamp keeps

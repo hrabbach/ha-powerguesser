@@ -19,10 +19,17 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from custom_components.powerguesser.engine.validation.events import (
+    Detection,
+    KnownRun,
+    score,
+)
+from tests.fixtures.detect_traces import switched_artefact
 from tests.fixtures.replay_data import (
     BUFFER_FILE,
     DEVICE_NAME,
@@ -30,6 +37,8 @@ from tests.fixtures.replay_data import (
     ENTITY_BATTERY,
     ENTITY_GRID,
     ENTITY_L1,
+    ENTITY_L2,
+    ENTITY_L3,
     ENTITY_SOLAR,
     ENTITY_WASHER,
     GRID_DEVICE_UUID,
@@ -803,6 +812,146 @@ def test_an_exclude_entry_for_an_unknown_device_is_refused(
     assert "'Nobody' is not a confirmed device" in err
 
 
+# --- listed runs that only repeat the tool's own detections ------------------
+
+_UNVERIFIED_REASON = "listed runs are the tool's own detections"
+OFF_RUN = Run(170, 8, 2000.0)
+
+
+def _listed(data: Any, run: Run, source: str) -> dict[str, str]:
+    """One confirmed line of the run list for ``run``, with its ``source`` cell."""
+    return {
+        "device": DEVICE_NAME,
+        "start": iso(data.grid_ms(run.start_i)),
+        "end": iso(data.grid_ms(run.last_high_i())),
+        "source": source,
+    }
+
+
+def _unverified_settings() -> str:
+    return json.dumps({"unverified_runs": {DEVICE_NAME: _UNVERIFIED_REASON}})
+
+
+def test_unverified_runs_leave_the_scores_and_are_named(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """A self-made line and its complete period judge nothing; an off day still does."""
+    data = build_data_dir(
+        tmp_path / "data", runs=(HIT_RUN, FALSE_RUN, OFF_RUN), n_samples=240
+    )
+    notes: dict[str, Any] = {
+        "runs": [_listed(data, HIT_RUN, "detection")],
+        "periods": [
+            {
+                "device": DEVICE_NAME,
+                "start": iso(data.grid_ms(5)),
+                "end": iso(data.grid_ms(140)),
+                "kind": "complete",
+            },
+            {
+                "device": DEVICE_NAME,
+                "start": iso(data.grid_ms(160)),
+                "end": iso(data.grid_ms(200)),
+                "kind": "off",
+            },
+        ],
+    }
+
+    # Without the entry: the line counts and nothing new is written or printed.
+    write_notes(data.path, **notes)
+    mod, before, _path = _run_totals(tmp_path, data.path, capsys)
+    _rc, before_text, _err = _run_score(mod, data.path, capsys)
+    listed = before["rows"]["live"]["devices"][DEVICE_NAME]
+    assert "unverified_runs" not in before
+    assert "Unverified runs" not in before_text
+    assert listed["runs"]["clear"] == 1
+    assert listed["known_period_detections"] == 3
+    assert listed["known_period_false"] == 2
+
+    write_notes(data.path, settings_text=_unverified_settings(), **notes)
+    mod, payload, path = _run_totals(tmp_path, data.path, capsys)
+    rc, text, err = _run_score(mod, data.path, capsys)
+
+    assert rc == 0, err
+    assert payload["unverified_runs"] == {
+        DEVICE_NAME: {"reason": _UNVERIFIED_REASON, "runs": 1, "complete_periods": 1}
+    }
+    device = payload["rows"]["live"]["devices"][DEVICE_NAME]
+    assert device["runs"] == {"clear": 0, "beside_outage": 0, "overlap": 0}
+    assert device["hit_vector"] == ""
+    # Only the off period judges, and what starts inside it is still false.
+    assert device["known_period_detections"] == 1
+    assert device["known_period_false"] == 1
+    assert device["off_days"][0]["detections"] == 1
+    pooled = payload["rows"]["live"]["pooled"]
+    assert pooled["runs"]["clear"] == 0
+    assert pooled["known_period_detections"] == 1
+    assert pooled["false_detections"] == 1
+    # What was detected does not change, only what it is judged against.
+    assert device["detections"] == listed["detections"]
+    assert device["energy_wh"] == listed["energy_wh"]
+
+    assert "Unverified runs left out (1)" in text
+    assert (
+        f"  {DEVICE_NAME}: {_UNVERIFIED_REASON} (1 runs, 1 complete periods)" in text
+    )
+    assert text.index("Not scored (") < text.index("Unverified runs left out")
+    assert "0 known runs, no known runs" in text
+    totals_text = path.read_text(encoding="utf-8")
+    assert ENTITY_WASHER not in totals_text
+    assert iso(data.grid_ms(HIT_RUN.start_i)) not in totals_text
+
+
+def test_a_real_run_of_an_unverified_device_still_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Captures and lines of any source but ``detection`` stay ground truth."""
+    runs = tuple(Run(start, 8, 2000.0) for start in (30, 80, 130, 180, 230))
+    captured, owner, from_capture, unclaimed, detected = runs
+    data = build_data_dir(
+        tmp_path / "data",
+        runs=runs,
+        captures=runs_captures((captured,)),
+        n_samples=300,
+    )
+    write_notes(
+        data.path,
+        settings_text=_unverified_settings(),
+        runs=[
+            _listed(data, owner, "owner"),
+            _listed(data, from_capture, "capture"),
+            _listed(data, unclaimed, "unclaimed"),
+            _listed(data, detected, "detection"),
+        ],
+    )
+    _mod, payload, _path = _run_totals(tmp_path, data.path, capsys)
+
+    device = payload["rows"]["live"]["devices"][DEVICE_NAME]
+    assert device["runs"]["clear"] == 4
+    assert device["hits"]["clear"] == 4
+    assert payload["unverified_runs"][DEVICE_NAME]["runs"] == 1
+    assert payload["unverified_runs"][DEVICE_NAME]["complete_periods"] == 0
+
+
+def test_an_unverified_entry_needs_a_reason_and_a_confirmed_device(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """The entry is checked like an ``exclude`` entry: a typo is never a silence."""
+
+    def refused(folder: str, table: object) -> str:
+        text = json.dumps({"unverified_runs": table})
+        return _refused(tmp_path / folder, capsys, settings_text=text)
+
+    assert (
+        f"the unverified_runs entry '{DEVICE_NAME}' has no reason"
+        in refused("blank", {DEVICE_NAME: "  "})
+    )
+    assert "'Nobody' is not a confirmed device" in refused(
+        "unknown", {"Nobody": "not a device"}
+    )
+    assert "unverified_runs must be an object" in refused("list", [DEVICE_NAME])
+
+
 # --- draft (D-11) -----------------------------------------------------------
 
 
@@ -1037,6 +1186,7 @@ def test_totals_hold_a_named_row_per_device_and_none_of_the_private_data(
         "not_scored",
         "rows",
         "spread",
+        "variant",
     }
     assert set(payload) <= allowed
     assert set(payload["rows"]) == {"live", "learning residual"}
@@ -1056,6 +1206,32 @@ def test_totals_hold_a_named_row_per_device_and_none_of_the_private_data(
     for run in (HIT_RUN, FALSE_RUN):
         assert iso(data.grid_ms(run.start_i)) not in text
         assert str(data.grid_ms(run.start_i)) not in text
+
+
+def test_totals_carry_unknown_entries_per_device_counts_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """DET-11: each device row carries its unknown-entry reason tally (counts only)."""
+    # A gap longer than GAP_HOLD_STEPS before an OFF device's next high sample:
+    # the D-31 post-gap check puts the device into unknown via the post_gap path.
+    data = build_data_dir(
+        tmp_path / "data",
+        runs=(Run(31, 8, 2000.0),),
+        n_samples=80,
+        gaps=[(29, 3)],
+    )
+    write_notes(data.path, write_runs=False)
+    _mod, payload, _path = _run_totals(tmp_path, data.path, capsys, "--relearn")
+
+    for row in ("live", "learning residual", "re-learned"):
+        entries = payload["rows"][row]["devices"][DEVICE_NAME]["unknown_entries"]
+        assert isinstance(entries, dict)
+        assert all(
+            isinstance(reason, str) and isinstance(count, int) and count > 0
+            for reason, count in entries.items()
+        )
+    live = payload["rows"]["live"]["devices"][DEVICE_NAME]["unknown_entries"]
+    assert live.get("post_gap") == 1
 
 
 def test_totals_are_deterministic(
@@ -1186,6 +1362,98 @@ def test_compare_shows_a_later_hit_with_its_sign(
     assert "hits clear +1" in text
 
 
+def _two_files(tmp_path: Path, earlier: dict, later: dict) -> str:
+    """``compare`` of two hand-written result files with one device "A"."""
+    first = tmp_path / "a.json"
+    second = tmp_path / "b.json"
+    for path, device in ((first, earlier), (second, later)):
+        path.write_text(
+            json.dumps(
+                {
+                    "rows": {
+                        "live": {
+                            "devices": {"A": device},
+                            "pooled": {"hits": {"clear": 1}},
+                        }
+                    },
+                    "buffer_sha256": {},
+                    "run_list_sha256": "x",
+                    "periods_sha256": "y",
+                    "settings": {},
+                    "versions": {"policy": "active", "devices": {}},
+                }
+            ),
+            encoding="utf-8",
+        )
+    return _load_script()._compare(str(first), str(second))
+
+
+def test_compare_shows_the_settled_runs_against_a_file_without_the_key(
+    tmp_path: Path,
+) -> None:
+    """26.1 D-16: an older file has no "settled" key and reads as 0."""
+    older = {"hits": {"clear": 1}, "energy_wh": 1.0, "detections": {"verified": 1}}
+    newer = {
+        "hits": {"clear": 1},
+        "energy_wh": 3.0,
+        "detections": {"verified": 1, "settled": 2},
+    }
+
+    assert "  A: settled at the switch-off: 0 -> 2" in _two_files(
+        tmp_path, older, newer
+    )
+    assert "  A: settled at the switch-off: 2 -> 0" in _two_files(
+        tmp_path, newer, older
+    )
+
+
+def test_compare_prints_no_settled_line_when_both_sides_are_zero(
+    tmp_path: Path,
+) -> None:
+    """26.1 D-16: no settled run on either side, no line."""
+    older = {"hits": {"clear": 1}, "energy_wh": 1.0, "detections": {"verified": 1}}
+    newer = {
+        "hits": {"clear": 1},
+        "energy_wh": 1.0,
+        "detections": {"verified": 1, "settled": 0},
+    }
+
+    assert "settled" not in _two_files(tmp_path, older, newer)
+
+
+def test_latency_has_no_value_for_a_run_hit_by_a_settled_detection() -> None:
+    """26.1 D-16: a settled run is known only at its end; it is not "late"."""
+    mod = _load_script()
+    runs = [KnownRun("d", 0, 600_000), KnownRun("d", 3_000_000, 3_600_000)]
+    verified = Detection("d", 0, 30_000, 600_000, 10.0, "verified")
+    settled = Detection("d", 3_000_000, 3_630_000, 3_630_000, 10.0, "settled")
+
+    def _figures(detections: list) -> dict:
+        scored = score(
+            runs_by_device={"d": runs},
+            detections_by_device={"d": detections},
+            padding=30_000,
+            names={"d": "A"},
+        )
+        return mod._latency_figures(SimpleNamespace(step_ms=30_000, scored=scored))
+
+    mixed = _figures([verified, settled])
+    assert mixed["devices"]["A"] == {
+        "median": 1.0,
+        "largest": 1.0,
+        "runs": [1.0, None],
+    }
+    assert mixed["pooled"] == {"median": 1.0, "largest": 1.0}
+
+    alone = _figures([settled])
+    assert alone["devices"]["A"] == {
+        "median": None,
+        "largest": None,
+        "runs": [None, None],
+    }
+    assert alone["pooled"] == {"median": None, "largest": None}
+
+
 def test_compare_of_a_missing_or_foreign_file_exits_1(
     tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
@@ -1293,6 +1561,299 @@ def test_spread_adds_the_extremes_of_the_off_day_count(
     assert payload["spread"]["min_off_day"] <= payload["spread"]["max_off_day"]
     assert payload["spread"]["shifts"] == [-3.0, -1.0, 1.0, 3.0]
     assert captured.err.count("replay pass") >= 4
+
+
+# --- the re-learned row, variant, hit vectors and flip counts (Phase 26) ----
+
+
+def test_totals_name_their_variant_and_keep_todays_keys_without_relearn(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """D-15: the variant sits top level; without --relearn no re-learned row exists."""
+    _data, directory = _noted_directory(tmp_path)
+    _mod, payload, _path = _run_totals(tmp_path, directory, capsys)
+
+    assert payload["variant"] == {
+        "relearn": False,
+        "corrected": False,
+        "legacy_phase_read": "first",
+        "plug_rule": "current",
+        "publish_rule": _mod.LIVE_PUBLISH_RULE,
+    }
+    assert "relearn" not in payload
+    assert "corrected" not in payload
+    assert set(payload["rows"]) == {"live", "learning residual"}
+
+
+def test_relearn_adds_the_relearned_row_variant_and_counts(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """D-24: --relearn writes a re-learned row, counts only and no private data."""
+    _data, directory = _noted_directory(tmp_path)
+    _mod, payload, path = _run_totals(tmp_path, directory, capsys, "--relearn")
+
+    assert payload["variant"] == {
+        "relearn": True,
+        "corrected": False,
+        "legacy_phase_read": "first",
+        "plug_rule": "current",
+        "publish_rule": _mod.LIVE_PUBLISH_RULE,
+    }
+    assert set(payload["rows"]) == {"live", "learning residual", "re-learned"}
+    rel = payload["rows"]["re-learned"]
+    assert DEVICE_NAME in rel["devices"]
+    # The program device kept its stored version and the other-grid device stays
+    # unmodelled in the re-learned row exactly as in the live row.
+    assert "Dishwasher" not in rel["devices"]
+    assert "Fridge" not in rel["devices"]
+    info = payload["relearn"]
+    assert info["grid_assumed"] is False
+    assert info["regridded"] == 0
+    assert info["kept"]["Dishwasher"] == "not_switched"
+    stats = info["devices"][DEVICE_NAME]
+    assert set(stats) == {"n_union", "states_refitted", "phase_check_dropped"}
+    assert stats["n_union"] >= 1
+
+    text = path.read_text(encoding="utf-8")
+    for token in (ENTITY_GRID, ENTITY_SOLAR, ENTITY_BATTERY, ENTITY_WASHER):
+        assert token not in text
+    for run in (HIT_RUN, FALSE_RUN, OWNER_MISS):
+        assert iso(_data.grid_ms(run.start_i)) not in text
+        assert str(_data.grid_ms(run.start_i)) not in text
+
+
+def test_relearn_records_the_grid_as_assumed_without_stored_medians(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """A copy with no stored medians runs on the assumed 30 s grid (D-24)."""
+    devices = {
+        DEVICE_UUID: device_record(
+            DEVICE_UUID, DEVICE_NAME, artefact=washed_artefact(grid_s=30)
+        )
+    }
+    data = build_default(
+        tmp_path / "data", grid_s=30, profile_median_s=0.0055, devices=devices
+    )
+    mod = _load_script()
+    path = tmp_path / "totals.json"
+    rc = mod.main(
+        ["score", "--data-dir", str(data.path), "--relearn", "--totals", str(path)]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["relearn"]["grid_assumed"] is True
+    assert payload["relearn"]["regridded"] == 0
+    assert "re-learned" in payload["rows"]
+
+
+def test_relearn_regrids_a_device_stored_on_another_grid_and_counts_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """DET-13 (D-24): --relearn stamps the measured replay grid on an other-grid device.
+
+    The same-grid device is not counted; only the device whose stored grid
+    differs and whose re-fitted artefact took the replay grid is in regridded.
+    """
+    runs = (Run(20, 8, 2000.0), Run(60, 8, 2000.0), Run(100, 8, 2000.0))
+    devices = {
+        DEVICE_UUID: device_record(DEVICE_UUID, DEVICE_NAME),
+        GRID_DEVICE_UUID: other_grid_device_record(
+            GRID_DEVICE_UUID, "Fridge", grid_s=GRID_S + 1
+        ),
+    }
+    data = build_data_dir(
+        tmp_path / "data",
+        runs=runs,
+        captures=runs_captures(runs),
+        n_samples=200,
+        devices=devices,
+    )
+    mod = _load_script()
+    path = tmp_path / "totals.json"
+    rc = mod.main(
+        ["score", "--data-dir", str(data.path), "--relearn", "--totals", str(path)]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["relearn"]["grid_assumed"] is False
+    assert payload["relearn"]["regridded"] == 1
+    rel = payload["rows"]["re-learned"]["devices"]
+    assert DEVICE_NAME in rel
+    assert "Fridge" in rel
+    assert payload["relearn"]["devices"]["Fridge"]["n_union"] >= 3
+    text = path.read_text(encoding="utf-8")
+    for token in (ENTITY_GRID, ENTITY_SOLAR, ENTITY_BATTERY, ENTITY_WASHER):
+        assert token not in text
+
+
+def test_relearn_regrid_is_skipped_when_the_grid_is_assumed(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """DET-13: without stored medians no grid is passed; an other-grid device stays off."""
+    runs = (Run(20, 8, 2000.0), Run(60, 8, 2000.0), Run(100, 8, 2000.0))
+    devices = {
+        DEVICE_UUID: device_record(
+            DEVICE_UUID, DEVICE_NAME, artefact=washed_artefact(grid_s=30)
+        ),
+        GRID_DEVICE_UUID: other_grid_device_record(
+            GRID_DEVICE_UUID, "Fridge", grid_s=31
+        ),
+    }
+    data = build_data_dir(
+        tmp_path / "data",
+        runs=runs,
+        captures=runs_captures(runs),
+        n_samples=200,
+        grid_s=30,
+        profile_median_s=0.0055,
+        devices=devices,
+    )
+    mod = _load_script()
+    path = tmp_path / "totals.json"
+    rc = mod.main(
+        ["score", "--data-dir", str(data.path), "--relearn", "--totals", str(path)]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["relearn"]["grid_assumed"] is True
+    assert payload["relearn"]["regridded"] == 0
+    assert "Fridge" not in payload["rows"]["re-learned"]["devices"]
+
+
+def test_legacy_read_switch_records_its_variant_and_reaches_every_detector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """D-02: --legacy-read either is recorded and passed to every detector the replay builds."""
+    _data, directory = _noted_directory(tmp_path)
+    mod = _load_script()
+    chain_reads: list[str | None] = []
+    detector_reads: list[str | None] = []
+    real_chain = mod.LiveChain
+    real_detector = mod.OnlineDetector
+
+    def spy_chain(*args: Any, **kwargs: Any) -> Any:
+        chain_reads.append(kwargs.get("legacy_phase_read"))
+        return real_chain(*args, **kwargs)
+
+    def spy_detector(*args: Any, **kwargs: Any) -> Any:
+        detector_reads.append(kwargs.get("legacy_phase_read"))
+        return real_detector(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "LiveChain", spy_chain)
+    monkeypatch.setattr(mod, "OnlineDetector", spy_detector)
+
+    path = tmp_path / "totals.json"
+    rc = mod.main(
+        [
+            "score",
+            "--data-dir",
+            str(directory),
+            "--legacy-read",
+            "either",
+            "--totals",
+            str(path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["variant"]["legacy_phase_read"] == "either"
+    assert chain_reads and all(value == "either" for value in chain_reads)
+    assert detector_reads and all(value == "either" for value in detector_reads)
+
+
+def test_legacy_read_defaults_to_first_and_accepts_only_first_or_either() -> None:
+    """D-02: the CLI defaults to the 0.8.0 read and refuses any other value."""
+    mod = _load_script()
+    args = mod.build_parser().parse_args(["score", "--data-dir", "somewhere"])
+    assert args.legacy_read == "first"
+    with pytest.raises(SystemExit):
+        mod.build_parser().parse_args(
+            ["score", "--data-dir", "somewhere", "--legacy-read", "third"]
+        )
+
+
+def test_the_hit_vector_lists_the_clear_runs_in_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """D-04/D-20: per device and pooled, only 1 and 0 in the frozen run-list order."""
+    _data, directory = _noted_directory(tmp_path)
+    _mod, payload, _path = _run_totals(tmp_path, directory, capsys)
+
+    live = payload["rows"]["live"]
+    device = live["devices"][DEVICE_NAME]
+    # Clear runs in time order: HIT_RUN (hit), OWNER_MISS (missed).
+    assert device["hit_vector"] == "10"
+    assert live["pooled"]["hit_vector"] == "10"
+
+
+def _compare_pair(
+    tmp_path: Path, left: dict[str, Any], right: dict[str, Any]
+) -> str:
+    first = tmp_path / "left.json"
+    second = tmp_path / "right.json"
+    first.write_text(json.dumps(left), encoding="utf-8")
+    second.write_text(json.dumps(right), encoding="utf-8")
+    mod = _load_script()
+    return mod._compare(str(first), str(second))
+
+
+def test_compare_counts_one_hit_to_miss_flip(tmp_path: Path) -> None:
+    """D-04: one run that goes from hit to miss reports exactly 1 hit->miss flip."""
+    base = {
+        "rows": {
+            "live": {
+                "devices": {
+                    "A": {"hits": {"clear": 2}, "energy_wh": 1.0, "hit_vector": "10"}
+                },
+                "pooled": {"hits": {"clear": 2}, "hit_vector": "10"},
+            }
+        },
+        "buffer_sha256": {},
+        "run_list_sha256": "x",
+        "periods_sha256": "y",
+        "settings": {},
+        "versions": {"policy": "active", "devices": {}},
+    }
+    other = json.loads(json.dumps(base))
+    other["rows"]["live"]["devices"]["A"]["hits"]["clear"] = 1
+    other["rows"]["live"]["devices"]["A"]["hit_vector"] = "00"
+    other["rows"]["live"]["pooled"]["hits"]["clear"] = 1
+    other["rows"]["live"]["pooled"]["hit_vector"] = "00"
+
+    text = _compare_pair(tmp_path, base, other)
+
+    assert text.count("flips hit->miss 1, flips miss->hit 0") == 2
+    assert "flips hit->miss 0, flips miss->hit 0" not in text
+
+
+def test_compare_flips_not_available_without_a_vector(tmp_path: Path) -> None:
+    """D-04: a totals file without hit vectors prints flips: not available."""
+    base = {
+        "rows": {
+            "live": {
+                "devices": {"A": {"hits": {"clear": 1}, "energy_wh": 1.0}},
+                "pooled": {"hits": {"clear": 1}},
+            }
+        },
+        "buffer_sha256": {},
+        "run_list_sha256": "x",
+        "periods_sha256": "y",
+        "settings": {},
+        "versions": {"policy": "active", "devices": {}},
+    }
+    other = json.loads(json.dumps(base))
+
+    text = _compare_pair(tmp_path, base, other)
+
+    assert "flips: not available" in text
 
 
 # --- stored medians follow the hub's restore rules (GitHub issue #1) --------
@@ -1429,6 +1990,7 @@ def test_the_replay_grid_is_the_live_effective_interval(
         pass
 
     fake = _Fake()
+    fake.effective_s = None
     fake.medians = {eid: median for eid, (median, _mode) in stored.items()}
     fake.profile_entries = {
         eid: {"median_s": median, "p90_s": median}
@@ -1450,3 +2012,1011 @@ def test_the_replay_grid_is_the_live_effective_interval(
     )
 
     assert mod._grid_s(fake) == grid_s
+
+
+@pytest.mark.parametrize(
+    ("stored", "in_use_s", "grid_s"),
+    [
+        pytest.param(
+            {ENTITY_GRID: (32.0, 33.0), ENTITY_BATTERY: (40.0, 120.0)},
+            None,
+            32,
+            id="irregular-battery-does-not-set-the-grid",
+        ),
+        pytest.param(
+            {ENTITY_GRID: (33.0, 34.0)}, 32, 32, id="stored-32-keeps-a-computed-33"
+        ),
+        pytest.param(
+            {ENTITY_GRID: (33.0, 34.0)}, None, 33, id="old-store-gives-todays-grid"
+        ),
+        pytest.param(
+            {ENTITY_GRID: (40.0, 120.0), ENTITY_BATTERY: (10.0, 10.5)},
+            None,
+            40,
+            id="an-irregular-meter-counts",
+        ),
+    ],
+)
+def test_the_replay_grid_follows_the_meter_and_the_interval_in_use(
+    stored: dict[str, tuple[float, float]], in_use_s: int | None, grid_s: int
+) -> None:
+    """26.2 D-13: the replay tool passes the p90, the meter and the stored interval."""
+    mod = _load_script()
+
+    class _Fake:
+        pass
+
+    fake = _Fake()
+    fake.effective_s = in_use_s
+    fake.medians = {eid: median for eid, (median, _p90) in stored.items()}
+    fake.profile_entries = {
+        eid: {"median_s": median, "p90_s": p90, "mode": RR}
+        for eid, (median, p90) in stored.items()
+    }
+    fake.model = mod.SourceModel(
+        gross_channels=tuple(
+            mod.GrossChannel(
+                key=eid,
+                role=role,
+                transform=mod.Transform.DIRECT,
+                entity_ids=(eid,),
+                label=eid,
+            )
+            for eid, role in (
+                (ENTITY_GRID, mod.Role.GRID),
+                (ENTITY_BATTERY, mod.Role.BATTERY),
+            )
+        ),
+        metered_roots=(),
+    )
+
+    assert mod._grid_s(fake) == grid_s
+
+
+@pytest.mark.parametrize(
+    ("extra", "in_use_s"),
+    [
+        pytest.param({}, None, id="old-store"),
+        pytest.param({"effective_s": 32}, 32, id="stored"),
+        pytest.param({"effective_s": "32"}, None, id="text"),
+        pytest.param({"effective_s": True}, None, id="bool"),
+        pytest.param({"effective_s": 0.5}, None, id="below-1"),
+        pytest.param({"effective_s": float("inf")}, None, id="inf"),
+    ],
+)
+def test_the_stored_interval_in_use_is_read_as_the_hub_reads_it(
+    extra: dict[str, Any], in_use_s: int | None, tmp_path: Path
+) -> None:
+    write_store(tmp_path, STORE_PROFILE, {"sources": {}, **extra})
+    mod = _load_script()
+
+    assert mod._stored_effective_s(tmp_path) == in_use_s
+
+
+# --- the plug rule switch, residual figures and latency (plan 26-08) --------
+
+
+def _early_plug_directory(root: Path):
+    """One run whose plug reports 2 s before the grid point and its meter 3 s after.
+
+    Under the learning grid read the plug has already changed while the meter
+    row for the new value has not arrived, so the residual shows a negative
+    sample; reading the plug at the gross emit time (R1) keeps both in step.
+    """
+    run = HIT_RUN
+    data = build_data_dir(
+        root,
+        runs=(run,),
+        captures=runs_captures((run,)),
+        n_samples=120,
+        plug_w=0.0,
+    )
+    conn = sqlite3.connect(str(data.path / BUFFER_FILE))
+    try:
+        channels = conn.execute("SELECT id, entity_id FROM channels").fetchall()
+        plug_id = next(int(cid) for cid, eid in channels if eid == ENTITY_WASHER)
+        for cid, _eid in channels:
+            if int(cid) == plug_id:
+                conn.execute(
+                    "UPDATE samples SET ts = ts - 2000 WHERE ch = ?", (int(cid),)
+                )
+            else:
+                conn.execute(
+                    "UPDATE samples SET ts = ts + 3000 WHERE ch = ?", (int(cid),)
+                )
+        plug_ts = [
+            int(row[0])
+            for row in conn.execute(
+                "SELECT ts FROM samples WHERE ch = ? ORDER BY ts", (plug_id,)
+            )
+        ]
+        grid_id = next(int(cid) for cid, eid in channels if eid == ENTITY_GRID)
+        grid_ts = [
+            int(row[0])
+            for row in conn.execute(
+                "SELECT ts FROM samples WHERE ch = ? ORDER BY ts", (grid_id,)
+            )
+        ]
+        assert len(plug_ts) == 120 and len(grid_ts) == 120
+        # A separate 500 W plug load rides along with the washer's 2000 W run
+        # (gross = base 250 + run 2000 + plug 500, plug 500, residual 2250).
+        plug_w = 500
+        for i in range(run.first_high_i(), run.last_high_i() + 1):
+            conn.execute(
+                "UPDATE samples SET w = ? WHERE ch = ? AND ts = ?",
+                (plug_w, plug_id, plug_ts[i]),
+            )
+            conn.execute(
+                "UPDATE samples SET w = ? WHERE ch = ? AND ts = ?",
+                (int(round(250.0 + run.w + plug_w)), grid_id, grid_ts[i]),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return data
+
+
+def test_plug_rule_switch_defaults_to_current_and_refuses_other_values() -> None:
+    """D-24: the CLI offers current, r1, r2 and r3 only, with current as the default."""
+    mod = _load_script()
+    args = mod.build_parser().parse_args(["score", "--data-dir", "somewhere"])
+    assert args.plug_rule == "current"
+    for choice in ("current", "r1", "r2", "r3"):
+        parsed = mod.build_parser().parse_args(
+            ["score", "--data-dir", "somewhere", "--plug-rule", choice]
+        )
+        assert parsed.plug_rule == choice
+    with pytest.raises(SystemExit):
+        mod.build_parser().parse_args(
+            ["score", "--data-dir", "somewhere", "--plug-rule", "r4"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("choice", "live_rule", "learning_rule"),
+    [
+        ("current", "emit", "grid"),
+        ("r1", "emit", "emit"),
+        ("r2", "emit", "emit"),
+        ("r3", "hold", "hold"),
+    ],
+)
+def test_plug_rule_switch_reaches_chain_and_learning_and_names_its_variant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    choice: str,
+    live_rule: str,
+    learning_rule: str,
+) -> None:
+    """D-24: current = emit + grid, r1 = emit + emit, r2 = r1 + plug delays, r3 = hold + hold."""
+    _data, directory = _noted_directory(tmp_path)
+    mod = _load_script()
+    chain_rules: list[str | None] = []
+    load_rules: list[str | None] = []
+    real_chain = mod.LiveChain
+    real_load = mod.load_residual
+
+    def spy_chain(*args: Any, **kwargs: Any) -> Any:
+        chain_rules.append(kwargs.get("plug_rule"))
+        return real_chain(*args, **kwargs)
+
+    def spy_load(*args: Any, **kwargs: Any) -> Any:
+        load_rules.append(kwargs.get("plug_rule"))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "LiveChain", spy_chain)
+    monkeypatch.setattr(mod, "load_residual", spy_load)
+    path = tmp_path / f"totals-{choice}.json"
+    rc = mod.main(
+        [
+            "score",
+            "--data-dir",
+            str(directory),
+            "--plug-rule",
+            choice,
+            "--totals",
+            str(path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["variant"]["plug_rule"] == choice
+    assert chain_rules and all(rule == live_rule for rule in chain_rules)
+    assert load_rules and all(rule == learning_rule for rule in load_rules)
+
+
+def test_publish_rule_switch_reaches_every_chain_and_names_its_variant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """26.2 D-03: --publish-rule reaches every chain, the spread passes included."""
+    _data, directory = _noted_directory(tmp_path)
+    mod = _load_script()
+    chain_rules: list[str | None] = []
+    real_chain = mod.LiveChain
+
+    def spy_chain(*args: Any, **kwargs: Any) -> Any:
+        chain_rules.append(kwargs.get("publish_rule"))
+        return real_chain(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "LiveChain", spy_chain)
+    path = tmp_path / "totals-q1.json"
+    rc = mod.main(
+        [
+            "score",
+            "--data-dir",
+            str(directory),
+            "--publish-rule",
+            "q1",
+            "--relearn",
+            "--corrected",
+            "--spread",
+            "--totals",
+            str(path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["variant"]["publish_rule"] == "q1"
+    # live, re-learned, corrected and one pass per spread shift
+    assert chain_rules == ["q1"] * (3 + len(mod.SPREAD_SHIFTS))
+
+    parser = mod.build_parser()
+    args = parser.parse_args(["score", "--data-dir", str(directory)])
+    assert args.publish_rule == mod.LIVE_PUBLISH_RULE
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["score", "--data-dir", str(directory), "--publish-rule", "later"]
+        )
+    with pytest.raises(mod.ReplayError):
+        mod.score_directory(directory, publish_rule="later")
+
+
+def test_residual_counts_follow_the_f8_definitions() -> None:
+    """F8: below -50 W; short dips/spikes at least 300 W, back within 1-2 samples."""
+    mod = _load_script()
+    values = [
+        0.0, 0.0, 0.0, -350.0, 0.0, 0.0, 0.0, 0.0,
+        400.0, 400.0, 0.0, 0.0, 0.0, 200.0, 0.0, 0.0, 0.0,
+        -100.0, 0.0, 0.0,
+    ]
+    counts = mod._residual_counts(values)
+    assert counts["below_minus_50w"] == 2
+    assert counts["below_minus_50w_beside_1500w_step"] == 0
+    assert counts["short_dips"] == 1
+    assert counts["short_spikes"] == 1
+
+    beside = mod._residual_counts([0.0, 0.0, 1600.0, -100.0, 1600.0, 0.0, 0.0])
+    assert beside["below_minus_50w"] == 1
+    assert beside["below_minus_50w_beside_1500w_step"] == 1
+
+
+def test_r1_gives_fewer_negatives_than_current_on_an_early_plug(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """D-24: the learning residual read at the emit time removes the dip R1 fixes."""
+    data = _early_plug_directory(tmp_path / "data")
+    _mod, current, _current_path = _run_totals(tmp_path, data.path, capsys)
+    mod = _load_script()
+    r1_path = tmp_path / "totals-r1.json"
+    rc = mod.main(
+        [
+            "score",
+            "--data-dir",
+            str(data.path),
+            "--plug-rule",
+            "r1",
+            "--totals",
+            str(r1_path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    r1 = json.loads(r1_path.read_text(encoding="utf-8"))
+
+    assert current["variant"]["plug_rule"] == "current"
+    assert r1["variant"]["plug_rule"] == "r1"
+    current_learning = current["rows"]["learning residual"]["residual"]
+    r1_learning = r1["rows"]["learning residual"]["residual"]
+    assert current_learning["below_minus_50w"] >= 1, current_learning
+    assert r1_learning["below_minus_50w"] < current_learning["below_minus_50w"]
+    # R1 does not change live: the live rule is emit under both.
+    assert r1["rows"]["live"]["residual"] == current["rows"]["live"]["residual"]
+
+    assert current_learning["by_plug"], current_learning
+    entry = current_learning["by_plug"][0]
+    assert entry["plug"] == "plug 1"
+    assert entry["negatives"] >= 1
+    for key in ("lag_s", "consistency", "width_s"):
+        assert key in entry
+
+    text = r1_path.read_text(encoding="utf-8")
+    for token in (
+        ENTITY_GRID,
+        ENTITY_SOLAR,
+        ENTITY_BATTERY,
+        ENTITY_WASHER,
+        ENTITY_L1,
+    ):
+        assert token not in text
+
+
+def test_totals_carry_residual_figures_and_latency_steps(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Every row reports the residual figures and the detection-start latency."""
+    _data, directory = _noted_directory(tmp_path)
+    _mod, payload, _path = _run_totals(tmp_path, directory, capsys)
+
+    for label in ("live", "learning residual"):
+        row = payload["rows"][label]
+        residual = row["residual"]
+        assert set(residual) == {
+            "below_minus_50w",
+            "below_minus_50w_beside_1500w_step",
+            "short_dips",
+            "short_spikes",
+            "by_plug",
+        }
+        latency = row["latency_steps"]
+        device = latency["devices"][DEVICE_NAME]
+        assert set(device) == {"median", "largest", "runs"}
+        assert set(latency["pooled"]) == {"median", "largest"}
+        assert device["median"] is not None
+        # Two clear runs: HIT_RUN is a hit, OWNER_MISS is a miss (None).
+        assert len(device["runs"]) == 2
+        assert None in device["runs"]
+        assert latency["pooled"]["median"] is not None
+
+
+def test_latency_is_measured_from_the_frozen_run_start_and_grows_one_step_when_shifted(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """The run start comes from the frozen run list, never from the residual."""
+    captures = runs_captures((HIT_RUN,))
+    a = build_data_dir(
+        tmp_path / "a", runs=(HIT_RUN,), captures=captures, n_samples=120
+    )
+    shifted = Run(HIT_RUN.start_i + 1, HIT_RUN.samples, HIT_RUN.w)
+    b = build_data_dir(
+        tmp_path / "b", runs=(shifted,), captures=captures, n_samples=120
+    )
+    mod = _load_script()
+    path_a = tmp_path / "a.json"
+    path_b = tmp_path / "b.json"
+    for path, data in ((path_a, a), (path_b, b)):
+        rc = mod.main(
+            ["score", "--data-dir", str(data.path), "--totals", str(path)]
+        )
+        captured = capsys.readouterr()
+        assert rc == 0, captured.err
+    lat_a = json.loads(path_a.read_text(encoding="utf-8"))["rows"]["live"][
+        "latency_steps"
+    ]
+    lat_b = json.loads(path_b.read_text(encoding="utf-8"))["rows"]["live"][
+        "latency_steps"
+    ]
+    assert lat_b["devices"][DEVICE_NAME]["median"] - lat_a["devices"][DEVICE_NAME][
+        "median"
+    ] == 1
+    assert (
+        lat_b["devices"][DEVICE_NAME]["largest"]
+        - lat_a["devices"][DEVICE_NAME]["largest"]
+        == 1
+    )
+    assert lat_b["pooled"]["median"] - lat_a["pooled"]["median"] == 1
+
+
+def test_compare_prints_residual_figures_by_plug_and_latency_deltas(
+    tmp_path: Path,
+) -> None:
+    """The gate figures sit side by side: counts, ranked plugs, and latency deltas."""
+    left = {
+        "rows": {
+            "live": {
+                "devices": {
+                    "A": {
+                        "hits": {"clear": 1},
+                        "energy_wh": 1.0,
+                        "hit_vector": "1",
+                    }
+                },
+                "pooled": {"hits": {"clear": 1}, "hit_vector": "1"},
+                "residual": {
+                    "below_minus_50w": 3,
+                    "below_minus_50w_beside_1500w_step": 1,
+                    "short_dips": 1,
+                    "short_spikes": 2,
+                    "by_plug": [
+                        {
+                            "plug": "plug 1",
+                            "negatives": 2,
+                            "negatives_beside_1500w_step": 1,
+                            "lag_s": 3.0,
+                            "consistency": 0.75,
+                            "width_s": 6,
+                        }
+                    ],
+                },
+                "latency_steps": {
+                    "devices": {
+                        "A": {"median": 1, "largest": 1, "runs": [1]}
+                    },
+                    "pooled": {"median": 1, "largest": 1},
+                },
+            }
+        },
+        "buffer_sha256": {},
+        "run_list_sha256": "x",
+        "periods_sha256": "y",
+        "settings": {},
+        "versions": {"policy": "active", "devices": {}},
+    }
+    right = json.loads(json.dumps(left))
+    row = right["rows"]["live"]
+    row["residual"].update(
+        {
+            "below_minus_50w": 1,
+            "below_minus_50w_beside_1500w_step": 0,
+            "short_dips": 0,
+            "short_spikes": 1,
+        }
+    )
+    row["residual"]["by_plug"] = [
+        {
+            "plug": "plug 1",
+            "negatives": 1,
+            "negatives_beside_1500w_step": 0,
+            "lag_s": 3.0,
+            "consistency": 0.75,
+            "width_s": 6,
+        }
+    ]
+    row["latency_steps"] = {
+        "devices": {"A": {"median": 2, "largest": 3, "runs": [3]}},
+        "pooled": {"median": 2, "largest": 3},
+    }
+
+    text = _compare_pair(tmp_path, left, right)
+
+    assert "residual below -50 W: 3 -> 1 (-2)" in text
+    assert "residual beside 1.5 kW step: 1 -> 0 (-1)" in text
+    assert "residual short dips: 1 -> 0 (-1)" in text
+    assert "residual short spikes: 2 -> 1 (-1)" in text
+    assert "by_plug (later):" in text
+    assert (
+        "plug 1: negatives 1, beside step 0, lag_s 3, consistency 0.75, width_s 6"
+        in text
+    )
+    assert "median 1 -> 2 (+1)" in text
+    assert "largest single-run 1 -> 3 (+2)" in text
+    assert "largest per-run delta +2" in text
+    assert "runs growing >1 step: 1" in text
+    assert "pooled: median 1 -> 2 (+1)" in text
+
+
+def test_r2_shifts_only_plugs_that_pass_the_f8_bar() -> None:
+    """D-03: R2 applies a per-plug delay only at consistency >= 0.5 and width <= 12 s."""
+    mod = _load_script()
+
+    class _Fake:
+        pass
+
+    fake = _Fake()
+    fake._plug_context = {
+        "plugs": [
+            {"eid": "p1", "rows": [], "f8": {"lag_s": 14.0, "consistency": 0.551, "width_s": 11}},
+            {"eid": "p2", "rows": [], "f8": {"lag_s": 1.0, "consistency": 0.5, "width_s": 12}},
+            {"eid": "p3", "rows": [], "f8": {"lag_s": 5.0, "consistency": 0.49, "width_s": 6}},
+            {"eid": "p4", "rows": [], "f8": {"lag_s": 5.0, "consistency": 0.6, "width_s": 13}},
+            {"eid": "p5", "rows": [], "f8": {"lag_s": None, "consistency": 0.0, "width_s": None}},
+            {"eid": "p6", "rows": [], "f8": {"lag_s": 0.0, "consistency": 0.8, "width_s": 4}},
+        ]
+    }
+
+    assert mod._r2_plug_shifts(fake) == {"p1": -14.0, "p2": -1.0}
+
+
+def test_row_iter_shifts_a_named_plug_by_its_delay_and_leaves_the_rest(
+    tmp_path: Path,
+) -> None:
+    """R2's per-plug delay moves only that plug's rows; the uniform shift still adds."""
+    data = build_data_dir(
+        tmp_path / "data",
+        runs=(HIT_RUN,),
+        captures=runs_captures((HIT_RUN,)),
+        n_samples=40,
+        plug_w=0.0,
+    )
+    mod = _load_script()
+    conn = sqlite3.connect(str(data.path / BUFFER_FILE))
+    try:
+        entity_of = {
+            int(row[0]): str(row[1])
+            for row in conn.execute("SELECT id, entity_id FROM channels")
+        }
+        metered = frozenset({ENTITY_WASHER})
+        plain = list(mod._row_iter(conn, entity_of, metered, 0.0))
+        shifted = list(
+            mod._row_iter(conn, entity_of, metered, 0.0, {ENTITY_WASHER: -12.0})
+        )
+    finally:
+        conn.close()
+    plain_by_eid: dict[str, list[float]] = {}
+    shifted_by_eid: dict[str, list[float]] = {}
+    for ts, eid, _w in plain:
+        plain_by_eid.setdefault(eid, []).append(ts)
+    for ts, eid, _w in shifted:
+        shifted_by_eid.setdefault(eid, []).append(ts)
+    assert set(plain_by_eid) == set(shifted_by_eid)
+    for eid in plain_by_eid:
+        a = sorted(plain_by_eid[eid])
+        b = sorted(shifted_by_eid[eid])
+        assert len(a) == len(b)
+        if eid == ENTITY_WASHER:
+            assert a and all(round((y - x) * 1000) == -12000 for x, y in zip(a, b))
+        else:
+            assert a == b
+
+
+def test_r2_threads_its_plug_shifts_to_the_chain_and_the_learning_residual(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """D-03: an r2 run records its rule, shifts the live rows and the learning plugs."""
+    _data, directory = _noted_directory(tmp_path)
+    mod = _load_script()
+    seen_rows: list[Any] = []
+    seen_loads: list[Any] = []
+    real_row_iter = mod._row_iter
+    real_load = mod.load_residual
+
+    monkeypatch.setattr(mod, "_r2_plug_shifts", lambda _inputs: {ENTITY_WASHER: -12.0})
+
+    def spy_rows(*args: Any, **kwargs: Any):
+        seen_rows.append(args[4] if len(args) > 4 else kwargs.get("plug_shift_by_eid"))
+        return real_row_iter(*args, **kwargs)
+
+    def spy_load(*args: Any, **kwargs: Any):
+        seen_loads.append(kwargs.get("plug_shift_ms"))
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "_row_iter", spy_rows)
+    monkeypatch.setattr(mod, "load_residual", spy_load)
+    path = tmp_path / "totals-r2.json"
+    rc = mod.main(
+        [
+            "score",
+            "--data-dir",
+            str(directory),
+            "--plug-rule",
+            "r2",
+            "--totals",
+            str(path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0, captured.err
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["variant"]["plug_rule"] == "r2"
+    assert payload["variant"]["r2_shifted_plugs"] == 1
+    assert seen_rows and all(item == {ENTITY_WASHER: -12.0} for item in seen_rows)
+    assert seen_loads and all(
+        item and list(item.values()) == [-12000] for item in seen_loads
+    )
+
+# --- holdout figures (DET-08 / D-07, plan 26-10) -----------------------------
+
+
+def test_holdout_without_a_shadow_set_records_the_reason(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """D-07: without a copied shadow set the holdout section names the reason."""
+    _data, directory = _noted_directory(tmp_path)
+    _mod, payload, _path = _run_totals(tmp_path, directory, capsys, "--holdout")
+
+    assert payload["holdout"] == {"reason": "no_shadow_set"}
+    assert "holdout" not in payload["rows"]
+
+
+def test_holdout_runs_old_and_shipped_rule_and_hides_entity_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """D-07: score --holdout runs validate with the old learning rule and the
+    shipped rule, records NDE and MAE per class and ranked plug, and names no
+    entity id (T-26-17)."""
+    from custom_components.powerguesser.engine.validation.constants import (
+        SHADOW_SCHEMA_VERSION,
+    )
+
+    _data, directory = _noted_directory(tmp_path)
+    mod = _load_script()
+    write_store(
+        directory,
+        mod.SHADOW_STORE,
+        {
+            "schema_version": SHADOW_SCHEMA_VERSION,
+            "created": "2026-11-20T00:00:00+00:00",
+            "run_id": "holdout-shadow",
+            "grid_s": GRID_S,
+            "enabled_event_types": ["step", "cycle_shape", "continuous"],
+            "eligible": [ENTITY_WASHER],
+            "train_cutoff_ms": START_MS,
+            "holdout_days": 7,
+            "artefacts": [],
+            "links": [],
+            "not_discovered": [],
+            "plugs": {},
+        },
+    )
+    calls: list[tuple[str, dict[str, Any]]] = []
+    other_plug = "sensor.other_plug_power"
+
+    def fake_validate(job: dict[str, Any]) -> dict[str, Any]:
+        rule = str(job["plug_rule"])
+        calls.append((rule, dict(job)))
+        nde = 0.5 if rule == "grid" else 0.25
+        mae = 40.0 if rule == "grid" else 35.0
+        return {
+            "status": "ok",
+            "reason": None,
+            "devices": [
+                {
+                    "entity_id": other_plug,
+                    "class": "switched_over_3kw_1_level",
+                    "nde": 0.9,
+                    "mae_w": 80.0,
+                    "energy_error_pct": 30.0,
+                    "n_events": 12,
+                    "passes": False,
+                },
+                {
+                    "entity_id": ENTITY_WASHER,
+                    "class": "switched_1.5_3kw_1_level",
+                    "nde": nde,
+                    "mae_w": mae,
+                    "energy_error_pct": 12.0,
+                    "n_events": 20,
+                    "passes": True,
+                },
+            ],
+            "classes": [
+                {
+                    "class": "switched_1.5_3kw_1_level",
+                    "peers": 1,
+                    "passing": 1,
+                    "median_nde": nde,
+                    "median_mae_w": mae,
+                    "median_error_pct": 12.0,
+                    "n_events": 20,
+                    "peer_entities": [ENTITY_WASHER],
+                },
+                {
+                    "class": "switched_over_3kw_1_level",
+                    "peers": 1,
+                    "passing": 0,
+                    "median_nde": 0.9,
+                    "median_mae_w": 80.0,
+                    "median_error_pct": 30.0,
+                    "n_events": 12,
+                    "peer_entities": [other_plug],
+                },
+            ],
+        }
+
+    monkeypatch.setattr(mod, "validate_stage", fake_validate)
+    path = tmp_path / "totals-holdout.json"
+    rc = mod.main(
+        [
+            "score",
+            "--data-dir",
+            str(directory),
+            "--plug-rule",
+            "r1",
+            "--holdout",
+            "--totals",
+            str(path),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+
+    assert [rule for rule, _job in calls] == ["grid", "emit"]
+    for _rule, job in calls:
+        assert job["shadow"]["run_id"] == "holdout-shadow"
+        assert job["grid_s"] == GRID_S
+        assert len(job["day_bounds_ms"]) >= 2
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    holdout = payload["holdout"]
+    assert holdout["before_rule"] == "grid"
+    assert holdout["after_rule"] == "emit"
+    assert holdout["before"]["status"] == "ok"
+    assert holdout["after"]["status"] == "ok"
+    assert holdout["before"]["classes"][0]["class"] == "switched_1.5_3kw_1_level"
+    assert holdout["before"]["classes"][0]["nde"] == 0.5
+    assert holdout["after"]["classes"][0]["nde"] == 0.25
+    assert holdout["before"]["classes"][0]["mae_w"] == 40.0
+    assert holdout["after"]["classes"][0]["mae_w"] == 35.0
+
+    before_washer = next(
+        p for p in holdout["before"]["plugs"] if p["class"] == "switched_1.5_3kw_1_level"
+    )
+    after_washer = next(
+        p for p in holdout["after"]["plugs"] if p["class"] == "switched_1.5_3kw_1_level"
+    )
+    assert before_washer["plug"] == after_washer["plug"] == "plug 2"
+    assert before_washer["nde"] == 0.5 and before_washer["mae_w"] == 40.0
+    assert after_washer["nde"] == 0.25 and after_washer["mae_w"] == 35.0
+    assert {p["plug"] for p in holdout["after"]["plugs"]} == {"plug 1", "plug 2"}
+
+    text = path.read_text(encoding="utf-8")
+    for token in (ENTITY_WASHER, other_plug, "peer_entities", "entity_id"):
+        assert token not in text
+
+
+# --- the corrected row (DET-07 plan 26-15) ----------------------------------
+
+STAGGER_BASE_W = 250
+STAGGER_RISE_FIRST_W = 1000
+STAGGER_TOTAL_W = 3000
+STAGGER_RUN_SAMPLES = 8
+
+
+def _legacy_phase_artefact(
+    *, grid_s: int = GRID_S, signature_id: str = "sig-washer"
+) -> dict[str, Any]:
+    """A legacy three-phase switched artefact (no share_basis stamp, D-01)."""
+    return switched_artefact(
+        signature_id,
+        rise=(2500.0, 3000.0, 3500.0),
+        fall=(-3500.0, -3000.0, -2500.0),
+        dur=(60.0, 256.0, 400.0),
+        plateau=(2500.0, 3000.0, 3500.0),
+        grid_s=int(grid_s),
+        threshold_w=120.0,
+        phase_share={"l1": (0.3, 0.36), "l2": (0.3, 0.36), "l3": (0.3, 0.36)},
+    )
+
+
+def _staggered_phase_directory(
+    root: Path,
+    *,
+    grid_s: int = GRID_S,
+    device_name: str = DEVICE_NAME,
+    devices: dict[str, Any] | None = None,
+    profile_median_s: float | None = None,
+) -> Any:
+    """Two full days of synthetic staggered three-phase runs (plan 26-15).
+
+    Each run rises by +1000 W on L1 only, then +2000 W split over L2 and L3:
+    the first difference sees (1, 0, 0) while the whole step sees (1/3, 1/3,
+    1/3). A legacy state whose range matches the whole step refuses the run
+    under the first-difference read and accepts it once the corrected whole-step
+    range is accepted. Day 0 carries six runs (the train block, enough for the
+    D-11 five-row phase fit) and day 1 four (the validation block for the gate).
+    """
+    day_samples = 86_400 // int(grid_s)
+    n_samples = 2 * day_samples
+    starts = (
+        20,
+        80,
+        140,
+        200,
+        260,
+        320,
+        day_samples + 20,
+        day_samples + 80,
+        day_samples + 140,
+        day_samples + 200,
+    )
+    data = build_data_dir(
+        root,
+        runs=(),
+        captures=(),
+        devices=devices,
+        n_samples=n_samples,
+        grid_s=grid_s,
+        phases=True,
+        profile_median_s=profile_median_s,
+    )
+    step_ms = int(grid_s) * 1000
+    conn = sqlite3.connect(str(data.path / BUFFER_FILE))
+    try:
+        channels = {
+            str(eid): int(cid)
+            for cid, eid in conn.execute("SELECT id, entity_id FROM channels")
+        }
+        grid_ch = channels[ENTITY_GRID]
+        phase_ch = {
+            "l1": channels[ENTITY_L1],
+            "l2": channels[ENTITY_L2],
+            "l3": channels[ENTITY_L3],
+        }
+        conn.execute(
+            "UPDATE samples SET w = 0 WHERE ch IN (?, ?, ?)",
+            (phase_ch["l1"], phase_ch["l2"], phase_ch["l3"]),
+        )
+        for start_i in starts:
+            first = start_i + 1
+            last = start_i + STAGGER_RUN_SAMPLES
+            t_first = START_MS + first * step_ms
+            conn.execute(
+                "UPDATE samples SET w = ? WHERE ch = ? AND ts = ?",
+                (STAGGER_BASE_W + STAGGER_RISE_FIRST_W, grid_ch, t_first),
+            )
+            conn.execute(
+                "UPDATE samples SET w = ? WHERE ch = ? AND ts = ?",
+                (STAGGER_RISE_FIRST_W, phase_ch["l1"], t_first),
+            )
+            for i in range(first + 1, last + 1):
+                ts = START_MS + i * step_ms
+                conn.execute(
+                    "UPDATE samples SET w = ? WHERE ch = ? AND ts = ?",
+                    (STAGGER_BASE_W + STAGGER_TOTAL_W, grid_ch, ts),
+                )
+                for phase in ("l1", "l2", "l3"):
+                    conn.execute(
+                        "UPDATE samples SET w = ? WHERE ch = ? AND ts = ?",
+                        (STAGGER_TOTAL_W // 3, phase_ch[phase], ts),
+                    )
+        # The phase rows carry the sample they describe one millisecond earlier
+        # than the grid row, so the mirror reads each sample's phases with its
+        # power (the row order is ts then channel).
+        conn.execute(
+            "UPDATE samples SET ts = ts - 1 WHERE ch IN (?, ?, ?)",
+            (phase_ch["l1"], phase_ch["l2"], phase_ch["l3"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    write_notes(
+        data.path,
+        runs=[
+            {
+                "status": "confirmed",
+                "device": device_name,
+                "start": iso(data.grid_ms(start_i)),
+                "end": iso(data.grid_ms(start_i + STAGGER_RUN_SAMPLES)),
+            }
+            for start_i in starts
+        ],
+    )
+    return data
+
+
+def _gentle_artefact(*, grid_s: int = GRID_S, signature_id: str = "sig-washer") -> dict[str, Any]:
+    """A same-grid switched artefact that claims none of the staggered runs."""
+    return washed_artefact(grid_s=grid_s)
+
+
+def test_corrected_row_detects_staggered_runs_the_legacy_first_difference_refuses(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """DET-07: corrected whole-step ranges detect what the live legacy read refuses."""
+    devices = {
+        DEVICE_UUID: device_record(
+            DEVICE_UUID, DEVICE_NAME, artefact=_legacy_phase_artefact(grid_s=GRID_S)
+        )
+    }
+    data = _staggered_phase_directory(tmp_path / "data", devices=devices)
+    _mod, payload, path = _run_totals(tmp_path, data.path, capsys, "--corrected")
+
+    assert payload["variant"]["corrected"] is True
+    assert set(payload["rows"]) == {"live", "learning residual", "corrected"}
+    live = payload["rows"]["live"]["devices"][DEVICE_NAME]
+    corrected = payload["rows"]["corrected"]["devices"][DEVICE_NAME]
+    assert live["hits"]["clear"] == 0
+    assert corrected["hits"]["clear"] == 10
+    info = payload["corrected"]
+    assert info["kept"] == {}
+    assert info["grid_assumed"] is False
+    assert info["regridded"] == 0
+    assert info["devices"][DEVICE_NAME]["n_union"] >= 5
+    assert info["devices"][DEVICE_NAME]["states_refitted"] == 1
+    assert info["devices"][DEVICE_NAME]["phase_check_dropped"] == 0
+
+    text = path.read_text(encoding="utf-8")
+    for token in (ENTITY_GRID, ENTITY_SOLAR, ENTITY_BATTERY, ENTITY_WASHER, ENTITY_L1):
+        assert token not in text
+
+
+def test_corrected_grid_regrids_an_other_grid_legacy_device_when_measured(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """DET-13: with stored medians --corrected passes the replay grid to the stage."""
+    devices = {
+        DEVICE_UUID: device_record(
+            DEVICE_UUID, DEVICE_NAME, artefact=_gentle_artefact(grid_s=GRID_S)
+        ),
+        GRID_DEVICE_UUID: device_record(
+            GRID_DEVICE_UUID,
+            "Fridge",
+            artefact=_legacy_phase_artefact(grid_s=GRID_S + 1, signature_id="sig-fridge"),
+        ),
+    }
+    data = _staggered_phase_directory(
+        tmp_path / "data", devices=devices, device_name="Fridge"
+    )
+    _mod, payload, path = _run_totals(tmp_path, data.path, capsys, "--corrected")
+
+    info = payload["corrected"]
+    assert info["grid_assumed"] is False
+    assert info["regridded"] == 1
+    assert "Fridge" in payload["rows"]["corrected"]["devices"]
+    assert payload["corrected"]["devices"]["Fridge"]["n_union"] >= 5
+    assert "Fridge" not in payload["rows"]["live"]["devices"]
+    assert payload["corrected"]["kept"][DEVICE_NAME] == "no_legacy_phase_state"
+    text = path.read_text(encoding="utf-8")
+    for token in (ENTITY_GRID, ENTITY_SOLAR, ENTITY_BATTERY, ENTITY_WASHER, ENTITY_L1):
+        assert token not in text
+
+
+def test_corrected_grid_is_assumed_without_stored_medians_and_skips_the_regrid(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """DET-13: without stored medians no grid is passed; the other-grid device stays off."""
+    devices = {
+        DEVICE_UUID: device_record(
+            DEVICE_UUID, DEVICE_NAME, artefact=_gentle_artefact(grid_s=30)
+        ),
+        GRID_DEVICE_UUID: device_record(
+            GRID_DEVICE_UUID,
+            "Fridge",
+            artefact=_legacy_phase_artefact(grid_s=31, signature_id="sig-fridge"),
+        ),
+    }
+    data = _staggered_phase_directory(
+        tmp_path / "data",
+        grid_s=30,
+        devices=devices,
+        device_name="Fridge",
+        profile_median_s=0.0055,
+    )
+    _mod, payload, _path = _run_totals(
+        tmp_path, data.path, capsys, "--relearn", "--corrected"
+    )
+
+    assert payload["relearn"]["grid_assumed"] is True
+    assert payload["relearn"]["regridded"] == 0
+    info = payload["corrected"]
+    assert info["grid_assumed"] is True
+    assert info["regridded"] == 0
+    assert "Fridge" not in payload["rows"]["corrected"]["devices"]
+    assert info["kept"]["Fridge"] == "grid_mismatch"
+
+
+def test_corrected_with_relearn_has_exactly_the_four_row_keys(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """Plan 26-15: a --relearn --corrected totals file has exactly four rows."""
+    _data, directory = _noted_directory(tmp_path)
+    _mod, payload, path = _run_totals(
+        tmp_path, directory, capsys, "--relearn", "--corrected"
+    )
+
+    assert set(payload["rows"]) == {
+        "live",
+        "learning residual",
+        "re-learned",
+        "corrected",
+    }
+    assert payload["variant"]["relearn"] is True
+    assert payload["variant"]["corrected"] is True
+    # The default copy spans less than two days: the stage's split cannot be
+    # formed, its insufficient_data exit keeps every stored version.
+    assert payload["corrected"]["kept"][DEVICE_NAME] == "insufficient_data"
+    text = path.read_text(encoding="utf-8")
+    for token in (ENTITY_GRID, ENTITY_SOLAR, ENTITY_BATTERY, ENTITY_WASHER):
+        assert token not in text
+    for run in (HIT_RUN, FALSE_RUN, OWNER_MISS):
+        assert iso(_data.grid_ms(run.start_i)) not in text
+        assert str(_data.grid_ms(run.start_i)) not in text

@@ -114,6 +114,35 @@ def _validate_job(tmp_path: Path, tag: str, days: int = 35) -> tuple[dict[str, A
     return job, buf_path
 
 
+def test_validate_stage_reads_optional_plug_rule_and_defaults_to_shipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D-07 (plan 26-10): job key plug_rule reaches load_residual; absent = shipped rule."""
+    from custom_components.powerguesser.engine.learning import worker as worker_module
+    from custom_components.powerguesser.engine.validation.drift import (
+        SHIPPED_RESIDUAL_RULE,
+    )
+
+    seen: list[str | None] = []
+    real = worker_module.load_residual
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("plug_rule"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "load_residual", spy)
+
+    job, _buf = _validate_job(tmp_path, "rule_default")
+    run_stage("validate", job)
+    assert seen == [SHIPPED_RESIDUAL_RULE]
+
+    seen.clear()
+    job2, _buf2 = _validate_job(tmp_path, "rule_emit")
+    job2["plug_rule"] = "emit"
+    run_stage("validate", job2)
+    assert seen == ["emit"]
+
+
 def test_validate_stage_deterministic_and_nan_free(tmp_path: Path) -> None:
     """Two validate runs on identical inputs give byte-identical, NaN-free reports."""
     job1, _buf = _validate_job(tmp_path, "det1")

@@ -10,7 +10,7 @@ from collections import deque
 import math
 from typing import NamedTuple
 
-from ..learning.episodes import MERGE_SAMPLES, MIN_EDGE_W
+from ..learning.episodes import MERGE_SAMPLES, MIN_EDGE_W, is_alignment_pair
 
 
 class GridPoint(NamedTuple):
@@ -74,6 +74,7 @@ class Edge(NamedTuple):
 
     index: int  # pre-edge sample index of the pushed stream
     delta_w: float
+    span: int = 1  # 1 for a single diff, MERGE_SAMPLES for a merged edge (D-10)
 
 
 class StreamEdges:
@@ -104,10 +105,8 @@ class StreamEdges:
             return
         held = self._held
         if held is not None:
-            if (
-                held.index + 1 == edge.index
-                and held.delta_w * edge.delta_w < 0
-                and abs(held.delta_w + edge.delta_w) < 0.25 * abs(held.delta_w)
+            if is_alignment_pair(
+                held.index, held.delta_w, edge.index, edge.delta_w
             ):
                 self._held = None  # drop both; skip-two leaves nothing held
                 return
@@ -138,7 +137,7 @@ class StreamEdges:
         ) and abs(p_d) >= self._min_split and abs(nxt_d) >= self._min_split \
                 and abs(p_d + nxt_d) >= self._threshold:
             # Merged edge consumes both diffs: no separate edge at nxt_idx.
-            self._emit(Edge(p_idx, p_d + nxt_d), out)
+            self._emit(Edge(p_idx, p_d + nxt_d, span=MERGE_SAMPLES), out)
             self._probe(nxt_idx, 0.0, out)
             return
         if abs(p_d) >= self._threshold:

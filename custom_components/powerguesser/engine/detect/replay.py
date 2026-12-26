@@ -11,8 +11,8 @@ import math
 
 import numpy as np
 
-from ..learning.episodes import MIN_EDGE_W
-from .online import OnlineDetector, compile_model
+from ..learning.episodes import LEGACY_PHASE_READ, MIN_EDGE_W
+from .online import OnlineDetector, compile_model, filter_models_by_threshold
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +54,12 @@ class OnlineReplay:
     joint_attributed: int = 0
     overlap_refused_cum: np.ndarray | None = None
     joint_attributed_cum: np.ndarray | None = None
+    # Plan 26-13 (D-32): the compile outcome of the artefacts passed in, so a
+    # caller can compare it with the live compile and the mirror (one shared
+    # threshold check). Defaulted so every existing caller stays valid.
+    model_keys: tuple[str, ...] = ()
+    errors: frozenset[str] = frozenset()
+    threshold_w: float = 0.0
 
 
 def replay_online(
@@ -65,6 +71,7 @@ def replay_online(
     threshold_w: float | None = None,
     suppress_alignment: bool = True,
     collect_power: bool = False,
+    legacy_phase_read: str = LEGACY_PHASE_READ,
 ) -> OnlineReplay:
     """Replay artefacts over a gridded residual array through OnlineDetector.
 
@@ -72,20 +79,31 @@ def replay_online(
     committed energy the detector reports for every model, so holdout metrics
     can be restricted to exactly the samples both sides cover (A6, RESEARCH
     Pattern 3). With the default False nothing else changes.
+
+    ``legacy_phase_read`` (D-02) is passed to the detector: the reading of an
+    unstamped legacy state ("first", the 0.8.0 read, or "either").  The
+    default is the shared ``LEGACY_PHASE_READ``.
     """
-    models = [
-        compile_model(str(a.get("signature_id", f"sig{k}")), a)
-        for k, a in enumerate(artefacts)
-    ]
+    by_key: dict[str, Mapping] = {}
+    models = []
+    for k, artefact in enumerate(artefacts):
+        key = str(artefact.get("signature_id", f"sig{k}"))
+        by_key[key] = artefact
+        models.append(compile_model(key, artefact))
     if threshold_w is None:
         thresholds = [m.threshold_w for m in models if m.threshold_w > 0.0]
         threshold_w = max(MIN_EDGE_W, min(thresholds) if thresholds else MIN_EDGE_W)
+    # D-25 / D-32: same check and threshold as the live compile and the mirror.
+    models, threshold_errors = filter_models_by_threshold(
+        models, by_key, float(threshold_w)
+    )
     grid_s = int(round(float(step_s)))
     detector = OnlineDetector(
         models,
         grid_s=grid_s,
         threshold_w=float(threshold_w),
         suppress_alignment=suppress_alignment,
+        legacy_phase_read=legacy_phase_read,
     )
 
     arr = np.asarray(r, dtype=np.float64)
@@ -118,7 +136,15 @@ def replay_online(
             assert overlap_cum is not None and joint_cum is not None
             overlap_cum[i] = int(step_result.overlap_refused)
             joint_cum[i] = int(step_result.joint_attributed)
+            # 26.1 D-13: a held run refused on this step counts from the step
+            # that processed its switch-on, as a refusal there always did
+            for held_at in detector.drain_late_overlap():
+                overlap_cum[held_at:i] += 1
     detector.flush()
+    if collect_power:
+        assert overlap_cum is not None
+        for held_at in detector.drain_late_overlap():
+            overlap_cum[held_at:] += 1  # refused at the end of the data
 
     episodes = {k: list(v) for k, v in detector.drain_episodes().items()}
     final_state = detector.state()
@@ -139,6 +165,9 @@ def replay_online(
         joint_attributed=int(final_state.get("joint_attributed_total", 0) or 0),
         overlap_refused_cum=overlap_cum,
         joint_attributed_cum=joint_cum,
+        model_keys=tuple(str(m.key) for m in models),
+        errors=frozenset(threshold_errors),
+        threshold_w=float(threshold_w),
     )
 
 

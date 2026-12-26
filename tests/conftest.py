@@ -1,13 +1,19 @@
 """Fixtures for PowerGuesser tests."""
 
+from datetime import timedelta
 from typing import Any
 import pytest
 
 from homeassistant.components.energy import async_get_manager
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import (
+    async_fire_time_changed,
+    async_fire_time_changed_exact,
+)
 
 from custom_components.powerguesser.const import (
     BUFFER_DIR,
@@ -16,6 +22,8 @@ from custom_components.powerguesser.const import (
     DEVICES_STORE_KEY,
     DOMAIN,
     LEARNING_STORES_VERSION,
+    PROFILE_STORE_KEY,
+    PROFILE_STORE_VERSION,
     VALIDATION_STORE_KEY,
     VALIDATION_STORES_VERSION,
 )
@@ -164,6 +172,61 @@ def async_set_power(
         "unit_of_measurement": unit,
     }
     hass.states.async_set(entity_id, str(value), attrs)
+
+
+async def async_settle(
+    hass: HomeAssistant, freezer: Any = None, seconds: float = 2.5
+) -> None:
+    """Let the quiet time of a publish pass.
+
+    Gross power is published 0.5 s after the last write, at most 2 s after the set
+    was complete (26.2 D-04). Not for a test that expects "nothing yet": such a
+    test moves the freezer by less than 0.5 s, or by more than 2 s when nothing
+    may come at all. Only the timers due by then fire (no fire_all, which would
+    also fire the daily ones).
+    """
+    if freezer is not None:
+        freezer.tick(timedelta(seconds=seconds))
+        async_fire_time_changed(hass, dt_util.utcnow())
+    else:
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    await hass.async_block_till_done()
+
+
+async def async_advance(hass: HomeAssistant, freezer: Any, seconds: float) -> None:
+    """Move the freezer and fire the timers due by exactly that time."""
+    freezer.tick(timedelta(seconds=seconds))
+    async_fire_time_changed_exact(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+
+
+def record_publishes(hub: Any) -> list[Any]:
+    """Every snapshot the hub's coordinator hands out from now on."""
+    publishes: list[Any] = []
+
+    @callback
+    def _record() -> None:
+        publishes.append(hub.coordinator.data)
+
+    hub.coordinator.async_add_listener(_record)
+    return publishes
+
+
+def seed_profiles(
+    hass_storage: dict[str, Any], profiles: dict[str, tuple[float, float, str]]
+) -> None:
+    """Store a profile (median_s, p90_s, mode) per source before the setup."""
+    hass_storage[PROFILE_STORE_KEY] = {
+        "version": PROFILE_STORE_VERSION,
+        "minor_version": 1,
+        "key": PROFILE_STORE_KEY,
+        "data": {
+            "sources": {
+                entity_id: {"median_s": median_s, "p90_s": p90_s, "mode": mode}
+                for entity_id, (median_s, p90_s, mode) in profiles.items()
+            }
+        },
+    }
 
 
 async def async_setup_via_flow(hass: HomeAssistant) -> ConfigEntry:

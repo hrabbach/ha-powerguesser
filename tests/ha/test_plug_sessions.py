@@ -32,7 +32,9 @@ from custom_components.powerguesser.const import (
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from custom_components.powerguesser.review_store import resolve_session_target
 from tests.conftest import (
+    async_advance,
     async_mark_retired,
+    record_publishes,
     async_confirm_candidate,
     async_fill_synth_buffer,
     async_read_buffer,
@@ -1197,3 +1199,74 @@ async def test_remove_entry_deletes_the_sessions_store(
         await Store(hass, SESSIONS_STORE_VERSION, SESSIONS_STORE_KEY).async_load()
         is None
     )
+
+
+# -- 26.2 D-16: a session plug as of the sample's time stamp -------------------
+
+
+async def _poll_with_late_plug(hass: HomeAssistant, freezer: Any, watts: float) -> None:
+    """One poll of the grid; the session plug writes 0.2 s after it."""
+    await async_advance(hass, freezer, 10.0)
+    async_set_power(hass, "sensor.grid_power", 1500)
+    freezer.tick(timedelta(milliseconds=200))
+    async_set_power(hass, PLUG, watts)
+    await async_advance(hass, freezer, 0.4)
+
+
+async def test_a_candidate_session_plug_is_read_as_of_the_time_stamp(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """A write between the grid's write and the publish counts from the next one."""
+    entry = await _setup_session_home(
+        hass, energy_manager, std_prefs, hass_storage, freezer
+    )
+    await _submit_start(hass, entry, PLUG, "candidate_sig01")
+    hub = entry.runtime_data
+    # The rebuild published at once.
+    assert hub.coordinator.data.remainder_w == 1100.0
+
+    await async_advance(hass, freezer, 10.0)
+    publishes = record_publishes(hub)
+    async_set_power(hass, "sensor.grid_power", 1500)
+    assert publishes == []
+    freezer.tick(timedelta(milliseconds=200))
+    async_set_power(hass, PLUG, 900)
+    await async_advance(hass, freezer, 0.4)
+    assert [(s.remainder_w, s.metered_w) for s in publishes] == [(1100.0, 400.0)]
+
+    await async_advance(hass, freezer, 10.0)
+    async_set_power(hass, "sensor.grid_power", 1500)
+    await async_advance(hass, freezer, 0.6)
+    assert (publishes[-1].remainder_w, publishes[-1].metered_w) == (600.0, 900.0)
+
+
+async def test_a_confirmed_device_session_plug_is_never_subtracted(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """A device-target plug stays out of every publish, early or late (D-25)."""
+    entry = await _setup_session_home(
+        hass, energy_manager, std_prefs, hass_storage, freezer
+    )
+    hub = entry.runtime_data
+    await async_confirm_candidate(hass, entry, "sig01", "Kettle")
+    device_uuid = hub.devices.device_for_signature("sig01")
+    await _submit_start(hass, entry, PLUG, f"device_{device_uuid}")
+    assert hub._session_metered_plugs == set()
+    publishes = record_publishes(hub)
+
+    await _poll_with_late_plug(hass, freezer, 900)
+    await _poll_with_late_plug(hass, freezer, 100)
+
+    assert publishes
+    assert {(s.metered_w, s.metered_unavailable) for s in publishes} == {(0.0, ())}
+    assert publishes[-1].signed_residual_w == 1500.0

@@ -17,6 +17,7 @@ from custom_components.powerguesser.engine.detect.online import (
     state_keys,
 )
 from custom_components.powerguesser.engine.detect.replay import replay_online
+from custom_components.powerguesser.engine.detect.stream import Edge
 from custom_components.powerguesser.engine.intervals import EventType
 from custom_components.powerguesser.engine.learning.artefact import SignatureArtefact
 from custom_components.powerguesser.engine.learning.episodes import (
@@ -26,7 +27,12 @@ from custom_components.powerguesser.engine.learning.episodes import (
     suppress_alignment_artefacts,
 )
 from custom_components.powerguesser.engine.learning.score import replay as score_replay
-from tests.fixtures.detect_traces import add_run, grid_trace, switched_artefact
+from tests.fixtures.detect_traces import (
+    add_run,
+    grid_trace,
+    staggered_third_phase_trace,
+    switched_artefact,
+)
 
 GRID_S = 30
 THRESHOLD = 120.0
@@ -385,11 +391,11 @@ def test_unknown_fall_ambiguity_refused() -> None:
     assert det.unknown == frozenset({"a", "b"})
     det.step(0.0, BASE)
     det.step(GRID_S, BASE + 2000.0)  # rise manifests (unmatched: both boxes)
-    res2 = det.step(2 * GRID_S, BASE + 2000.0)  # rise finalised: refused
+    res2 = det.step(2 * GRID_S, BASE + 2000.0)  # rise finalised: held (26.1 D-01)
     _assert_unknown(res2, det, "a")
     _assert_unknown(res2, det, "b")
-    assert res2.unattributed_edges == {"a": 1, "b": 1}
-    assert res2.unattributed_total == 1
+    assert res2.unattributed_edges == {"a": 0, "b": 0}  # D-13: not counted yet
+    assert res2.unattributed_total == 0
     det.step(3 * GRID_S, BASE)  # fall manifests
     res2b = det.step(4 * GRID_S, BASE)  # fall inside both fall boxes: refused
     _assert_unknown(res2b, det, "a")
@@ -767,6 +773,182 @@ def test_phase_share_gate() -> None:
     det3 = _det([model])
     results3 = _drive(det3, r)
     assert any("k" in res.on for res in results3)
+
+
+_STAGGERED_WHOLE_SHARES = {"l1": (0.6, 0.72), "l2": (0.0, 0.05), "l3": (0.28, 0.4)}
+_STAGGERED_FIRST_SHARES = {"l1": (0.9, 1.0), "l2": (0.0, 0.05), "l3": (0.0, 0.05)}
+
+
+def _phase_artefact(
+    sig_id: str,
+    *,
+    share_basis: str | None = None,
+    phase_share: dict[str, tuple[float, float]] | None,
+    rise=(1900.0, 2000.0, 2100.0),
+    fall=(-2100.0, -2000.0, -1900.0),
+    dur=(300.0, 600.0, 900.0),
+    plateau=(1900.0, 2000.0, 2100.0),
+) -> dict:
+    """A single-state switched artefact, optionally phase-gated and stamped."""
+    arte = switched_artefact(
+        sig_id,
+        rise=rise,
+        fall=fall,
+        dur=dur,
+        plateau=plateau,
+        phase_share=phase_share,
+    )
+    if share_basis is not None:
+        arte["states"][0]["share_basis"] = share_basis
+    return arte
+
+
+def _drive_phase_trace(
+    arte: dict,
+    r: np.ndarray,
+    phases: dict[str, np.ndarray],
+    *,
+    legacy_phase_read: str | None = None,
+) -> tuple[OnlineDetector, list[StepResult]]:
+    kwargs: dict = {}
+    if legacy_phase_read is not None:
+        kwargs["legacy_phase_read"] = legacy_phase_read
+    det = OnlineDetector(
+        [_model(arte)],
+        grid_s=GRID_S,
+        threshold_w=THRESHOLD,
+        **kwargs,
+    )
+    l1, l2, l3 = phases["l1"], phases["l2"], phases["l3"]
+    results = [
+        det.step(
+            float(i) * GRID_S,
+            float(r[i]),
+            (float(l1[i]), float(l2[i]), float(l3[i])),
+        )
+        for i in range(len(r))
+    ]
+    det.flush()
+    return det, results
+
+
+def test_unstamped_staggered_run_first_refuses_either_accepts_stamped_accepts() -> None:
+    """D-02: 'either' accepts a staggered legacy run 'first' refuses; a stamp always reads whole."""
+    r, phases = staggered_third_phase_trace()
+    whole = _phase_artefact(
+        "whole_range", phase_share=_STAGGERED_WHOLE_SHARES
+    )  # unstamped = legacy
+
+    det_first, results_first = _drive_phase_trace(
+        whole, r, phases, legacy_phase_read="first"
+    )
+    assert all("whole_range" not in res.on for res in results_first)
+    assert det_first.drain_episodes().get("whole_range", []) == []
+
+    det_either, results_either = _drive_phase_trace(
+        whole, r, phases, legacy_phase_read="either"
+    )
+    assert any("whole_range" in res.on for res in results_either)
+    assert len(det_either.drain_episodes().get("whole_range", [])) == 1
+
+    # A state stamped share_basis "whole" reads the whole step under any mode.
+    stamped = _phase_artefact(
+        "stamped", share_basis="whole", phase_share=_STAGGERED_WHOLE_SHARES
+    )
+    det_stamped, results_stamped = _drive_phase_trace(
+        stamped, r, phases, legacy_phase_read="first"
+    )
+    assert any("stamped" in res.on for res in results_stamped)
+    assert len(det_stamped.drain_episodes().get("stamped", [])) == 1
+
+    # 'either' only adds acceptances: a run 'first' accepts stays accepted.
+    first_range = _phase_artefact(
+        "first_range", phase_share=_STAGGERED_FIRST_SHARES
+    )
+    det_f, results_f = _drive_phase_trace(
+        first_range, r, phases, legacy_phase_read="first"
+    )
+    det_e, results_e = _drive_phase_trace(
+        first_range, r, phases, legacy_phase_read="either"
+    )
+    assert any("first_range" in res.on for res in results_f)
+    assert any("first_range" in res.on for res in results_e)
+    assert len(det_f.drain_episodes().get("first_range", [])) == 1
+    assert len(det_e.drain_episodes().get("first_range", [])) == 1
+
+    # The same switch reaches replay_online (D-02 measuring path).
+    rep_first = replay_online(
+        [whole], r, float(GRID_S), phases=phases, legacy_phase_read="first"
+    )
+    assert rep_first.episodes.get("whole_range", []) == []
+    rep_either = replay_online(
+        [whole], r, float(GRID_S), phases=phases, legacy_phase_read="either"
+    )
+    assert len(rep_either.episodes.get("whole_range", [])) == 1
+
+
+def test_either_admits_two_legacy_states_but_selects_by_best_rise_order() -> None:
+    """Either admits A and B; _best_rise_state picks B, the nearer rise box, on every run.
+
+    State A (index 0, the first-difference range) passes the 2000 W merge edge
+    on the first reading: its rise box is (1900, 2010, 2110), so its normalised
+    distance to the step is 10 / 110.  State B (index 1, the whole-step range)
+    fails that first reading and passes only the whole-step one: its rise box
+    is (1880, 1994, 2114), distance 6 / 120, strictly smaller.  Under "first"
+    only A is admitted and chosen; under "either" both pass and the unchanged
+    (distance, index) order of ``_best_rise_state`` chooses B, on a second run
+    as on the first.  "Either" changes which runs are accepted, never how a
+    passing state is chosen.
+    """
+    r, phases = staggered_third_phase_trace()
+    arte = _phase_artefact(
+        "pair", phase_share=_STAGGERED_FIRST_SHARES, rise=(1900.0, 2010.0, 2110.0),
+        fall=(-2110.0, -2010.0, -1900.0), plateau=(1900.0, 2010.0, 2110.0),
+    )
+    arte["states"][0]["name"] = "first"
+    arte["states"].append(
+        {
+            "name": "whole",
+            "rise_w": {"lo": 1880.0, "p50": 1994.0, "hi": 2114.0},
+            "fall_w": {"lo": -2114.0, "p50": -1994.0, "hi": -1880.0},
+            "dur_s": {"lo": 300.0, "p50": 600.0, "hi": 900.0},
+            "plateau_w": {"lo": 1880.0, "p50": 1994.0, "hi": 2114.0},
+            "phase_share": {
+                k: [float(v[0]), float(v[1])]
+                for k, v in _STAGGERED_WHOLE_SHARES.items()
+            },
+        }
+    )
+    model = _model(arte)
+    l1, l2, l3 = phases["l1"], phases["l2"], phases["l3"]
+    edge = Edge(10, 2000.0, 2)
+
+    def _best(legacy_phase_read: str):
+        det = OnlineDetector(
+            [model],
+            grid_s=GRID_S,
+            threshold_w=THRESHOLD,
+            legacy_phase_read=legacy_phase_read,
+        )
+        l1, l2, l3 = phases["l1"], phases["l2"], phases["l3"]
+        for i in range(13):  # ring holds indices 9..12: pre 10, first 11, whole 12
+            det.step(
+                float(i) * GRID_S,
+                float(r[i]),
+                (float(l1[i]), float(l2[i]), float(l3[i])),
+            )
+        return det._best_rise_state(model, edge, 2000.0)
+
+    under_first = _best("first")
+    assert under_first is not None
+    assert under_first[0] == 0  # only the first-difference state A passes
+    assert under_first[1] == (1900.0, 2010.0, 2110.0)
+
+    under_either = _best("either")
+    assert under_either is not None
+    assert under_either[0] == 1  # B is nearer: 6/120 < 10/110
+    assert under_either[1] == (1880.0, 1994.0, 2114.0)
+    assert _best("either") == under_either  # identical on a second run
 
 
 def test_fall_time_check_rejects_box_failures() -> None:
