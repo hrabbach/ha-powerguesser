@@ -64,16 +64,32 @@ def _finite_value(
     return value if np.isfinite(value) else None
 
 
+def _whole_step_share(example: Mapping[str, Any], key: str) -> float:
+    """One phase share of a capture that reads over the whole step, else NaN."""
+    features = example.get("features")
+    if not isinstance(features, Mapping) or features.get("share_basis") != "whole":
+        return float("nan")
+    return _features_value(example, key, None)
+
+
 def _build_table(clean: Sequence[Mapping[str, Any]]) -> dict[str, np.ndarray]:
     """Build the fit_state_boxes episode table from the clean captured examples.
 
     Rows come from each example's ``features`` snapshot (the snapped episode
     row), falling back to the ``result`` block; phase shares are NaN when absent,
-    so a capture without phase data contributes no phase box.
+    so a capture without phase data contributes no phase box. Phase shares are
+    taken only from captures whose features carry ``share_basis: "whole"``
+    (D-27): captures stored before 0.9.0 hold first-difference shares, which
+    never feed the whole-step fit and never count towards ``MIN_PHASE_RUNS``.
     """
     def column(key: str, fallback: str | None = None) -> np.ndarray:
         return np.asarray(
             [_features_value(ex, key, fallback) for ex in clean], dtype=np.float64
+        )
+
+    def share_column(key: str) -> np.ndarray:
+        return np.asarray(
+            [_whole_step_share(ex, key) for ex in clean], dtype=np.float64
         )
 
     return {
@@ -81,9 +97,9 @@ def _build_table(clean: Sequence[Mapping[str, Any]]) -> dict[str, np.ndarray]:
         "fall_w": column("fall_w", "fall_w"),
         "dur_s": column("dur_s", "dur_s"),
         "plateau_w": column("plateau_w", "plateau_w"),
-        "l1_share": column("l1_share"),
-        "l2_share": column("l2_share"),
-        "l3_share": column("l3_share"),
+        "l1_share": share_column("l1_share"),
+        "l2_share": share_column("l2_share"),
+        "l3_share": share_column("l3_share"),
     }
 
 

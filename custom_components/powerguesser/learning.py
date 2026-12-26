@@ -200,6 +200,9 @@ _REQUIRED_STAGE_OUTPUTS: dict[str, tuple[str, ...]] = {
     "rescore": ("S", "conflict_share", "per_signature"),
     "refit": ("result", "reason", "passed"),
     "capture_refit": ("result", "n_devices"),
+    # Plan 26-14 (DET-07, D-23): the corrected-range stage reports a result file
+    # and the number of device entries it judged.
+    "range_refit": ("result", "n_devices"),
     "evidence": ("result",),
     # Phase 15 (D-08): a back-fill stage result without these fails the job.
     "backfill": ("preview", "row_count"),
@@ -2394,7 +2397,8 @@ class LearningSupervisor:
         capture ids and the snapshot); a worse_than_active or
         insufficient_validation result is recorded as
         ``validation.last_rejected_proposal`` with source "capture"; a
-        no_change or program_not_supported result logs at debug. The whole call
+        no_change or program_not_supported result logs at debug; an error result
+        (that device failed in the worker) logs a warning. The whole call
         is isolated: a stage failure logs a warning and never fails or
         fail-marks the learning run (T-09-18).
         """
@@ -2412,6 +2416,9 @@ class LearningSupervisor:
                 "captures_snapshot_at": snapshot_at,
                 "capture_windows": captures.holdout_windows(),
                 "devices": entries,
+                # DET-13 (D-31): the worker re-grids on the run grid only when
+                # the HA side measured it.
+                "grid_measured": not self._learning_interval_assumed(),
             }
             job_path = stage_dir / "capture_refit_job.json"
 
@@ -2432,53 +2439,301 @@ class LearningSupervisor:
             result = await self.hass.async_add_executor_job(_read_capture_result)
             now = dt_util.utcnow().isoformat()
             for entry in result.get("devices", []):
-                dev_uuid = str(entry.get("device_uuid") or "")
-                if not dev_uuid:
-                    continue
-                reason = entry.get("reason")
-                if (
-                    reason == "gated"
-                    and entry.get("passed") is True
-                    and isinstance(entry.get("artefact"), Mapping)
-                ):
-                    # T-09-16: the artefact crosses the process boundary back only
-                    # through SignatureArtefact.from_dict; the gate verdict is
-                    # re-attached so the device detail reads one key for both origins.
-                    art = SignatureArtefact.from_dict(entry["artefact"]).to_dict()
-                    gate = entry["artefact"].get("proposal_gate")
-                    if isinstance(gate, Mapping):
-                        art["proposal_gate"] = dict(gate)
-                    await devices.async_set_proposal(
-                        dev_uuid,
-                        art,
+                try:
+                    await self._async_apply_capture_entry(
+                        entry,
+                        devices=devices,
                         run_id=run_id,
-                        proposed_at=now,
-                        trained_at=created,
-                        source="capture",
-                        capture_ids=list(entry.get("capture_ids") or []),
-                        captures_snapshot_at=snapshot_at,
+                        created=created,
+                        now=now,
+                        snapshot_at=snapshot_at,
                     )
-                elif reason in ("worse_than_active", "insufficient_validation"):
-                    await devices.async_record_rejected_proposal(
-                        dev_uuid,
-                        {
-                            "run_id": run_id,
-                            "rejected_at": now,
-                            "proposed_S": entry.get("proposed_S"),
-                            "active_S": entry.get("active_S"),
-                            "basis": entry.get("basis"),
-                            "reason": reason,
-                            "source": "capture",
-                        },
-                    )
-                elif reason in ("no_change", "program_not_supported"):
-                    _LOGGER.debug(
-                        "capture_refit for device %s: %s", dev_uuid, reason
+                except Exception:  # noqa: BLE001 - one entry never costs the others
+                    _LOGGER.warning(
+                        "capture_refit entry for device %s skipped",
+                        (entry.get("device_uuid") or "?")
+                        if isinstance(entry, Mapping)
+                        else "?",
+                        exc_info=True,
                     )
         except Exception:  # noqa: BLE001 - a failing refit never fails the run
             _LOGGER.warning(
                 "capture_refit stage failed; the learning run continues",
                 exc_info=True,
+            )
+
+    async def _async_apply_capture_entry(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        devices: Any,
+        run_id: str,
+        created: str,
+        now: str,
+        snapshot_at: str,
+    ) -> None:
+        """Store what one capture_refit result entry says about its device."""
+        dev_uuid = str(entry.get("device_uuid") or "")
+        if not dev_uuid:
+            return
+        reason = entry.get("reason")
+        if (
+            reason == "gated"
+            and entry.get("passed") is True
+            and isinstance(entry.get("artefact"), Mapping)
+        ):
+            # T-09-16: the artefact crosses the process boundary back only
+            # through SignatureArtefact.from_dict; the gate verdict is
+            # re-attached so the device detail reads one key for both origins.
+            art = SignatureArtefact.from_dict(entry["artefact"]).to_dict()
+            gate = entry["artefact"].get("proposal_gate")
+            if isinstance(gate, Mapping):
+                art["proposal_gate"] = dict(gate)
+            await devices.async_set_proposal(
+                dev_uuid,
+                art,
+                run_id=run_id,
+                proposed_at=now,
+                trained_at=created,
+                source="capture",
+                capture_ids=list(entry.get("capture_ids") or []),
+                captures_snapshot_at=snapshot_at,
+            )
+        elif reason in ("worse_than_active", "insufficient_validation"):
+            await devices.async_record_rejected_proposal(
+                dev_uuid,
+                {
+                    "run_id": run_id,
+                    "rejected_at": now,
+                    "proposed_S": entry.get("proposed_S"),
+                    "active_S": entry.get("active_S"),
+                    "basis": entry.get("basis"),
+                    "reason": reason,
+                    "source": "capture",
+                },
+            )
+        elif reason in ("no_change", "program_not_supported"):
+            _LOGGER.debug("capture_refit for device %s: %s", dev_uuid, reason)
+        elif reason == "error":
+            _LOGGER.warning(
+                "capture_refit for device %s failed in the worker: %s",
+                dev_uuid,
+                entry.get("error"),
+            )
+
+    def _range_refit_devices(self) -> list[dict[str, Any]]:
+        """Build the range_refit job devices (DET-07, D-23).
+
+        A confirmed switched device whose active artefact holds at least one
+        legacy phase-gated state (a ``phase_share`` and no ``share_basis``
+        stamp, D-01) and which has no pending proposal: at most one pending
+        proposal per device (D-23), so a device with any pending proposal -
+        including one stored earlier in the same run by
+        ``_route_device_matches`` or ``_async_capture_proposals`` - is skipped.
+
+        Called only inside ``_async_range_refit_proposals``, never at
+        extract-job build time, so this run's routed and capture proposals are
+        already stored and visible. Devices come back in uuid order.
+        """
+        devices_mgr = getattr(self.hub, "devices", None)
+        if devices_mgr is None:
+            return []
+        uuids = sorted(
+            str(entry.get("device_uuid") or "")
+            for entry in devices_mgr.confirmed_entries()
+        )
+        entries: list[dict[str, Any]] = []
+        for dev_uuid in uuids:
+            if not dev_uuid:
+                continue
+            rec = devices_mgr.record(dev_uuid)
+            if not isinstance(rec, Mapping) or rec.get("status") != "confirmed":
+                continue
+            if rec.get("pending_proposal"):
+                continue
+            artefact, _active_v = devices_mgr.active_artefact_and_version(dev_uuid)
+            if not isinstance(artefact, Mapping):
+                continue
+            if artefact.get("kind") != "switched":
+                continue
+            states = artefact.get("states") or []
+            has_legacy_state = any(
+                isinstance(state, Mapping)
+                and state.get("phase_share") is not None
+                and state.get("share_basis") is None
+                for state in states
+            )
+            if not has_legacy_state:
+                continue
+            entries.append(
+                {
+                    "device_uuid": dev_uuid,
+                    "signature_id": str(
+                        rec.get("signature_id") or artefact.get("signature_id") or ""
+                    ),
+                    "current": dict(artefact),
+                }
+            )
+        return entries
+
+    async def _async_range_refit_proposals(
+        self, stage_dir: Path, run_id: str, created: str, validated: bool
+    ) -> None:
+        """Run the range_refit stage for legacy phase-gated devices (DET-07, D-23).
+
+        Called right after ``_async_capture_proposals`` at the shared commit
+        tail, so the device list (built inside this call by
+        ``_range_refit_devices``) already sees every proposal stored earlier in
+        this run. A gated result becomes the device's pending proposal
+        (source "phase_range", trained at the run's ``created``) only after the
+        device record is re-read and found to hold no pending proposal - a
+        proposal stored while the stage ran is never superseded. The artefact
+        crosses the process boundary only through
+        ``SignatureArtefact.from_dict(...).to_dict()`` with its gate verdict
+        re-attached. A worse_than_active or insufficient_validation result is
+        recorded through ``async_record_rejected_proposal`` with source
+        "phase_range"; a no-proposal reason logs at debug. The whole call is
+        isolated: a stage failure logs a warning and never fails the learning
+        run.
+        """
+        devices = getattr(self.hub, "devices", None)
+        if devices is None:
+            return
+        try:
+            entries = self._range_refit_devices()
+            if not entries:
+                return
+
+            def _prepare_range_job() -> Path:
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                job_extract, _cache_key, _window_end_ms = self._build_extract_job_data(
+                    stage_dir
+                )
+                job = {
+                    **job_extract,
+                    "stage_dir": str(stage_dir),
+                    "validated": bool(validated),
+                    "devices": entries,
+                    # DET-13 (D-31): the worker re-grids on the run grid only
+                    # when the HA side measured it.
+                    "grid_measured": not self._learning_interval_assumed(),
+                }
+                job_path = stage_dir / "range_refit_job.json"
+                job_path.write_text(json.dumps(job, indent=2), encoding="utf-8")
+                return job_path
+
+            job_path = await self.hass.async_add_executor_job(_prepare_range_job)
+            res = _require_outputs(
+                "range_refit",
+                await self._async_run_stage("range_refit", job_path),
+            )
+            result_path = str(res["result"])
+
+            def _read_range_result() -> dict[str, Any]:
+                with open(result_path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+
+            result = await self.hass.async_add_executor_job(_read_range_result)
+            now = dt_util.utcnow().isoformat()
+            for entry in result.get("devices", []):
+                try:
+                    await self._async_apply_range_entry(
+                        entry,
+                        devices=devices,
+                        run_id=run_id,
+                        created=created,
+                        now=now,
+                    )
+                except Exception:  # noqa: BLE001 - one entry never costs the others
+                    _LOGGER.warning(
+                        "range_refit entry for device %s skipped",
+                        (entry.get("device_uuid") or "?")
+                        if isinstance(entry, Mapping)
+                        else "?",
+                        exc_info=True,
+                    )
+        except Exception:  # noqa: BLE001 - a failing refit never fails the run
+            _LOGGER.warning(
+                "range_refit stage failed; the learning run continues",
+                exc_info=True,
+            )
+
+    async def _async_apply_range_entry(
+        self,
+        entry: Mapping[str, Any],
+        *,
+        devices: Any,
+        run_id: str,
+        created: str,
+        now: str,
+    ) -> None:
+        """Store what one range_refit result entry says about its device."""
+        dev_uuid = str(entry.get("device_uuid") or "")
+        if not dev_uuid:
+            return
+        reason = entry.get("reason")
+        if (
+            reason == "gated"
+            and entry.get("passed") is True
+            and isinstance(entry.get("artefact"), Mapping)
+        ):
+            # T-26-24: the artefact crosses only through
+            # SignatureArtefact.from_dict; the gate verdict is
+            # re-attached so the device detail reads one key.
+            art = SignatureArtefact.from_dict(entry["artefact"]).to_dict()
+            gate = entry["artefact"].get("proposal_gate")
+            if isinstance(gate, Mapping):
+                art["proposal_gate"] = dict(gate)
+            # T-26-45: re-read the device record right before storing; a
+            # proposal stored earlier in the run or while the stage ran
+            # is never superseded by a phase_range proposal.
+            rec = devices.record(dev_uuid)
+            if not isinstance(rec, Mapping) or rec.get("status") != "confirmed":
+                _LOGGER.debug(
+                    "range_refit for device %s skipped: device_gone", dev_uuid
+                )
+                return
+            if rec.get("pending_proposal"):
+                _LOGGER.debug(
+                    "range_refit for device %s skipped: pending_proposal",
+                    dev_uuid,
+                )
+                return
+            await devices.async_set_proposal(
+                dev_uuid,
+                art,
+                run_id=run_id,
+                proposed_at=now,
+                trained_at=created,
+                source="phase_range",
+            )
+        elif reason in ("worse_than_active", "insufficient_validation"):
+            await devices.async_record_rejected_proposal(
+                dev_uuid,
+                {
+                    "run_id": run_id,
+                    "rejected_at": now,
+                    "proposed_S": entry.get("proposed_S"),
+                    "active_S": entry.get("active_S"),
+                    "basis": entry.get("basis"),
+                    "reason": reason,
+                    "source": "phase_range",
+                },
+            )
+        elif reason in (
+            "no_change",
+            "not_switched",
+            "no_legacy_phase_state",
+            "empty_union",
+            "no_phase_data",
+            "insufficient_data",
+        ):
+            _LOGGER.debug("range_refit for device %s: %s", dev_uuid, reason)
+        elif reason == "error":
+            _LOGGER.warning(
+                "range_refit for device %s failed in the worker: %s",
+                dev_uuid,
+                entry.get("error"),
             )
 
     def candidate_label(self, candidate: dict[str, Any], *, include_overlaps: bool = True) -> str:
@@ -3833,6 +4088,12 @@ class LearningSupervisor:
         await self._async_capture_proposals(
             stage_dir, run_id, created, bool(candidates_record.get("validated"))
         )
+        # Plan 26-14 (DET-07, D-23): corrected phase ranges for legacy
+        # phase-gated devices, after the capture proposals so a device with this
+        # run's pending proposal is skipped.
+        await self._async_range_refit_proposals(
+            stage_dir, run_id, created, bool(candidates_record.get("validated"))
+        )
         # UI-SPEC S30: a learning run that stores a new candidate list clears every
         # merge outcome, so no outcome can point at a candidate of a previous run.
         # The clear runs BEFORE the candidates save so a mid-commit error can never
@@ -4902,6 +5163,9 @@ class LearningSupervisor:
                     "merge_id": str(marker.get("merge_id")),
                     "base_v": int(marker.get("base_v") or 0),
                     "holdout_calendar_days": SHADOW_HOLDOUT_DAYS,
+                    # DET-13 (D-31): the worker re-grids on this job's grid
+                    # only when the HA side measured it.
+                    "grid_measured": not self._learning_interval_assumed(),
                 }
                 job_path = stage_dir / "job_refit.json"
                 job_path.write_text(json.dumps(job_refit, indent=2), encoding="utf-8")

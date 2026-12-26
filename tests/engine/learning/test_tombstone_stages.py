@@ -662,11 +662,12 @@ def _string_literals(func: ast.FunctionDef) -> set[str]:
 
 
 def test_completeness_guard_episode_table_builders() -> None:
-    """Exactly extract, rescore, evidence and refit build an episode table, and each applies the seam."""
+    """Exactly extract, rescore, evidence, refit and range_refit build an episode
+    table, and each applies the seam."""
     funcs = _functions(_worker_tree())
     builders = {name for name, node in funcs.items() if "build_episode_table" in _called_names(node)}
-    assert builders == {"extract", "rescore", "evidence", "refit"}
-    for name in ("extract", "rescore", "evidence", "refit"):
+    assert builders == {"extract", "rescore", "evidence", "refit", "range_refit"}
+    for name in ("extract", "rescore", "evidence", "refit", "range_refit"):
         assert "tombstones" in _referenced_names(funcs[name]), name
 
 

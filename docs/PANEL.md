@@ -425,9 +425,10 @@ a banner that another session changed these settings; **Reload section** is the 
 your typed values stay on screen until you press it. No save can overwrite a value it did not read.
 
 **LLM endpoint.** This card shows the saved endpoint and the last successful test, then the fields **Base
-URL** (ending in `/v1`), **Model** and **API key**, and the button **Save and test**. Saving sends only a
-short, fixed test prompt — no household data — and stores the endpoint only if that test passes. While the
-test runs the button reads **Testing…** and the fields are locked; a failure names its cause on the card
+URL** (the address from your provider's documentation, without `/chat/completions`), **Model** and **API
+key**, and the button **Save and test**. Saving sends only a short, fixed test prompt — no household data
+— and stores the endpoint only if that test passes. While the test runs the button reads **Testing…** and
+the fields are locked; a failure names its cause on the card
 (the endpoint rejected the key, could not be reached, or did not answer with usable structured output),
 and nothing is saved. The **API key is write-only**: the field is empty every time the card is read, the
 card shows only **Key set** or **No key set**, and the key is never sent back to the browser. Tick

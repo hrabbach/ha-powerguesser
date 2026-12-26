@@ -1,6 +1,7 @@
 """Learning worker process orchestrator and stage execution."""
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 import argparse
 import hashlib
@@ -19,7 +20,7 @@ except ImportError:
 
 import numpy as np
 
-from .artefact import SignatureArtefact, detection_differs
+from .artefact import SignatureArtefact, _grid_s, detection_differs
 from .compile import MIN_TRAIN_EPISODES, compile_proposal, fit_state_boxes
 from .digest import (
     build_digest,
@@ -32,12 +33,12 @@ from .episodes import (
     PLUG_GAP_S,
     PLUG_ON_W,
     compute_features,
-    detect_edges,
+    detect_edges_spanned,
     edge_threshold,
     extract_sessions,
     pair_switched,
     plug_sessions,
-    suppress_alignment_artefacts,
+    suppress_alignment_artefacts_spanned,
 )
 from .evidence import build_evidence
 from .identity import match_identities
@@ -68,6 +69,7 @@ from ..validation.constants import (
     SHADOW_HOLDOUT_DAYS,
     SHADOW_MAX_AGE_DAYS,
 )
+from ..validation.drift import SHIPPED_RESIDUAL_RULE
 from ..validation.link import assign_links, jaccard, on_mask
 from ..validation.metrics import baseline, energy_error_pct, mae, nde
 from ..validation.report import assemble_report, assemble_sessions
@@ -87,6 +89,9 @@ STAGES: tuple[str, ...] = (
     # Plan 09-05 (CAP-13, D-09): refit a confirmed device from its captured runs,
     # judged by the same capture-excluded D-17 gate path.
     "capture_refit",
+    # Plan 26-14 (DET-07, D-23): offer a legacy phase-gated confirmed device its
+    # corrected phase ranges, judged by the same capture-free D-17 gate path.
+    "range_refit",
     "validate",
     "validate_sessions",
     "shadow_link",
@@ -195,16 +200,21 @@ def build_episode_table(
     carries the session-only clustering columns peak_w and n_segments (switched
     rows hold zeros); each caller pops them, so the published episodes table is
     unchanged.
+
+    DET-05 (plan 26-05): edge spans from ``detect_edges_spanned`` pass through
+    the alignment suppression (same keep mask) into ``pair_switched``, so the
+    ``rise_span`` column lets ``compute_features`` read each switched row over
+    its own whole step.
     """
     step_s = step_ms / 1000.0
 
     finite_d = np.diff(r[np.isfinite(r)])
     threshold = edge_threshold(finite_d)
-    idx, delta = detect_edges(r, threshold)
-    idx, delta = suppress_alignment_artefacts(
-        idx, delta, enabled_event_types=enabled_event_types
+    idx, delta, span = detect_edges_spanned(r, threshold)
+    idx, delta, span = suppress_alignment_artefacts_spanned(
+        idx, delta, span, enabled_event_types=enabled_event_types
     )
-    switched_table = pair_switched(r, idx, delta, step_s)
+    switched_table = pair_switched(r, idx, delta, step_s, spans=span)
 
     sess_table, sess_rle = extract_sessions(
         r, step_s, threshold, enabled_event_types=enabled_event_types
@@ -218,6 +228,8 @@ def build_episode_table(
         "dur_s": list(switched_table["dur_s"]) + list(sess_table["dur_s"]),
         "plateau_w": list(switched_table["plateau_w"]) + list(sess_table["plateau_w"]),
         "energy_wh": list(switched_table["energy_wh"]) + list(sess_table["energy_wh"]),
+        # DET-05: the rise edge's span (1 or 2); session rows are always span 1.
+        "rise_span": list(switched_table["rise_span"]) + list(sess_table["rise_span"]),
         "kind": list(switched_table["kind"]) + list(sess_table["kind"]),
         # Session-only clustering features (extract pops these two columns
         # right after the call; switched rows carry zeros)
@@ -230,7 +242,7 @@ def build_episode_table(
     all_rle: list[list[list[int]]] = [[] for _ in range(n_switched)] + sess_rle
 
     table = {
-        k: np.array(v, dtype=np.int64 if k in ("start_i", "end_i") else (np.int32 if k == "kind" else np.float64))
+        k: np.array(v, dtype=np.int64 if k in ("start_i", "end_i", "rise_span") else (np.int32 if k == "kind" else np.float64))
         for k, v in combined.items()
     }
 
@@ -1035,6 +1047,21 @@ def compile_score(job: Mapping) -> dict:
                 for a in capture_anchors_raw
                 if a.get("signature_id")
             ]
+    # DET-13 (D-31, D-40): the regrid priors are only the confirmed devices'
+    # frozen active artefacts whose stored grid differs from this run's grid.
+    # "actives" is devices.gate_actives() (confirmed devices keyed by their own
+    # signature id), so alias ids, retired devices, decision-reconstructed
+    # priors and dismissed or unconfirmed candidates can never enter; the
+    # shadow pass and preview runs pass no actives and never regrid. The read
+    # moves above the match call (it was after it) and the D-17 gate below
+    # reuses the same map.
+    actives = job.get("actives") or {}
+    run_grid = _grid_s({"extraction": extraction})
+    regrid_priors = sorted(
+        sig
+        for sig, active_art in actives.items()
+        if isinstance(active_art, Mapping) and _grid_s(active_art) != run_grid
+    )
     matched_dicts = match_identities(
         updated_artefacts,
         prior,
@@ -1048,6 +1075,7 @@ def compile_score(job: Mapping) -> dict:
         owned=job.get("owned", []),
         anchors=anchors,
         capture_prior_ids=job.get("capture_prior_ids") or (),
+        regrid_priors=regrid_priors,
     )
 
     # Phase 8 D-01: stamp every learned candidate with its structural fingerprint,
@@ -1068,7 +1096,6 @@ def compile_score(job: Mapping) -> dict:
     # artefact without a usable active artefact stays ungated: learning.py
     # records it as not_gated and offers nothing (a device confirmed while
     # the run was in flight).
-    actives = job.get("actives") or {}
     if actives:
         val_residual = float(meta["block_residual_wh"]["val"])
         for matched in matched_dicts:
@@ -1681,6 +1708,13 @@ def _fit_only_table(
     dow). Every other column stays the original array, which the fit never indexes
     past its length.
 
+    Phase shares are routed by the capture's own basis (D-27): a capture whose
+    features carry ``share_basis: "whole"`` fills the whole-step columns
+    (``l*_share``) and leaves the ``_first`` columns NaN; an older capture
+    (first-difference reading) fills the ``_first`` columns only and leaves the
+    whole-step columns NaN, so a fit never mixes the two readings and old
+    captures never count towards ``MIN_PHASE_RUNS``.
+
     A capture whose required numeric fit feature (rise/fall/dur/plateau) is missing
     or non-finite is DROPPED, never appended as NaN. A NaN rise would be assigned by
     ``_refit_from_rows`` to the nearest-rise state (every containment test is False
@@ -1714,8 +1748,43 @@ def _fit_only_table(
         )
         return np.concatenate([base, np.asarray(values, dtype=np.float64)])
 
-    for key in ("rise_w", "fall_w", "dur_s", "plateau_w", "l1_share", "l2_share", "l3_share"):
+    for key in ("rise_w", "fall_w", "dur_s", "plateau_w"):
         table[key] = _float_column(key)
+
+    def _is_whole_step(row: Mapping) -> bool:
+        features = row.get("features")
+        basis = features.get("share_basis") if isinstance(features, Mapping) else None
+        return basis == "whole"
+
+    def _share_columns(whole_key: str, first_key: str) -> None:
+        whole_values: list[float] = []
+        first_values: list[float] = []
+        for row in usable:
+            value = _finite_feature(row, whole_key)
+            value = float("nan") if value is None else value
+            if _is_whole_step(row):
+                whole_values.append(value)
+                first_values.append(float("nan"))
+            else:
+                whole_values.append(float("nan"))
+                first_values.append(value)
+        base_whole = np.asarray(
+            episodes.get(whole_key, np.full(n_base, np.nan, dtype=np.float64)),
+            dtype=np.float64,
+        )
+        base_first = np.asarray(
+            episodes.get(first_key, np.full(n_base, np.nan, dtype=np.float64)),
+            dtype=np.float64,
+        )
+        table[whole_key] = np.concatenate(
+            [base_whole, np.asarray(whole_values, dtype=np.float64)]
+        )
+        table[first_key] = np.concatenate(
+            [base_first, np.asarray(first_values, dtype=np.float64)]
+        )
+
+    for phase in ("l1", "l2", "l3"):
+        _share_columns(f"{phase}_share", f"{phase}_share_first")
 
     for key in ("hour", "dow"):
         values_int: list[int] = []
@@ -1738,6 +1807,35 @@ def _fit_only_table(
     return table
 
 
+def _assign_union_rows(
+    states: Sequence[object],
+    table: Mapping[str, np.ndarray],
+    union_idx: Sequence[int],
+) -> list[list[int]]:
+    """Assign each union episode to its state: rise-box containment, else nearest p50.
+
+    Shared by ``_refit_from_rows`` and ``refit_device_ranges`` so the count of
+    re-fitted states can never disagree with what the fit actually did.
+    """
+    per_state: list[list[int]] = [[] for _ in states]
+    if not states:
+        return per_state
+    for idx in union_idx:
+        rise = float(table["rise_w"][idx])
+        containing = [
+            si for si, st in enumerate(states) if st.rise_w.lo <= rise <= st.rise_w.hi
+        ]
+        if containing:
+            si = containing[0]
+        else:
+            si = min(
+                range(len(states)),
+                key=lambda s: abs(float(states[s].rise_w.p50) - rise),
+            )
+        per_state[si].append(int(idx))
+    return per_state
+
+
 def _refit_from_rows(
     current: SignatureArtefact,
     table: Mapping[str, np.ndarray],
@@ -1745,6 +1843,7 @@ def _refit_from_rows(
     threshold_w: float,
     *,
     provenance: Mapping[str, object],
+    grid_s: int | None = None,
 ) -> SignatureArtefact:
     """Fit a device's states from a union of episode rows (shared, Plan 04-12/09-05).
 
@@ -1753,23 +1852,20 @@ def _refit_from_rows(
     fewer than MIN_TRAIN_EPISODES union episodes keeps its current boxes, so a
     retrain never drops a state. The time prior comes from the union rows with
     compile's Laplace+1 formula. The returned artefact keeps the current
-    signature_id, kind, label, category, extraction, session and constraints, with
-    the given provenance and empty scores (``_refit_scores`` fills them).
+    signature_id, kind, label, category, session and constraints, with the given
+    provenance and empty scores (``_refit_scores`` fills them).
+
+    DET-13 (D-31): ``grid_s`` names the table's measured grid. When it differs
+    from the stored grid the extraction is re-stamped with ``grid_s`` only when
+    every state was fitted from at least MIN_TRAIN_EPISODES union rows; a state
+    that kept its old boxes makes the stored extraction stay as it is and adds
+    ``regrid: "kept_old_grid"`` and ``regrid_reason: "state_without_rows"`` to
+    the provenance, so a visible grid_mismatch never becomes a silent
+    never-detecting device. ``edge_threshold_w`` and every other extraction key
+    stay as stored (research A16). ``grid_s`` None or equal to the stored grid
+    is exactly the old behaviour.
     """
-    per_state: list[list[int]] = [[] for _ in current.states]
-    for idx in union_idx:
-        rise = float(table["rise_w"][idx])
-        containing = [
-            si for si, st in enumerate(current.states) if st.rise_w.lo <= rise <= st.rise_w.hi
-        ]
-        if containing:
-            si = containing[0]
-        else:
-            si = min(
-                range(len(current.states)),
-                key=lambda s: abs(float(current.states[s].rise_w.p50) - rise),
-            )
-        per_state[si].append(int(idx))
+    per_state = _assign_union_rows(current.states, table, union_idx)
 
     new_states: list[object] = []
     for si, st in enumerate(current.states):
@@ -1786,6 +1882,17 @@ def _refit_from_rows(
         else:
             # Too few union episodes: keep the current boxes (never drop a state).
             new_states.append(st)
+    all_refitted = all(
+        len(per_state[si]) >= MIN_TRAIN_EPISODES for si in range(len(current.states))
+    )
+    extraction: Mapping[str, object] = current.extraction
+    out_provenance: dict[str, object] = dict(provenance)
+    if grid_s is not None and int(grid_s) != _grid_s({"extraction": current.extraction}):
+        if all_refitted:
+            extraction = {**current.extraction, "grid_s": int(grid_s)}
+        else:
+            out_provenance["regrid"] = "kept_old_grid"
+            out_provenance["regrid_reason"] = "state_without_rows"
 
     union_arr = np.array(list(union_idx), dtype=np.int64)
     n_union = len(union_idx)
@@ -1807,14 +1914,115 @@ def _refit_from_rows(
         kind=current.kind,
         label=current.label,
         category=current.category,
-        extraction=current.extraction,
+        extraction=extraction,
         states=tuple(new_states),
         session=current.session,
         time_prior=time_prior,
         constraints=current.constraints,
-        provenance=dict(provenance),
+        provenance=out_provenance,
         scores={},
     )
+
+
+def refit_device_ranges(
+    current: SignatureArtefact | Mapping[str, object] | None,
+    table: Mapping[str, np.ndarray],
+    threshold_w: float,
+    *,
+    provenance: Mapping[str, object],
+    grid_s: int | None = None,
+) -> tuple[SignatureArtefact | None, dict[str, object]]:
+    """Re-fit one switched device's ranges from a union of episode rows (D-24).
+
+    Shared by the replay's re-learned row and the corrected-range stage (plan
+    26-14), so the two can never select different rows or fit differently.
+
+    The union is chosen with ``score.replay`` on block 0 of ``table``, using a
+    selection copy of ``current`` in which every state without a ``share_basis``
+    stamp has its ``phase_share`` removed: a union chosen by a legacy range would
+    reject the corrected rows those shares were fitted on (26-RESEARCH Code Path
+    9). ``current`` is never mutated - the deep copy is the only thing changed.
+    Each state is then re-fitted through ``_refit_from_rows``; ``record`` carries
+    ``n_union``, ``states_refitted``, ``phase_check_dropped`` (names of states
+    that had a phase range and lost it) and, when no artefact is produced, the
+    ``reason`` (``not_switched`` for a program or missing artefact,
+    ``empty_union`` when no row is claimed).
+
+    No gate runs here: the gate stays with the caller, and ``table`` is taken as
+    given, so dismissed runs are the caller's business too. The corrected-range
+    stage (plan 26-14) demotes dismissed rows before the union exactly as
+    ``refit`` does and gates the result; the replay's re-learned row (D-24)
+    demotes nothing and applies no gate.
+
+    DET-13 (D-31): ``grid_s`` is the table's measured grid, forwarded to
+    ``_refit_from_rows``; None (the grid was assumed, or no grid is known) keeps
+    the stored extraction. The returned record carries the ``regrid`` and
+    ``regrid_reason`` provenance keys unchanged when ``_refit_from_rows`` set
+    them.
+    """
+    record: dict[str, object] = {
+        "reason": None,
+        "n_union": 0,
+        "states_refitted": 0,
+        "phase_check_dropped": [],
+    }
+    if isinstance(current, Mapping):
+        try:
+            current = SignatureArtefact.from_dict(current)
+        except (KeyError, TypeError, ValueError):
+            return None, {**record, "reason": "not_switched"}
+    if current is None or getattr(current, "kind", None) != "switched":
+        return None, {**record, "reason": "not_switched"}
+
+    # Selection copy: states with no share_basis stamp read their phase range
+    # the legacy way, which would reject whole-step shares in the union.
+    selection_states = tuple(
+        st
+        if getattr(st, "share_basis", None) is not None
+        else replace(st, phase_share=None)
+        for st in current.states
+    )
+    selection = replace(current, states=selection_states)
+    work_table: Mapping[str, np.ndarray] = table
+    if "block" not in work_table:
+        work_table = {
+            **table,
+            "block": np.zeros(len(table.get("start_i", [])), dtype=np.int32),
+        }
+    claims = replay([selection], work_table, block=0).claims.get(
+        selection.signature_id, set()
+    )
+    union_idx = sorted(
+        int(i)
+        for i in claims
+        if int(work_table["kind"][int(i)]) == 0
+    )
+    record["n_union"] = len(union_idx)
+    if not union_idx or not current.states:
+        return None, {**record, "reason": "empty_union"}
+
+    per_state = _assign_union_rows(current.states, table, union_idx)
+    if grid_s is not None:
+        new_art = _refit_from_rows(
+            current, table, union_idx, threshold_w, provenance=provenance, grid_s=grid_s
+        )
+    else:
+        new_art = _refit_from_rows(
+            current, table, union_idx, threshold_w, provenance=provenance
+        )
+    if "regrid" in new_art.provenance:
+        record["regrid"] = new_art.provenance["regrid"]
+    if "regrid_reason" in new_art.provenance:
+        record["regrid_reason"] = new_art.provenance["regrid_reason"]
+    record["states_refitted"] = sum(
+        1 for indices in per_state if len(indices) >= MIN_TRAIN_EPISODES
+    )
+    record["phase_check_dropped"] = [
+        st.name
+        for si, st in enumerate(current.states)
+        if st.phase_share is not None and new_art.states[si].phase_share is None
+    ]
+    return new_art, record
 
 
 def _refit_scores(
@@ -2155,13 +2363,26 @@ def refit(job: Mapping) -> dict:
 
     # Fit the states from the union (shared with the capture_refit stage), then
     # score the refitted artefact like compile_score does.
-    new_art = _refit_from_rows(
-        current,
-        table,
-        union_idx,
-        threshold_w,
-        provenance={"source": "union", "aliases": [a.signature_id for a in extra]},
-    )
+    # DET-13 (D-31): re-grid only when the HA side says the job grid was
+    # measured; an assumed grid (or an absent flag) keeps the stored stamp.
+    regrid_to = int(job["grid_s"]) if job.get("grid_measured") is True else None
+    if regrid_to is not None:
+        new_art = _refit_from_rows(
+            current,
+            table,
+            union_idx,
+            threshold_w,
+            provenance={"source": "union", "aliases": [a.signature_id for a in extra]},
+            grid_s=regrid_to,
+        )
+    else:
+        new_art = _refit_from_rows(
+            current,
+            table,
+            union_idx,
+            threshold_w,
+            provenance={"source": "union", "aliases": [a.signature_id for a in extra]},
+        )
     conflicts_cnt = len(union_res.conflicts_with.get(current.signature_id, set()))
     new_art, _new_val = _refit_scores(
         new_art,
@@ -2341,6 +2562,10 @@ def capture_refit(job: Mapping) -> dict:
     capture's anchored rows (set semantics, so a captured run already claimed is
     not counted twice). An unmapped capture contributes its stored features row to
     the fit table only, never to a replay, and is counted in ``n_unmapped``.
+
+    A device that raises yields an entry with reason ``error`` and the exception's
+    type name, and the other devices are still processed; loading the run's tables
+    is outside that isolation, so a failure there fails the stage.
     """
     stage_dir = Path(job.get("stage_dir", "."))
     validated = bool(job.get("validated", False))
@@ -2380,8 +2605,18 @@ def capture_refit(job: Mapping) -> dict:
                     k: np.asarray(residual_data[k], dtype=np.float64) for k in phase_keys
                 }
 
-    entries: list[dict[str, object]] = []
-    for device in devices:
+    # DET-13 (D-31): the grid the capture_refit table was built on. Only a job
+    # whose grid the HA side measured may re-grid a device.
+    meta_grid = meta.get("grid_s")
+    if meta_grid is not None:
+        refit_grid = int(meta_grid)
+    elif step_ms:
+        refit_grid = int(round(step_ms / 1000))
+    else:
+        refit_grid = 30
+
+    def _device_entry(device: Mapping) -> dict[str, object]:
+        """One device's result entry."""
         device_uuid = str(device.get("device_uuid", ""))
         signature_id = str(device.get("signature_id", ""))
         current = SignatureArtefact.from_dict(device["current"])
@@ -2404,8 +2639,7 @@ def capture_refit(job: Mapping) -> dict:
         if current.kind == "program":
             # A single rise/fall pair never matches a stage template (RESEARCH Pitfall 1).
             entry["reason"] = "program_not_supported"
-            entries.append(entry)
-            continue
+            return entry
 
         # Union: the kind-0 train rows the current artefact claims, plus each
         # capture's anchored rows (set semantics: no double count).
@@ -2452,24 +2686,41 @@ def capture_refit(job: Mapping) -> dict:
             n_appended = len(fit_table["rise_w"]) - base
             union_rows |= {base + i for i in range(n_appended)}
 
-        proposed = _refit_from_rows(
-            current,
-            fit_table,
-            sorted(union_rows),
-            threshold_w,
-            provenance={
-                "source": "capture",
-                "capture_ids": capture_ids,
-                "captures_snapshot_at": captures_snapshot_at,
-            },
+        # DET-13 (D-31, research A17/E7): unmapped capture features carry their
+        # capture-time grid, so re-grid only with none of them in the fit.
+        regrid_to = (
+            refit_grid
+            if job.get("grid_measured") is True and not feature_rows
+            else None
         )
+        capture_provenance = {
+            "source": "capture",
+            "capture_ids": capture_ids,
+            "captures_snapshot_at": captures_snapshot_at,
+        }
+        if regrid_to is not None:
+            proposed = _refit_from_rows(
+                current,
+                fit_table,
+                sorted(union_rows),
+                threshold_w,
+                provenance=capture_provenance,
+                grid_s=regrid_to,
+            )
+        else:
+            proposed = _refit_from_rows(
+                current,
+                fit_table,
+                sorted(union_rows),
+                threshold_w,
+                provenance=capture_provenance,
+            )
 
         if not detection_differs(current.to_dict(), proposed.to_dict()):
             # A handful of added rows only moves the percentile boxes when a
             # capture lies in a tail, so many capture refits end here (RESEARCH A6).
             entry["reason"] = "no_change"
-            entries.append(entry)
-            continue
+            return entry
 
         gate = _gate_excluding_captures(
             proposed,
@@ -2483,8 +2734,7 @@ def capture_refit(job: Mapping) -> dict:
         if gate.get("reason") == "insufficient_validation":
             entry["reason"] = "insufficient_validation"
             entry["passed"] = False
-            entries.append(entry)
-            continue
+            return entry
 
         scored, _proposed_val = _refit_scores(
             proposed,
@@ -2510,9 +2760,351 @@ def capture_refit(job: Mapping) -> dict:
         entry["basis"] = gate["basis"]
         entry["artefact"] = artefact
         entry["reason"] = "gated" if gate["passed"] else "worse_than_active"
+        return entry
+
+    entries: list[dict[str, object]] = []
+    for device in devices:
+        try:
+            entry = _device_entry(device)
+        except Exception as err:  # noqa: BLE001 - one device never costs the others
+            # The type name only: a message could carry household values.
+            entry = {
+                "device_uuid": str(device.get("device_uuid", "")),
+                "signature_id": str(device.get("signature_id", "")),
+                "reason": "error",
+                "error": type(err).__name__,
+                "passed": False,
+                "proposed_S": None,
+                "active_S": None,
+                "basis": None,
+                "artefact": None,
+                "capture_ids": [],
+                "n_unmapped": 0,
+            }
         entries.append(entry)
 
     result_path = stage_dir / "capture_refit.json"
+    _write_atomic(result_path, canonical_json({"devices": entries}))
+    return {
+        "stage_dir": str(stage_dir),
+        "result": str(result_path),
+        "n_devices": len(entries),
+    }
+
+
+def _table_has_phase_shares(table: Mapping[str, np.ndarray]) -> bool:
+    """True when the table holds at least one finite whole-step phase share."""
+    for column in ("l1_share", "l2_share", "l3_share"):
+        values = table.get(column)
+        if values is not None and bool(np.any(np.isfinite(np.asarray(values, dtype=np.float64)))):
+            return True
+    return False
+
+
+def range_refit_device(
+    current: SignatureArtefact | Mapping[str, object] | None,
+    table: Mapping[str, np.ndarray],
+    threshold_w: float,
+    *,
+    device_uuid: str = "",
+    block_residual_wh: Mapping[str, float],
+    validated: bool = False,
+    residual: np.ndarray | None = None,
+    phases: Mapping[str, np.ndarray] | None = None,
+    day_bounds_ms: Sequence[int] = (),
+    start_ms: int | None = None,
+    step_ms: int | None = None,
+    suppress_alignment: bool = False,
+    val_days: Sequence[int] = (),
+    grid_s: int | None = None,
+) -> dict[str, object]:
+    """Re-fit one legacy phase-gated switched device into a gated proposal entry (DET-07).
+
+    Shared by the ``range_refit`` stage for the devices the HA side offers
+    (D-23) and by the unit tests. The re-fit itself is the shared
+    ``refit_device_ranges`` (plan 26-02: union selected with the legacy phase
+    check off, states fitted whole-step and stamped ``share_basis="whole"``, or
+    ``phase_share=None`` below MIN_PHASE_RUNS with the state named in
+    ``phase_check_dropped``, D-22). This wrapper adds what the stage owns:
+
+    * the provenance ``{"source": "phase_range", "phase_check_dropped": [...]}``;
+    * the capture-free D-17 gate ``_gate_excluding_captures`` on the same table,
+      where ``score.replay`` scores each artefact on its own basis (plan 26-05:
+      a legacy active state reads the first-difference / either columns, a
+      stamped proposed state the whole-step columns);
+    * the compiled scores (``_refit_scores``) and the ``proposal_gate`` stamp on
+      the artefact dict, exactly as ``capture_refit`` does.
+
+    A device with no legacy phase-gated state (every state already stamped or
+    with no ``phase_share``), a program device, a table without finite phase
+    shares, and an empty union each return no proposal and a reason. The device
+    itself is never changed here: the result is a proposal the HA side stores
+    through ``devices.async_set_proposal(source="phase_range")``.
+
+    DET-13 (D-31): ``grid_s`` is the table's measured grid; it is forwarded to
+    the shared ``refit_device_ranges`` (None keeps the stored extraction).
+    """
+    entry: dict[str, object] = {
+        "device_uuid": str(device_uuid),
+        "signature_id": "",
+        "reason": None,
+        "passed": None,
+        "proposed_S": None,
+        "active_S": None,
+        "basis": None,
+        "artefact": None,
+        "n_union": 0,
+        "states_refitted": 0,
+        "phase_check_dropped": [],
+    }
+    current_art: SignatureArtefact | None
+    if isinstance(current, SignatureArtefact):
+        current_art = current
+    elif isinstance(current, Mapping):
+        entry["signature_id"] = str(current.get("signature_id") or "")
+        try:
+            current_art = SignatureArtefact.from_dict(current)
+        except (KeyError, TypeError, ValueError):
+            current_art = None
+    else:
+        current_art = None
+    if current_art is None or current_art.kind != "switched":
+        entry["reason"] = "not_switched"
+        return entry
+    entry["signature_id"] = str(entry["signature_id"] or current_art.signature_id)
+
+    if not any(
+        st.phase_share is not None and st.share_basis is None
+        for st in current_art.states
+    ):
+        entry["reason"] = "no_legacy_phase_state"
+        return entry
+    if not _table_has_phase_shares(table):
+        entry["reason"] = "no_phase_data"
+        return entry
+
+    proposed, record = refit_device_ranges(
+        current_art,
+        table,
+        threshold_w,
+        provenance={"source": "phase_range", "phase_check_dropped": []},
+        grid_s=grid_s,
+    )
+    entry["n_union"] = int(record.get("n_union", 0))
+    entry["states_refitted"] = int(record.get("states_refitted", 0))
+    dropped = [str(name) for name in (record.get("phase_check_dropped") or [])]
+    entry["phase_check_dropped"] = dropped
+    if proposed is None:
+        entry["reason"] = str(record.get("reason") or "empty_union")
+        return entry
+    proposed = replace(
+        proposed,
+        provenance={
+            **dict(proposed.provenance),
+            "source": "phase_range",
+            "phase_check_dropped": list(dropped),
+        },
+    )
+
+    if not detection_differs(current_art.to_dict(), proposed.to_dict()):
+        entry["reason"] = "no_change"
+        return entry
+
+    block_res = {
+        "train": float(block_residual_wh.get("train", 0.0)),
+        "val": float(block_residual_wh.get("val", 0.0)),
+    }
+    gate = _gate_excluding_captures(
+        proposed,
+        current_art,
+        table,
+        block_res["val"],
+        capture_windows=(),
+        start_ms=start_ms,
+        step_ms=step_ms,
+    )
+    if gate.get("reason") == "insufficient_validation":
+        entry["reason"] = "insufficient_validation"
+        entry["passed"] = False
+        return entry
+
+    scored, _proposed_val = _refit_scores(
+        proposed,
+        table,
+        block_res,
+        validated,
+        residual=residual,
+        phases=phases,
+        day_bounds_ms=day_bounds_ms,
+        start_ms=start_ms,
+        step_ms=step_ms,
+        suppress_alignment=suppress_alignment,
+        val_days=val_days,
+        conflicts=0,
+    )
+    artefact = scored.to_dict()
+    artefact["proposal_gate"] = dict(gate)
+    entry["passed"] = bool(gate["passed"])
+    entry["proposed_S"] = gate["proposed_S"]
+    entry["active_S"] = gate["active_S"]
+    entry["basis"] = gate["basis"]
+    entry["artefact"] = artefact
+    entry["reason"] = "gated" if gate["passed"] else "worse_than_active"
+    return entry
+
+
+def range_refit(job: Mapping) -> dict:
+    """Execute the range_refit stage: offer legacy phase-gated devices corrected ranges (DET-07, D-23).
+
+    Builds the episode table once with the shared builder over the job's buffer
+    (the same days split as ``refit``: ``split_days``/``block_of`` over the
+    valid days with the job's ``holdout_calendar_days``, dismissed rows demoted
+    with ``tombstones.apply_tombstones``), then runs ``range_refit_device`` per
+    job device in uuid order. The residual is ``load_residual``'s default plug
+    rule - the shipped rule plan 26-09 pinned - so corrected ranges are learned
+    on the final residual (D-14). No device is changed here: each gated result
+    is a proposal the HA side stores.
+
+    The stage never raises on a normal data shortfall: a split that cannot be
+    formed yields one ``insufficient_data`` entry per device and the learning
+    run still succeeds (DET-07 empty edge). The capture-free gate scores on
+    block 1 exactly as ``compile_score``'s capture-free gate does (no capture
+    windows -> no ``insufficient_validation`` short-circuit).
+    """
+    stage_dir = Path(job.get("stage_dir", "."))
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    devices_in = sorted(
+        (dev for dev in (job.get("devices") or []) if isinstance(dev, Mapping)),
+        key=lambda dev: str(dev.get("device_uuid", "")),
+    )
+    result_path = stage_dir / "range_refit.json"
+
+    if not devices_in:
+        _write_atomic(result_path, canonical_json({"devices": []}))
+        return {
+            "stage_dir": str(stage_dir),
+            "result": str(result_path),
+            "n_devices": 0,
+        }
+
+    grid_s = int(job.get("grid_s", 30))
+    day_bounds_ms = job["day_bounds_ms"]
+    first_weekday = int(job.get("first_weekday", 0))
+    holdout_calendar_days = int(job.get("holdout_calendar_days", 0))
+    train_fraction = float(job.get("train_fraction", 0.7))
+    enabled_event_types = job.get(
+        "enabled_event_types", ["step", "cycle_shape", "continuous"]
+    )
+    validated = bool(job.get("validated", False))
+    job_tombstones = job.get("tombstones") or ()
+    start_ms = int(day_bounds_ms[0])
+    end_ms = int(day_bounds_ms[-1])
+    step_ms = grid_s * 1000
+
+    series, _window_by_key = _load_job_residual(job)
+    r = series.residual
+
+    total_days = len(day_bounds_ms) - 1
+    holdout_from_day = calendar_holdout_start(total_days, holdout_calendar_days)
+    valid_days = data_days(r, start_ms, step_ms, day_bounds_ms)
+    n_dropped = total_days - len(valid_days)
+    split = None
+    try:
+        split = split_days(
+            valid_days,
+            train_fraction=train_fraction,
+            holdout_from_day=holdout_from_day,
+            n_dropped=n_dropped,
+        )
+    except ValueError:
+        split = None
+
+    table: dict[str, np.ndarray] | None = None
+    threshold_w = 0.0
+    block_residual: dict[str, float] | None = None
+    if split is not None:
+        table, _all_rle, threshold_w = build_episode_table(
+            r,
+            series.phases,
+            start_ms,
+            step_ms,
+            day_bounds_ms,
+            first_weekday,
+            enabled_event_types,
+        )
+        table.pop("peak_w", None)
+        table.pop("n_segments", None)
+        table["block"] = block_of(
+            start_ms + table["start_i"] * step_ms, day_bounds_ms, split
+        )
+        # Plan 13-05 (D-04/D-05): a dismissed run never enters the union; the
+        # validation block is untouched, so the gate verdict is unchanged.
+        tombstones.apply_tombstones(
+            table, start_ms=start_ms, step_ms=step_ms, tombstones=job_tombstones
+        )
+        block_residual = {
+            "train": residual_energy_wh(r, start_ms, step_ms, day_bounds_ms, split.train),
+            "val": residual_energy_wh(r, start_ms, step_ms, day_bounds_ms, split.val),
+        }
+
+    entries: list[dict[str, object]] = []
+    if split is None or table is None or block_residual is None:
+        for dev in devices_in:
+            entries.append(
+                {
+                    "device_uuid": str(dev.get("device_uuid", "")),
+                    "signature_id": str(dev.get("signature_id", "")),
+                    "reason": "insufficient_data",
+                    "passed": False,
+                    "proposed_S": None,
+                    "active_S": None,
+                    "basis": None,
+                    "artefact": None,
+                    "n_union": 0,
+                    "states_refitted": 0,
+                    "phase_check_dropped": [],
+                }
+            )
+    else:
+        regrid_to = grid_s if job.get("grid_measured") is True else None
+        for dev in devices_in:
+            try:
+                entry = range_refit_device(
+                    dev.get("current"),
+                    table,
+                    threshold_w,
+                    device_uuid=str(dev.get("device_uuid", "")),
+                    block_residual_wh=block_residual,
+                    validated=validated,
+                    residual=r,
+                    phases=series.phases or None,
+                    day_bounds_ms=day_bounds_ms,
+                    start_ms=start_ms,
+                    step_ms=step_ms,
+                    suppress_alignment="short_event" not in enabled_event_types,
+                    val_days=split.val,
+                    grid_s=regrid_to,
+                )
+            except Exception as err:  # noqa: BLE001 - one device never costs the others
+                # The type name only: a message could carry household values.
+                entry = {
+                    "device_uuid": str(dev.get("device_uuid", "")),
+                    "signature_id": str(dev.get("signature_id", "")),
+                    "reason": "error",
+                    "error": type(err).__name__,
+                    "passed": False,
+                    "proposed_S": None,
+                    "active_S": None,
+                    "basis": None,
+                    "artefact": None,
+                    "n_union": 0,
+                    "states_refitted": 0,
+                    "phase_check_dropped": [],
+                }
+            if not entry.get("signature_id"):
+                entry["signature_id"] = str(dev.get("signature_id", ""))
+            entries.append(entry)
+
     _write_atomic(result_path, canonical_json({"devices": entries}))
     return {
         "stage_dir": str(stage_dir),
@@ -2725,6 +3317,10 @@ def validate(job: Mapping) -> dict:
     enabled_event_types = job.get("enabled_event_types", ["step", "cycle_shape", "continuous"])
     phase_channels = job.get("phase_channels", {})
     shadow = job.get("shadow") or {}
+    # D-07 (plan 26-10): the replay tool passes the old and the shipped learning
+    # rule to compare holdout figures; the HA side never sets this key, so it
+    # stays on the shipped rule.
+    plug_rule = str(job.get("plug_rule") or SHIPPED_RESIDUAL_RULE)
 
     # D-27: the report says what it measured — the shadow set's age at
     # validation time (the HA side supplies the clock as validation_time_ms so
@@ -2791,6 +3387,7 @@ def validate(job: Mapping) -> dict:
         step_ms,
         channels,
         phase_channels,
+        plug_rule=plug_rule,
     )
     r = series.gross
     valid = data_days(r, start_ms, step_ms, day_bounds_ms)
@@ -3652,6 +4249,8 @@ def run_stage(stage: str, job: Mapping) -> dict:
         return refit(job)
     if stage == "capture_refit":
         return capture_refit(job)
+    if stage == "range_refit":
+        return range_refit(job)
     if stage == "validate":
         return validate(job)
     if stage == "validate_sessions":
@@ -3748,6 +4347,12 @@ def stage_outputs(stage: str, result: Mapping) -> dict:
             "passed": bool(result["passed"]),
         }
     if stage == "capture_refit":
+        return {
+            "stage_dir": str(stage_dir),
+            "result": str(result["result"]),
+            "n_devices": int(result.get("n_devices", 0)),
+        }
+    if stage == "range_refit":
         return {
             "stage_dir": str(stage_dir),
             "result": str(result["result"]),

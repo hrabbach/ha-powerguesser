@@ -27,6 +27,7 @@ from tests.conftest import (
     async_flush_buffer,
     async_read_buffer,
     async_set_power,
+    async_settle,
     async_setup_via_flow,
 )
 
@@ -65,7 +66,7 @@ async def test_live_samples_buffered_and_gross_on_read_matches_sensor(
 
     # Set washer to 250 W (metered device)
     async_set_power(hass, "sensor.washer_power", 250)
-    await hass.async_block_till_done()
+    await async_settle(hass)
 
     # Settle reached: 800 + 1200 - 300 = 1700 W
     gross_sensor = hass.states.get("sensor.powerguesser_gross_power")
@@ -549,7 +550,10 @@ async def test_gap_rereporting_solar_silent_at_zero_watts_writes_no_stale_row(
     [
         pytest.param(0.0, False, id="0W"),
         pytest.param(-0.5, False, id="minus-0.5W"),
-        pytest.param(0.6, True, id="0.6W"),
+        pytest.param(0.6, False, id="0.6W"),
+        pytest.param(2.0, False, id="2W"),
+        pytest.param(5.0, False, id="5W"),
+        pytest.param(5.1, True, id="5.1W"),
         pytest.param(-300.0, True, id="minus-300W"),
     ],
 )
@@ -565,12 +569,13 @@ async def test_gap_rereporting_battery_silent_at_zero_watts_writes_no_stale_row(
     """P1 D-20 as amended on 2026-12-22 (F2, GitHub issue #1 on 0.8.2): no stale row
     for a battery silent at 0 W.
 
-    The aligner holds a re-reporting battery that is silent at 0 W (within 0.5 W) at
-    its timeout like a solar, so the buffer writes no stale marker for it either (D1
-    parity): a replay of the buffer (LiveChain) would read the marker as an
-    unavailable battery that blocks gross power where the live hub keeps it
-    available. A battery silent above 0.5 W keeps its stale row at last_ts + 90 s.
-    Its interval is measured first (a 36 s median, so a 90 s timeout).
+    The aligner holds a re-reporting battery that is silent within its band at its
+    timeout, so the buffer writes no stale marker for it either (D1 parity): a replay
+    of the buffer (LiveChain) would read the marker as an unavailable battery that
+    blocks gross power where the live hub keeps it available. The band is 5 W either
+    way since 26.2 D-12 (solar keeps 0.5 W). A battery silent beyond it keeps its
+    stale row at last_ts + 90 s. Its interval is measured first (a 36 s median, so a
+    90 s timeout).
     """
     energy_manager.data = std_prefs
     async_set_power(hass, "sensor.grid_power", 500)

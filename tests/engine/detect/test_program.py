@@ -22,6 +22,7 @@ from tests.fixtures.detect_traces import add_run, grid_trace, switched_artefact
 from tests.fixtures.programs import (
     dishwasher_stages,
     kettle_overlay,
+    low_step_program_stages,
     program_artefact,
     program_episode_table,
     program_run,
@@ -254,8 +255,16 @@ def test_slow_decay_ends_unknown_first() -> None:
     assert key not in det.drain_episodes()  # the unverified end reports no episode
 
 
-def test_slow_decay_with_unmodelled_load_stays_unknown() -> None:
-    """Remainder >= half the step: no proven-off evidence, unknown to the end."""
+def test_slow_decay_with_unmodelled_load_leaves_unknown_at_base_level() -> None:
+    """DET-11 (B1): the unmodelled load sets the base; the program exits unknown there.
+
+    The remainder stays high (base 250 + unmodelled 1200 W = 1450 W) to the
+    end, above the old absolute exit threshold (0.5 x 2000 = 1000 W), so the
+    unknown state used to last to the end.  The rolling low percentile of the
+    residual gives the 1450 W base level: once the decayed program's residual
+    is back at it, the device leaves unknown (the unmodelled load stays in the
+    remainder) and reports 0 W.
+    """
     det = _detector(_dishwasher_model())
     r = grid_trace(400)
     add_run(r, 0, 398, 1200.0)  # unmodelled load keeps the remainder high
@@ -269,7 +278,10 @@ def test_slow_decay_with_unmodelled_load_stays_unknown() -> None:
     key = "dishwasher"
     unk_idx = [i for i, res in enumerate(results) if key in res.unknown]
     assert unk_idx
-    assert all(key in res.unknown for res in results[unk_idx[0] :])
+    left = [i for i in range(unk_idx[0], len(results)) if key not in results[i].unknown]
+    assert left, "the program stayed unknown at its 1450 W base level"
+    assert all(key not in results[i].unknown for i in range(left[0], len(results)))
+    assert results[left[0]].device_w[key] == 0.0
     assert results[-1].device_w[key] == 0.0
     assert key not in results[-1].on
 
@@ -409,6 +421,75 @@ def test_idle_program_and_switched_double_fit_refused() -> None:
     assert rt.program_phase == "idle"  # no pending run, no base_w
     assert rt.base_w == 0.0
     assert not det._runtimes["kettle"].on
+
+
+def _small_program_model():
+    """A 200 W-entry program whose stage-1 entry box is (90, 200, 310) W."""
+    arte = program_artefact("small", low_step_program_stages())
+    arte["session"]["stages"][0]["entry_w"] = {"lo": 90.0, "p50": 200.0, "hi": 310.0}
+    return compile_model("small", arte)
+
+
+def _large_switched(key: str):
+    """A 9 kW-class switched device with rise box (8400, 9000, 9600) W."""
+    box = (8400.0, 9000.0, 9600.0)
+    return compile_model(
+        key,
+        switched_artefact(
+            key, rise=box, fall=(-9600.0, -9000.0, -8400.0), plateau=box
+        ),
+    )
+
+
+def _rise_of(det, watts: float):
+    """Step a flat trace with one rise of ``watts``; return every result."""
+    r = grid_trace(40, noise_w=0.0)
+    add_run(r, 10, 6, watts)
+    return _drive_from(det, r, 0, 14)
+
+
+def test_large_device_beside_idle_small_program_attributed() -> None:
+    """Owner pick s2: the pair's Occam penalty no longer ties the large device.
+
+    9150 W lies in the large device's box and in the sum of it and the idle
+    program's entry box; only the single device may explain it now.
+    """
+    det = _detector(_small_program_model(), _large_switched("large"))
+
+    results = _rise_of(det, 9150.0)
+
+    assert results[-1].overlap_refused == 0
+    assert "large" in results[-1].on
+    assert results[-1].device_w["large"] == pytest.approx(9150.0)
+    assert results[-1].unattributed_edges == {"large": 0, "small": 0}
+    assert det._runtimes["small"].program_phase == "idle"
+
+
+def test_two_large_devices_still_refused_beside_idle_small_program() -> None:
+    """D-07 is untouched: two switched boxes containing one rise refuse it."""
+    det = _detector(
+        _small_program_model(), _large_switched("large"), _large_switched("other")
+    )
+    r = grid_trace(40, noise_w=0.0)
+    add_run(r, 10, 6, 9150.0)
+
+    results = _drive_from(det, r, 0, 24)
+
+    # 26.1 D-01/D-13: held until the switch-off, refused and counted there
+    assert results[13].overlap_refused == 0
+    assert results[-1].overlap_refused == 1
+    assert all(not res.on for res in results)
+
+
+def test_small_program_entry_rise_still_starts_the_program() -> None:
+    """A rise only the idle program's entry box contains still starts it."""
+    det = _detector(_small_program_model(), _large_switched("large"))
+
+    results = _rise_of(det, 200.0)
+
+    assert det._runtimes["small"].program_phase == "pending"
+    assert results[-1].overlap_refused == 0
+    assert "large" not in results[-1].on
 
 
 def test_program_containing_with_switched_runner_up_refused() -> None:

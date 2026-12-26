@@ -85,20 +85,61 @@ graph TD
 3. Each sample also feeds the per-entity `IntervalProfiler` (engine/intervals.py), which
    measures the real sample cadence and drives the staleness and effective-interval gates,
    and the `SettleAligner` (engine/settle.py), which time-aligns the multi-source gross
-   signal.
-4. When the aligner settles, `compute_snapshot` (engine/compute.py) produces a `Snapshot`
-   (gross W, metered W, remainder W, over-attribution, plausibility) that the hub publishes
-   through its `DataUpdateCoordinator` to `GrossPowerSensor` and `RemainderPowerSensor`.
-   `SignSelfCheck` (engine/selfcheck.py) and the `IssueReconciler` (issues.py) turn
-   configuration and plausibility problems into Repairs issues.
+   signal. A publish waits for:
+   - the grid or home meter, at most about 10 s longer than its usual gap;
+   - solar and battery sources with regular gaps, at most half of the meter's usual gap after
+     the meter's write. One that writes only on change is waited for only if it writes about as
+     often as the meter (median gap at most 1.25 times the meter's), and no longer than its own
+     90th-percentile gap plus 0.5 s after its last write. A re-reporting one that is slower than
+     that is waited for without the bound of half a gap;
+   - a timed-out source.
+
+   Any other solar or battery source is not waited for: one with irregular gaps, one whose gap
+   is not measured yet, or one that writes only on change and less often than the meter. Then
+   the publish waits for 0.5 s without a gross write, at most 2 s after the last awaited source
+   has written or its wait has ended.
+
+   A value that a publish went out without can still come late: within half of its source's
+   usual gap (15 s while that is not measured) after the time stamp of that publish, and before
+   the meter's next write. Solar and battery can write several times in between; that ends the
+   time only for the source that writes, and for a late meter. If the late value differs from the
+   value published, the set is published once more, 0.5 s after the late write. This happens at
+   most once per late source, so a reading with two late sources can be corrected twice. A
+   correction is stamped like every set, with the newest write in it, here the late one. It does
+   not take back the first publish: the sensors
+   have shown the wrong value until then, and the detector gets both rows, of which the wrong one
+   counts only if a grid point lies between the two time stamps.
+
+   A battery or solar source that stops writing while its last value is within 5 W (battery)
+   or 0.5 W (solar) is held at that value instead of timing out, so a sensor that has frozen
+   within that band is not noticed; an `unavailable` battery still blocks gross at once.
+   An `unavailable` solar source counts as 0 W until it writes again and does not block gross.
+   A solar source silent above its band without being `unavailable` still times out.
+4. The publish follows that quiet time and, like a correction, is fired by a one-shot timer in
+   the hub. Then `compute_snapshot` (engine/compute.py) produces a `Snapshot` (gross W,
+   metered W, remainder W, over-attribution, plausibility) that the hub publishes through its
+   `DataUpdateCoordinator` to `GrossPowerSensor` and `RemainderPowerSensor`. The metered plugs
+   are read as of the sample's time stamp, the phases at the publish. `SignSelfCheck`
+   (engine/selfcheck.py) and the `IssueReconciler` (issues.py) turn configuration and
+   plausibility problems into Repairs issues.
 5. `DeviceRuntime` (devices.py) resamples the residual onto an epoch-aligned grid
    (`GridResampler`, engine/detect/stream.py) at the measured effective interval and runs the
    `OnlineDetector` (engine/detect/online.py), which attributes rising/falling edges to the
    confirmed device models (box matching, joint subset scoring in detect/joint.py, program
    stage tracking in detect/program.py). Results update the per-device power and energy
-   sensors.
+   sensors. The effective interval is the largest median gap among the gross sources
+   that count: the grid or home meter, and every other source whose gaps are regular; a source
+   that writes only on change and has a usual gap above 45 s does not count. If that leaves
+   nothing, the 45 s limit alone decides, and if nothing passes it, all sources count. A new
+   value within 10 % (at least 1 s) of the interval in use is ignored, and the interval in use
+   is kept over a restart. A value is kept only once the meter is measured. It is worked out
+   again when a source's usual gap, class or restored state changes, not when only the
+   regularity of its gaps does.
 6. A 10-second tick (`TICK_INTERVAL` in const.py) drives staleness marking, plug-session end
-   dates, and detector grid-point draining between publishes.
+   dates, and detector grid-point draining between publishes. It is no longer the only timer
+   (step 4), and a tick that falls in the quiet time postpones its row until after the publish.
+   While a write waits for the meter, or for solar or battery within the limits of step 3, a
+   tick's row keeps the time stamp of the row before it.
 
 ### 2. Recorder bootstrap (first setup / rebuild)
 
@@ -118,8 +159,12 @@ runner publishes its progress through `bootstrap_coordinator` to
    `ionice -c3` when available, with BLAS thread counts pinned to 1 and a
    `STAGE_TIMEOUT_S` timeout. The worker reports progress as JSON-lines events on stdout.
    The stage sequence is defined in engine/learning/worker.py:
-   `extract → compile_score → rescore → refit → capture_refit → validate → validate_sessions →
-   shadow_link → evidence → backfill → bundle`.
+   `extract → compile_score → rescore → refit → capture_refit → range_refit → validate →
+   validate_sessions → shadow_link → evidence → backfill → bundle`.
+   `range_refit` runs at the commit tail of a learning run, after the capture proposals: it
+   re-fits the corrected phase ranges for confirmed devices whose active artefact still holds a
+   legacy phase-gated state and stores the gated result as a pending proposal the admin
+   accepts or discards (DET-07, D-14, D-23); nothing about the device changes until Accept.
    The last two are on-demand stages that reuse the same single-flight worker slot and are
    described in sections 6 and 7.
 3. `extract` reads the residual series from the buffer (engine/learning/series.py), detects

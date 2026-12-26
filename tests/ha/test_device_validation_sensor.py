@@ -546,6 +546,7 @@ async def test_status_never_validated(
                 "unattributed_edges",
                 "update_available",
                 "overlap_refused",
+                "overlap_resolved",
             ]
         elif eid == energy_eid:
             assert list(attrs.keys()) == TWELVE_KEYS
@@ -586,6 +587,7 @@ async def test_attribute_key_order_with_retired(
         "unattributed_edges",
         "update_available",
         "overlap_refused",
+        "overlap_resolved",
     ]
     assert list(_extra(hass, energy_k).keys()) == TWELVE_KEYS
 
@@ -603,6 +605,7 @@ async def test_attribute_key_order_with_retired(
                 "unattributed_edges",
                 "update_available",
                 "overlap_refused",
+                "overlap_resolved",
             ],
         ),
         (energy_o, TWELVE_KEYS + ["retired"]),

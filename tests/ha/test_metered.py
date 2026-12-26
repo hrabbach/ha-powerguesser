@@ -22,11 +22,15 @@ from custom_components.powerguesser import settings_actions
 from custom_components.powerguesser.const import DOMAIN
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 from tests.conftest import (
+    async_advance,
     async_confirm_candidate,
     async_set_power,
+    async_settle,
     async_setup_via_flow,
     make_switched_candidate,
+    record_publishes,
     seed_candidates,
+    seed_profiles,
 )
 
 GRID_S = 30
@@ -429,7 +433,7 @@ async def test_plug_unavailable_handling(
     async_set_power(hass, "sensor.washer_power", "unavailable")
     # Also trigger grid state report to cause emission
     async_set_power(hass, "sensor.grid_power", 1000)
-    await hass.async_block_till_done()
+    await async_settle(hass)
 
     remainder_unavail = hass.states.get("sensor.powerguesser_remainder_power")
     assert remainder_unavail.state != "unavailable"
@@ -595,3 +599,163 @@ async def test_own_device_energy_in_device_consumption_not_subtracted_no_issue(
     remainder_on = hass.states.get("sensor.powerguesser_remainder_power")
     assert remainder_on.attributes["metered_w"] == 200.0
     assert float(remainder_on.state) == pytest.approx(300.0, abs=1.0)
+
+
+# -- 26.2 D-16: the plugs as of the sample's time stamp ------------------------
+
+WASHER_GONE = ("sensor.washer_power",)
+
+
+async def _setup_washer(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    base_grid_prefs: dict[str, Any],
+) -> Any:
+    """The grid and one metered washer, with whatever states they have."""
+    prefs = dict(base_grid_prefs)
+    prefs["device_consumption"] = [
+        {"stat_consumption": "sensor.washer_energy", "stat_rate": "sensor.washer_power"}
+    ]
+    energy_manager.data = prefs
+    return await async_setup_via_flow(hass)
+
+
+async def _poll_with_late_washer(
+    hass: HomeAssistant, freezer: Any, washer: Any, publishes: list[Any]
+) -> None:
+    """One poll of the grid; the washer writes 0.2 s after it, before the publish."""
+    await async_advance(hass, freezer, 10.0)
+    before = len(publishes)
+    async_set_power(hass, "sensor.grid_power", 1000)
+    assert len(publishes) == before, "published at the write, without the quiet time"
+    freezer.tick(timedelta(milliseconds=200))
+    async_set_power(hass, "sensor.washer_power", washer)
+    await async_advance(hass, freezer, 0.4)
+
+
+async def _poll(hass: HomeAssistant, freezer: Any) -> None:
+    """One poll of the grid and its publish."""
+    await async_advance(hass, freezer, 10.0)
+    async_set_power(hass, "sensor.grid_power", 1000)
+    await async_advance(hass, freezer, 0.6)
+
+
+def _shown(snapshot: Any) -> tuple[float, float, tuple[str, ...]]:
+    """What the remainder sensor shows: remainder, plug sum, unavailable plugs."""
+    return snapshot.remainder_w, snapshot.metered_w, snapshot.metered_unavailable
+
+
+async def test_a_plug_write_after_the_stamp_counts_from_the_next_publish(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    base_grid_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """Gross, plug and remainder that are shown together belong to one moment."""
+    async_set_power(hass, "sensor.grid_power", 1000)
+    async_set_power(hass, "sensor.washer_power", 200)
+    entry = await _setup_washer(hass, energy_manager, base_grid_prefs)
+    publishes = record_publishes(entry.runtime_data)
+
+    await _poll_with_late_washer(hass, freezer, 500, publishes)
+    assert [_shown(s) for s in publishes] == [(800.0, 200.0, ())]
+    state = hass.states.get("sensor.powerguesser_remainder_power")
+    assert (state.state, state.attributes["metered_w"]) == ("800.0", 200.0)
+
+    await _poll(hass, freezer)
+    assert [_shown(s) for s in publishes[1:]] == [(500.0, 500.0, ())]
+
+
+async def test_a_plug_that_goes_or_comes_back_after_the_stamp(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    base_grid_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """An outage and a return count from the next publish on."""
+    async_set_power(hass, "sensor.grid_power", 1000)
+    async_set_power(hass, "sensor.washer_power", 200)
+    entry = await _setup_washer(hass, energy_manager, base_grid_prefs)
+    publishes = record_publishes(entry.runtime_data)
+
+    await _poll_with_late_washer(hass, freezer, "unavailable", publishes)
+    assert [_shown(s) for s in publishes] == [(800.0, 200.0, ())]
+    await _poll(hass, freezer)
+    assert [_shown(s) for s in publishes[1:]] == [(1000.0, 0.0, WASHER_GONE)]
+
+    await _poll_with_late_washer(hass, freezer, 300, publishes)
+    assert [_shown(s) for s in publishes[2:]] == [(1000.0, 0.0, WASHER_GONE)]
+    await _poll(hass, freezer)
+    assert [_shown(s) for s in publishes[3:]] == [(700.0, 300.0, ())]
+
+
+async def test_a_plug_write_before_setup_is_subtracted_at_once(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    base_grid_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """At setup a plug's present value counts, also when it is newer than gross."""
+    async_set_power(hass, "sensor.grid_power", 1000)
+    async_set_power(hass, "sensor.washer_power", 200)
+    freezer.tick(timedelta(seconds=5))
+    async_set_power(hass, "sensor.washer_power", 500)
+    freezer.tick(timedelta(milliseconds=100))
+
+    entry = await _setup_washer(hass, energy_manager, base_grid_prefs)
+
+    assert _shown(entry.runtime_data.coordinator.data) == (500.0, 500.0, ())
+
+
+async def test_a_source_turning_unavailable_shows_the_plugs_present_value(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    base_grid_prefs: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """Gross is unavailable at once, the pending publish with it."""
+    async_set_power(hass, "sensor.grid_power", 1000)
+    async_set_power(hass, "sensor.washer_power", 200)
+    entry = await _setup_washer(hass, energy_manager, base_grid_prefs)
+    publishes = record_publishes(entry.runtime_data)
+
+    await async_advance(hass, freezer, 10.0)
+    async_set_power(hass, "sensor.grid_power", 1000)
+    freezer.tick(timedelta(milliseconds=200))
+    async_set_power(hass, "sensor.washer_power", 500)
+    freezer.tick(timedelta(milliseconds=100))
+    async_set_power(hass, "sensor.grid_power", "unavailable")
+
+    assert [(s.available, s.metered_w) for s in publishes] == [(False, 500.0)]
+    assert hass.states.get("sensor.powerguesser_gross_power").state == "unavailable"
+    assert (
+        hass.states.get("sensor.powerguesser_remainder_power").state == "unavailable"
+    )
+    await async_advance(hass, freezer, 3.0)
+    assert len(publishes) == 1
+
+
+async def test_a_stale_source_shows_the_plugs_present_value(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    base_grid_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """Without a gross value there is no sample: the plugs are read at the publish."""
+    seed_profiles(hass_storage, {"sensor.grid_power": (10.0, 10.5, "re_reporting")})
+    async_set_power(hass, "sensor.grid_power", 1000)
+    async_set_power(hass, "sensor.washer_power", 200)
+    entry = await _setup_washer(hass, energy_manager, base_grid_prefs)
+    publishes = record_publishes(entry.runtime_data)
+
+    await async_advance(hass, freezer, 20.0)
+    async_set_power(hass, "sensor.washer_power", 500)
+    await async_advance(hass, freezer, 10.0)
+
+    assert [(s.available, s.metered_w) for s in publishes] == [(False, 500.0)]

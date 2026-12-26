@@ -1,0 +1,53 @@
+{
+ "data": {
+  "llm_api_key": "sk-test-secret",
+  "llm_base_url": "http://llm.test/v1",
+  "llm_model": "m1",
+  "llm_probe": {
+   "model_returned": "m1",
+   "probed_at": "2026-11-21T23:00:00+00:00",
+   "send_temperature": true,
+   "strategy": "json_schema",
+   "token_param": "max_completion_tokens"
+  }
+ },
+ "domain": "powerguesser",
+ "entry_id": "01MAEH3X2TEMS8XP2GTB11ZF67",
+ "minor_version": 1,
+ "options": {
+  "max_tokens_per_call": 64000,
+  "month_cost_limit": 25.0,
+  "month_input_tokens": 3000000,
+  "month_output_tokens": 900000,
+  "phase_l1": "sensor.l1_power",
+  "phase_l2": "sensor.l2_power",
+  "phase_l3": "sensor.l3_power",
+  "price_input_per_1m": 3.0,
+  "price_output_per_1m": 15.0,
+  "run_input_tokens": 400000,
+  "run_output_tokens": 320000,
+  "schedule": "off",
+  "schedule_time": "04:30:00",
+  "schedule_weekday": "mon",
+  "share_entity_names": true,
+  "share_power_window": true,
+  "truncation_guard": false,
+  "validate_after_learning": true
+ },
+ "subentries": [
+  {
+   "data": {
+    "device_uuid": "667c4aeef4ab464393fa745b737a4b64",
+    "name": "Kettle",
+    "signature_id": "sig-kettle"
+   },
+   "subentry_id": "01MAEH3YFGZTTE6QXRG91GDFQF",
+   "subentry_type": "device",
+   "title": "Kettle",
+   "unique_id": "667c4aeef4ab464393fa745b737a4b64"
+  }
+ ],
+ "title": "PowerGuesser",
+ "unique_id": null,
+ "version": 1
+}

@@ -913,7 +913,23 @@
       }),
       dict({
         'dtype': 'float64',
+        'name': 'l1_share_first',
+        'sha256': 'a2b454ccba92cd412bb6eed047727987e5e7eaee91983f5e65bebfebebc69f1e',
+        'shape': list([
+          241,
+        ]),
+      }),
+      dict({
+        'dtype': 'float64',
         'name': 'l2_share',
+        'sha256': 'a2b454ccba92cd412bb6eed047727987e5e7eaee91983f5e65bebfebebc69f1e',
+        'shape': list([
+          241,
+        ]),
+      }),
+      dict({
+        'dtype': 'float64',
+        'name': 'l2_share_first',
         'sha256': 'a2b454ccba92cd412bb6eed047727987e5e7eaee91983f5e65bebfebebc69f1e',
         'shape': list([
           241,
@@ -929,8 +945,24 @@
       }),
       dict({
         'dtype': 'float64',
+        'name': 'l3_share_first',
+        'sha256': 'a2b454ccba92cd412bb6eed047727987e5e7eaee91983f5e65bebfebebc69f1e',
+        'shape': list([
+          241,
+        ]),
+      }),
+      dict({
+        'dtype': 'float64',
         'name': 'plateau_w',
         'sha256': '6b75a139cef735b612f2643b201b2d8aab9449c57edae49d92028f639a27a36c',
+        'shape': list([
+          241,
+        ]),
+      }),
+      dict({
+        'dtype': 'int64',
+        'name': 'rise_span',
+        'sha256': '042c2dc77d056a1e2c2d6a4fc97de3cc93bd90489e82ea8d3d5b3f3841ca7924',
         'shape': list([
           241,
         ]),

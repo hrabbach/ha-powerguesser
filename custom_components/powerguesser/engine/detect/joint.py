@@ -31,8 +31,10 @@ The rules, in the order they apply (D-07 precedes D-41):
   proportion to each member's learned p50 (D-36), each share clamped to its own
   box.
 
-``JOINT_MAX_K``, ``JOINT_PREFILTER`` and ``JOINT_PENALTY`` are untuned initial
-values; replay tuning on the reference install's plug data is post-ship (D-22).
+``JOINT_MAX_K`` and ``JOINT_PREFILTER`` are untuned initial values (D-22).
+``JOINT_PENALTY`` was tuned from its initial 0.15 to 0.5 (owner pick
+2026-12-23, lever s2): above the runner-up margin, so a subset never ties a
+single device that fits the delta exactly.
 """
 
 from __future__ import annotations
@@ -48,7 +50,10 @@ Explanation = tuple[str, int, Box]
 # per-extra-device penalty that keeps a widened box from winning by width alone.
 JOINT_MAX_K = 3
 JOINT_PREFILTER = 6
-JOINT_PENALTY = 0.15
+# Tuned on the 2026-12-19 replay (owner pick 2026-12-23, s2; initially 0.15):
+# the smallest measured value at which a large device beside an idle small
+# program device is no longer refused as an ambiguous pair.
+JOINT_PENALTY = 0.5
 
 
 def norm_distance(delta: float, box: Box) -> float:

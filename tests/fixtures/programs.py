@@ -9,6 +9,8 @@ from collections.abc import Mapping, Sequence
 
 import numpy as np
 
+from tests.fixtures.detect_traces import grid_trace
+
 GRID_S = 30
 
 
@@ -27,6 +29,53 @@ def dryer_stages() -> list[tuple[float, int]]:
 
 def hob_session_stages() -> list[tuple[float, int]]:
     return [(1800.0, 10), (900.0, 20), (1800.0, 8)]
+
+
+def low_step_program_stages() -> list[tuple[float, int]]:
+    """All-optional low-step program stages (DET-11 base-load look-alike).
+
+    Synthetic look-alike of the recorded Kitchen water heater cause: the
+    stage-1 entry p50 is 200 W, so the absolute 0.5 x stage-1 entry exit
+    threshold (100 W) lies below a 430 W household base load.  Synthetic
+    values only (D-20).
+    """
+    return [(200.0, 20), (600.0, 10), (200.0, 20)]
+
+
+def low_step_program_artefact(
+    *, grid_s: int = GRID_S, threshold_w: float = 120.0
+) -> dict:
+    """A program artefact whose stages are all optional and start at 200 W."""
+    stages = low_step_program_stages()
+    return program_artefact(
+        "low-step",
+        stages,
+        grid_s=grid_s,
+        threshold_w=threshold_w,
+        optional=range(len(stages)),
+    )
+
+
+def program_into_unknown_trace(
+    *,
+    base_w: float = 430.0,
+    stage_w: float = 200.0,
+    n_pre: int = 20,
+    n_stage: int = 80,
+    n_tail: int = 40,
+    noise_w: float = 15.0,
+    seed: int = 7,
+) -> np.ndarray:
+    """Base-load trace with one long stage-1 hold that enters unknown by overdue.
+
+    Samples ``n_pre + 1 .. n_pre + n_stage`` carry ``base_w + stage_w``; the
+    rest is the base load, so the residual falls back to the base after the
+    stage has gone overdue (the recorded path of DET-11).  The caller steps
+    the detector with the 30 s grid; synthetic values only (D-20).
+    """
+    r = grid_trace(n_pre + n_stage + n_tail, base_w=base_w, noise_w=noise_w, seed=seed)
+    r[n_pre + 1 : n_pre + 1 + n_stage] += stage_w
+    return r
 
 
 def program_run(

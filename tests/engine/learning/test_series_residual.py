@@ -393,3 +393,47 @@ def test_load_residual_without_windows_is_unchanged(tmp_path: Path) -> None:
     series = load_residual(str(buf), bounds[0], bounds[-1], STEP_MS, [], {})
     assert np.all(series.residual == GROSS_W + PLUG_W)
     assert series.sessions == {}
+
+
+def test_load_residual_plug_rule_grid_is_the_default_and_emit_delegates_to_the_builder(
+    tmp_path: Path,
+) -> None:
+    """plug_rule="grid" keeps today's bytes; plug_rule="emit" reads plugs at the emit time."""
+    days = 1
+    bounds = _bounds(days)
+    start = bounds[0]
+    # A plug that changes at a time between the 31 s gross rows and the 30 s grid.
+    rows: list[tuple[int, int | None]] = [(start - 30_000, 0)]
+    ts = start + 5_000
+    while ts < END_MS:
+        rows.append((ts, HEATER_W))
+        rows.append((ts + 45_000, 0))
+        ts += 60_000
+    buf = tmp_path / "buffer.sqlite"
+    ids = _build(buf, days, heater_rows=rows)
+    hch = ids[ENTITY_HEATER]
+
+    default = load_residual(str(buf), bounds[0], bounds[-1], STEP_MS, [hch], {})
+    grid = load_residual(
+        str(buf), bounds[0], bounds[-1], STEP_MS, [hch], {}, plug_rule="grid"
+    )
+    emit = load_residual(
+        str(buf), bounds[0], bounds[-1], STEP_MS, [hch], {}, plug_rule="emit"
+    )
+    assert np.array_equal(default.residual, grid.residual, equal_nan=True)
+    assert np.array_equal(default.plugs[hch], grid.plugs[hch], equal_nan=True)
+    assert emit.residual.shape == default.residual.shape
+    assert np.isfinite(emit.residual).all()
+    # Plug timing differs between the grid time and the gross emit time.
+    assert not np.array_equal(emit.residual, default.residual, equal_nan=True)
+
+    # "hold" bridges held grid points with the previous finite value: no NaN
+    # anywhere the grid rule is finite.
+    hold = load_residual(
+        str(buf), bounds[0], bounds[-1], STEP_MS, [hch], {}, plug_rule="hold"
+    )
+    assert hold.residual.shape == default.residual.shape
+    assert np.isfinite(hold.residual).all()
+    assert np.array_equal(
+        np.isnan(hold.residual), np.isnan(default.residual)
+    )

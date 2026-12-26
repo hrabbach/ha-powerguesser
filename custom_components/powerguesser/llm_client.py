@@ -7,6 +7,7 @@ import ipaddress
 import json
 import logging
 import random
+import re
 from typing import Any
 import yarl
 
@@ -39,6 +40,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Replaces a secret in provider error text (same marker as HA diagnostics redaction).
 REDACTED_MARKER = "**REDACTED**"
+
+# A whole path segment that names an API version: v1, v4, v1beta, v1beta1.
+_VERSION_SEGMENT = re.compile(r"v[0-9]+(?:(?:alpha|beta)[0-9]*)?", re.IGNORECASE)
 
 
 def endpoint_secrets(api_key: str, base_url: str) -> list[str]:
@@ -181,7 +185,8 @@ def normalise_base_url(raw: str) -> str:
     """Normalise base URL.
 
     Must be http or https, host required, no userinfo, query, or fragment.
-    Trailing /v1 matched case-insensitively and normalised to exactly one /v1.
+    A trailing /v1 (any case) is written /v1. A path that names an API version
+    elsewhere is used as entered; every other path gets /v1.
     """
     try:
         url = yarl.URL(raw)
@@ -201,10 +206,12 @@ def normalise_base_url(raw: str) -> str:
 
     path = url.path.rstrip("/")
     if path.lower().endswith("/v1"):
-        path = path[:-3]
+        path = f"{path[:-3]}/v1"
+    elif not any(_VERSION_SEGMENT.fullmatch(part) for part in path.split("/")):
+        path = f"{path}/v1"
 
     port_str = f":{url.explicit_port}" if url.explicit_port else ""
-    return f"{url.scheme}://{url.raw_host}{port_str}{path}/v1"
+    return f"{url.scheme}://{url.raw_host}{port_str}{path}"
 
 
 def endpoint_location(base_url: str) -> EndpointLocation:

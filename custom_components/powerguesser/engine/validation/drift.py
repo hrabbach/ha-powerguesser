@@ -58,6 +58,21 @@ _REASONS = frozenset({REASON_MATCH_SCORE_LOW, REASON_EDGES_REFUSED})
 # class medians that confirmed devices display).
 REASON_VALIDATION_ERROR_RISING = "validation_error_rising"
 
+# DET-08 / D-07 (plan 26-10): the residual rule a holdout history entry was
+# measured with. Untagged entries (stored before 0.9.0) were measured with the
+# old learning rule "grid" and count as such. Plan 26-09 pinned today's rules
+# (D-06: no rule changed), so the shipped rule is still the old learning rule;
+# errors measured with two different rules are never compared in one verdict.
+LEGACY_RESIDUAL_RULE = "grid"
+SHIPPED_RESIDUAL_RULE = LEGACY_RESIDUAL_RULE
+
+
+def _residual_rule_of(raw_rule: Any) -> str:
+    """The entry's or state's residual rule; untagged counts as the old learning rule."""
+    if isinstance(raw_rule, str) and raw_rule:
+        return raw_rule
+    return LEGACY_RESIDUAL_RULE
+
 
 def _refused_ratio(entries: list[dict[str, float]]) -> float:
     """unattributed / (matched + unattributed) over the given window entries."""
@@ -367,12 +382,17 @@ class LiveDrift:
 # --- Holdout-basis drift (Plan 05-06; D-15, D-17, D-23) ---
 
 
-def _coerce_holdout_state(raw: Any, shadow_run_id: str) -> dict[str, Any]:
-    """Restore an evaluation state; a missing or foreign-set state starts fresh.
+def _coerce_holdout_state(
+    raw: Any, shadow_run_id: str, residual_rule: str
+) -> dict[str, Any]:
+    """Restore an evaluation state; a missing or foreign state starts fresh.
 
     A fresh state (drift false, since None, a new Hysteresis(DRIFT_SET_AFTER))
     is exactly what a new shadow set needs: a new masked model never reads as
-    decay against an older model's best (D-17).
+    decay against an older model's best (D-17). D-07: a state whose residual
+    rule differs from the current one also starts fresh, resetting last_end
+    and the hysteresis exactly as a changed shadow_run_id does; a stored state
+    without residual_rule counts as the old learning rule "grid".
     """
     state: dict[str, Any] = {
         "drift": False,
@@ -380,9 +400,12 @@ def _coerce_holdout_state(raw: Any, shadow_run_id: str) -> dict[str, Any]:
         "since": None,
         "last_end": None,
         "shadow_run_id": shadow_run_id,
+        "residual_rule": residual_rule,
         "hysteresis": Hysteresis(DRIFT_SET_AFTER),
     }
     if not isinstance(raw, Mapping) or raw.get("shadow_run_id") != shadow_run_id:
+        return state
+    if _residual_rule_of(raw.get("residual_rule")) != residual_rule:
         return state
     state["drift"] = bool(raw.get("drift"))
     if state["drift"]:
@@ -400,15 +423,18 @@ def evaluate_holdout_drift(
     history: Sequence[Mapping[str, Any]],
     prev_state: Mapping[str, Any] | None,
     shadow_run_id: str,
+    residual_rule: str = SHIPPED_RESIDUAL_RULE,
 ) -> dict[str, Any]:
     """D-15 holdout-basis drift over one plug's or one class's history.
 
     ``history`` holds every stored entry of one history key (a plug entity id
-    or ``class:<class>``), each tagged with its shadow set's run_id. Only the
-    entries of ``shadow_run_id`` feed the comparison — errors measured on a
-    different shadow set are never compared (D-17: a new shadow set is a new
-    masked model, so VAL-05 decay means the same model getting worse). A
-    ``prev_state`` of another (or no) shadow set starts fresh.
+    or ``class:<class>``), each tagged with its shadow set's run_id and (D-07,
+    plan 26-10) the residual rule it was measured with; untagged entries count
+    as the old learning rule "grid". Only the entries of ``shadow_run_id`` and
+    ``residual_rule`` feed the comparison — errors measured on a different
+    shadow set (D-17: a new shadow set is a new masked model) or with another
+    residual rule (D-07) are never compared. A ``prev_state`` of another (or
+    no) shadow set or residual rule starts fresh.
 
     The D-15 rule on the current set's entries, oldest first: no evaluation
     with fewer than 2 entries, or when the newest window was already evaluated
@@ -428,13 +454,14 @@ def evaluate_holdout_drift(
             for entry in history
             if isinstance(entry, Mapping)
             and entry.get("shadow_run_id") == shadow_run_id
+            and _residual_rule_of(entry.get("residual_rule")) == residual_rule
             and isinstance(entry.get("holdout_end"), str)
             and isinstance(entry.get("energy_error_pct"), (int, float))
             and not isinstance(entry.get("energy_error_pct"), bool)
         ),
         key=lambda e: str(e["holdout_end"]),
     )
-    state = _coerce_holdout_state(prev_state, shadow_run_id)
+    state = _coerce_holdout_state(prev_state, shadow_run_id, residual_rule)
     hysteresis: Hysteresis = state["hysteresis"]
     latest_end = str(current[-1]["holdout_end"]) if current else None
 
@@ -470,6 +497,7 @@ def evaluate_holdout_drift(
         "best_error_pct": best_earlier,
         "last_end": state["last_end"],
         "shadow_run_id": shadow_run_id,
+        "residual_rule": residual_rule,
         "hysteresis": hysteresis,
     }
 
@@ -486,6 +514,7 @@ def holdout_state_to_dict(state: Mapping[str, Any]) -> dict[str, Any]:
         "since": str(state.get("since")) if drift and state.get("since") else None,
         "last_end": str(state.get("last_end")) if state.get("last_end") else None,
         "shadow_run_id": str(state.get("shadow_run_id") or ""),
+        "residual_rule": _residual_rule_of(state.get("residual_rule")),
         "hysteresis": hysteresis.to_dict(),
     }
 
@@ -495,7 +524,8 @@ def clean_holdout_entry(raw: Any) -> dict[str, Any] | None:
 
     An entry needs its shadow set's run_id, a holdout end date and a numeric
     energy error; anything else is dropped on load, for plug keys and
-    ``class:`` keys alike.
+    ``class:`` keys alike. D-07: an optional residual_rule tag is kept; an
+    untagged entry stays untagged and counts as the old learning rule "grid".
     """
     if not isinstance(raw, Mapping):
         return None
@@ -508,11 +538,15 @@ def clean_holdout_entry(raw: Any) -> dict[str, Any] | None:
         return None
     if isinstance(error, bool) or not isinstance(error, (int, float)):
         return None
-    return {
+    entry: dict[str, Any] = {
         "shadow_run_id": shadow_run_id,
         "holdout_end": holdout_end,
         "energy_error_pct": float(error),
     }
+    residual_rule = raw.get("residual_rule")
+    if isinstance(residual_rule, str) and residual_rule:
+        entry["residual_rule"] = residual_rule
+    return entry
 
 
 def clean_holdout_key_history(raw: Any) -> list[dict[str, Any]]:

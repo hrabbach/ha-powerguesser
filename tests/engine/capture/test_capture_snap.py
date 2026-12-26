@@ -14,6 +14,13 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pytest
 
+from custom_components.powerguesser.engine.buffer import (
+    KIND_GROSS,
+    KIND_PHASE,
+    BufferDB,
+    ChannelSpec,
+    GrossLayoutEntry,
+)
 from custom_components.powerguesser.engine.capture import snap
 from custom_components.powerguesser.engine.capture.config import CaptureConfig
 from custom_components.powerguesser.engine.learning import episodes
@@ -21,6 +28,9 @@ from custom_components.powerguesser.engine.learning.series import load_residual
 from tests.fixtures.learning.synth import (
     ENTITY_BATTERY,
     ENTITY_GRID,
+    ENTITY_L1,
+    ENTITY_L2,
+    ENTITY_L3,
     ENTITY_SOLAR,
     SynthSpec,
     build_buffer,
@@ -417,6 +427,132 @@ def test_native_max_gap_ignores_constant_load_plateau(tmp_path: Path) -> None:
 
     gap = snap._native_max_gap_s(path, on_ms, off_ms, grid_ms)
     assert gap is None or gap <= 1.5 * grid_ms / 1000.0
+
+
+# --- D-27: captures read the whole step and carry their basis ----------------
+
+
+def _split_rise_trace() -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """A split-step rise whose whole-step phase share differs from the first diff.
+
+    Gross rises +900 W on one sample and +1100 W on the next (a merged span-2
+    edge), then falls -2000 W nine samples later.  L1 rises +1000 W on the first
+    rising sample and L3 +1000 W on the second, L2 never moves: the first
+    difference reads (1, 0, 0), the whole step reads (0.5, 0, 0.5).
+    """
+    stand = 10
+    r = np.full(40, 250.0, dtype=np.float64)
+    r[stand + 1] = 1150.0
+    r[stand + 2 : stand + 10] = 2250.0
+    phases = {
+        name: np.full(40, 100.0, dtype=np.float64) for name in ("l1", "l2", "l3")
+    }
+    phases["l1"][stand + 1 :] += 1000.0
+    phases["l3"][stand + 2 :] += 1000.0
+    return r, phases
+
+
+def test_select_and_judge_row_carries_the_judged_edge_span() -> None:
+    """D-27: the judged row carries the rise edge's span (1 single, 2 merged)."""
+    r, _phases = _split_rise_trace()
+    common = {
+        "start_ms": 0,
+        "step_ms": GRID_S * 1000,
+        "threshold_w": 120.0,
+        "rise_range_ms": (0, 1_000_000),
+        "fall_range_ms": (0, 1_000_000),
+        "ref_start_ms": 10 * GRID_S * 1000,
+        "ref_end_ms": 19 * GRID_S * 1000,
+        "enabled_event_types": ["step", "cycle_shape", "continuous"],
+    }
+    merged = snap.select_and_judge(r, **common)
+    assert merged["row"]["rise_span"] == 2
+
+    single = np.full(40, 250.0, dtype=np.float64)
+    single[11:20] = 2250.0
+    single_out = snap.select_and_judge(single, **common)
+    assert single_out["row"]["rise_span"] == 1
+
+
+def _write_split_rise_buffer(path: str) -> tuple[int, dict[str, int]]:
+    """Write the split-rise gross + staggered phase channels on a 30 s grid.
+
+    The event sits at sample 2920 so the 24 h capture context still finds the
+    buffer's first sample.
+    """
+    step_s = GRID_S
+    n = 3200
+    stand = 2920
+    first_ms = (END_MS // (step_s * 1000)) * step_s * 1000 - n * step_s * 1000
+    db = BufferDB(path)
+    db.open()
+    specs = [
+        ChannelSpec(ENTITY_GRID, "grid", KIND_GROSS),
+        ChannelSpec(ENTITY_L1, "l1", KIND_PHASE),
+        ChannelSpec(ENTITY_L2, "l2", KIND_PHASE),
+        ChannelSpec(ENTITY_L3, "l3", KIND_PHASE),
+    ]
+    id_map = db.ensure_channels(
+        specs, [GrossLayoutEntry("grid", "direct", (ENTITY_GRID,))]
+    )
+    ids = {
+        "grid": id_map[(ENTITY_GRID, "grid")],
+        "l1": id_map[(ENTITY_L1, "l1")],
+        "l2": id_map[(ENTITY_L2, "l2")],
+        "l3": id_map[(ENTITY_L3, "l3")],
+    }
+    gross = np.full(n, 250.0, dtype=np.float64)
+    gross[stand + 1] = 1150.0
+    gross[stand + 2 : stand + 10] = 2250.0
+    l1 = np.full(n, 100.0, dtype=np.float64)
+    l1[stand + 1 :] += 1000.0
+    l2 = np.full(n, 100.0, dtype=np.float64)
+    l3 = np.full(n, 100.0, dtype=np.float64)
+    l3[stand + 2 :] += 1000.0
+    rows: list[tuple[int, int, int | None]] = []
+    for i in range(n):
+        ts = first_ms + i * step_s * 1000
+        rows.append((ts, ids["grid"], int(gross[i])))
+        rows.append((ts, ids["l1"], int(l1[i])))
+        rows.append((ts, ids["l2"], int(l2[i])))
+        rows.append((ts, ids["l3"], int(l3[i])))
+    db.write_batch(rows)
+    db.close_clean()
+    return first_ms + stand * step_s * 1000, ids
+
+
+def test_snapped_capture_reads_whole_step_shares_and_records_basis(
+    tmp_path: Path,
+) -> None:
+    """D-27: a capture snapped now carries whole-step shares and share_basis "whole"."""
+    path = str(tmp_path / "split.sqlite")
+    rise_ms, ids = _write_split_rise_buffer(path)
+    fall_ms = rise_ms + 9 * GRID_S * 1000
+    context = _context(path)
+    context["phase_channels"] = {
+        "l1": ids["l1"],
+        "l2": ids["l2"],
+        "l3": ids["l3"],
+    }
+    rise_range, fall_range = snap.retro_ranges(rise_ms, fall_ms)
+
+    out = snap.snap_run(
+        context,
+        rise_range_ms=rise_range,
+        fall_range_ms=fall_range,
+        ref_start_ms=rise_ms,
+        ref_end_ms=fall_ms,
+    )
+
+    assert out["result"]["rise_ms"] == rise_ms
+    assert out["result"]["fall_ms"] == fall_ms
+    features = out["features"]
+    assert features is not None
+    assert features["share_basis"] == "whole"
+    # The whole-step read (0.5, 0, 0.5), not the first difference (1, 0, 0).
+    assert features["l1_share"] == pytest.approx(0.5)
+    assert features["l2_share"] == pytest.approx(0.0)
+    assert features["l3_share"] == pytest.approx(0.5)
 
 
 def _lone_grid_marker(path: str, ch: int, null_ms: int) -> None:

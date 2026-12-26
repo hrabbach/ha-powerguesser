@@ -23,7 +23,7 @@ import pytest
 from homeassistant.components.energy.data import EnergyManager
 from homeassistant.core import HomeAssistant
 
-from custom_components.powerguesser import review_actions
+from custom_components.powerguesser import panel_views, review_actions
 from tests.conftest import (
     async_confirm_candidate,
     async_set_power,
@@ -590,3 +590,89 @@ async def test_corrupt_pending_proposal_is_ignored(
     assert not [
         r for r in caplog.records if r.levelno >= logging.ERROR and uuid in r.getMessage()
     ]
+
+
+async def test_phase_range_proposal_detail_and_accept_via_ws(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """Plan 26-14: the panel read model shows a phase_range proposal with no
+    error (the generic source chip until Phase 27), and Accept through the
+    existing ws command appends the version (source "other" chip for the
+    not-yet-named stored source)."""
+    entry = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        [make_switched_candidate("sig-kettle", "Kettle")],
+    )
+    devices = entry.runtime_data.devices
+    uuid = devices.device_for_signature("sig-kettle")
+    await _set_proposal(devices, uuid, source="phase_range")
+
+    view = panel_views._proposal_view(entry.runtime_data, uuid)
+    assert view["source"] == "phase_range"
+    assert view["capture_ids_n"] == 0
+    assert view["active_S"] == 0.81
+    assert view["proposed_S"] == 0.8178
+
+    ws = await hass_ws_client(hass)
+    detail = await _detail(ws, uuid)
+    assert detail["success"], detail
+    assert detail["result"]["proposal"]["source"] == "phase_range"
+    assert detail["result"]["proposal"]["proposed_at"] == PROPOSED_AT
+    rows = await _device_rows(ws)
+    assert next(r for r in rows if r["uuid"] == uuid)["update_available"] is True
+
+    accepted = await _accept(ws, uuid, PROPOSED_AT)
+    assert accepted["success"], accepted
+    rec = devices.record(uuid)
+    assert rec["active_v"] == 2
+    assert rec["versions"][1]["source"] == "phase_range"
+    detail = await _detail(ws, uuid)
+    assert detail["success"], detail
+    versions = detail["result"]["versions"]
+    assert versions[0]["v"] == 2
+    # The closed version-source set maps the source Phase 27 will name to the
+    # generic "other" chip (no frontend nuance in Phase 26).
+    assert versions[0]["source"] == "other"
+
+
+async def test_phase_range_proposal_discard_via_ws(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    hass_storage: dict[str, Any],
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+) -> None:
+    """Discard through the existing ws command with the expect token leaves the
+    active version unchanged and records last_discarded_proposal source phase_range."""
+    entry = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        [make_switched_candidate("sig-kettle", "Kettle")],
+    )
+    devices = entry.runtime_data.devices
+    uuid = devices.device_for_signature("sig-kettle")
+    await _set_proposal(devices, uuid, source="phase_range")
+    versions_before = copy.deepcopy(devices.record(uuid)["versions"])
+    active_before = devices.record(uuid)["active_v"]
+
+    ws = await hass_ws_client(hass)
+    answer = await _discard(ws, uuid, PROPOSED_AT)
+    assert answer["success"], answer
+    rec = devices.record(uuid)
+    assert rec["pending_proposal"] is None
+    assert rec["versions"] == versions_before
+    assert rec["active_v"] == active_before
+    discarded = rec["validation"]["last_discarded_proposal"]
+    assert discarded["source"] == "phase_range"
+    assert discarded["reason"] == "user"
