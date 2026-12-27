@@ -15,7 +15,7 @@ from custom_components.powerguesser.sensor import (
     GrossPowerSensor,
     RemainderPowerSensor,
 )
-from tests.conftest import async_set_power
+from tests.conftest import async_set_power, async_settle
 
 
 def test_unrecorded_attributes_configuration() -> None:
@@ -77,7 +77,7 @@ async def test_remainder_clamping_and_over_attribution_attribute(
     freezer.tick(timedelta(seconds=60))
     async_fire_time_changed(hass, dt_util.utcnow())
     async_set_power(hass, "sensor.grid_power", 1000)
-    await hass.async_block_till_done()
+    await async_settle(hass, freezer)
 
     remainder_after = hass.states.get("sensor.powerguesser_remainder_power")
     assert float(remainder_after.state) == 0.0

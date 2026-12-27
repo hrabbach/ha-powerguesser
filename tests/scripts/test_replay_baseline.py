@@ -108,7 +108,7 @@ def test_the_frozen_baseline_carries_every_frozen_input_and_every_confirmed_devi
             interval = device_row["interval"]
             assert interval is None or len(interval) == 2, (row_name, device, interval)
 
-    # The spread of the Oven's off-day count under plug-time shifts (D-25).
+    # The spread of the off-day count under plug-time shifts (D-25).
     assert payload["spread"]["min_off_day"] <= payload["spread"]["max_off_day"]
 
 
@@ -186,3 +186,14 @@ def test_the_readme_states_the_before_after_rule_for_the_later_phases() -> None:
     assert "90 %" in text
     assert "5 %" in text
     assert "at most 1" in text
+
+
+def test_the_readme_states_the_late_value_check_for_changes_of_the_publish_rule() -> None:
+    """0.9.0b1 showed the battery a reading late and no replay figure said so."""
+    if not _README.is_file():
+        pytest.skip("the replay README is not part of the public tree")
+    text = " ".join(_README.read_text(encoding="utf-8").split())
+
+    assert "Every later change of the publish rule runs this check, old rule against new" in text
+    assert "scripts/replay_score.py late --data-dir" in text
+    assert "--against" in text

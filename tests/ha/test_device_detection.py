@@ -8,8 +8,10 @@ by publishing a 30 s ProfileSnapshot through hub.profile_coordinator.
 
 from datetime import timedelta
 import math
+import random
 from typing import Any
 
+import numpy as np
 import pytest
 
 from homeassistant.components.energy.data import EnergyManager
@@ -20,7 +22,11 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.powerguesser.const import DOMAIN
+from custom_components.powerguesser.engine.detect.replay import replay_online
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
+from custom_components.powerguesser.engine.validation.livechain import (
+    compile_model_set,
+)
 
 from tests.conftest import (
     async_confirm_candidate,
@@ -423,6 +429,52 @@ async def test_effective_interval_change_rebuilds_grid(
     assert _state(hass, power_eid) == "0.0"
 
 
+async def test_a_battery_written_on_change_does_not_rebuild_the_detector(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """26.2 D-13: 60 minutes of a meter writing every 10 s beside a battery that writes
+    in about half of the polls, each time a new value of 1 to 3 W."""
+    candidate = make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0)
+    candidate["extraction"]["grid_s"] = 10
+    entry, _entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        [candidate],
+    )
+    devices = entry.runtime_data.devices
+    rng = random.Random(1)
+    battery_w = 2
+    settled = 119  # the 20th minute
+    detector = None
+
+    for n in range(360):
+        freezer.tick(timedelta(seconds=10))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        async_set_power(hass, "sensor.grid_power", 500 + 5 * (n % 2))
+        if rng.random() < 0.5:
+            battery_w = rng.choice([w for w in (1, 2, 3) if w != battery_w])
+            async_set_power(hass, "sensor.battery_power", battery_w)
+        await hass.async_block_till_done()
+        if n < settled:
+            continue
+        if detector is None:
+            detector = devices._detector
+        assert devices._detector is detector, f"rebuilt at poll {n}"
+        effective_s = entry.runtime_data.profile_coordinator.data.effective_s
+        assert effective_s == pytest.approx(10.0, abs=0.01), f"poll {n}"
+
+    assert devices.unavailable_reason(_device_uuid(entry, "Kettle")) is None
+    assert entry.runtime_data._profile_store_data()["effective_s"] == 10
+
+
 async def test_model_error_marks_only_that_device(
     recorder_mock: Any,
     hass: HomeAssistant,
@@ -456,6 +508,74 @@ async def test_model_error_marks_only_that_device(
     assert _state(hass, broken_power) == "unavailable"
     assert _state(hass, broken_energy) == "0.0"
     assert devices.unavailable_reason(_device_uuid(entry, "Kettle")) is None
+
+
+async def test_subthreshold_rise_is_model_error_at_the_effective_threshold(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """D-32 case (c): a rise p50 below T reads model_error; the other keeps its model and T.
+
+    T = max(120, min(150, 130)) = 130; the 100 W rise is refused while the
+    2000 W device stays compiled, and T is not recomputed to 150 afterwards.
+    The live compile, compile_model_set and replay_online agree on models,
+    errors and T for the same artefacts (parity).
+    """
+    c_kettle = make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0)
+    c_kettle["extraction"]["edge_threshold_w"] = 150.0
+    c_low = make_switched_candidate("sig-low", "Low", rise_w=100.0)
+    c_low["extraction"]["edge_threshold_w"] = 130.0
+    entry, entities = await _setup_confirmed(
+        hass, energy_manager, std_prefs, hass_storage, freezer, [c_kettle, c_low]
+    )
+    kettle_power, _kettle_energy = entities["Kettle"]
+    low_power, low_energy = entities["Low"]
+    devices = entry.runtime_data.devices
+    kettle_uuid = _device_uuid(entry, "Kettle")
+    low_uuid = _device_uuid(entry, "Low")
+
+    assert devices.unavailable_reason(low_uuid) == "model_error"
+    assert _state(hass, low_power) == "unavailable"
+    assert _state(hass, low_energy) == "0.0"
+    assert devices.unavailable_reason(kettle_uuid) is None
+
+    inputs = devices.detector_inputs()
+    assert inputs["threshold_w"] == 130.0
+    assert [key for key, _art in inputs["actives"]] == [kettle_uuid]
+
+    # parity: live compile, mirror and replay agree on models, errors and T
+    live_models, _live_mismatched, live_errors, live_t = devices._compile_models(
+        GRID_S
+    )
+    mirror = compile_model_set(devices._devices, GRID_S)
+    artefacts = [
+        devices._active_artefact(record)
+        for uuid, record in sorted(devices._devices.items())
+        if record.get("status") == "confirmed"
+        and devices._active_artefact(record) is not None
+    ]
+    replay = replay_online(artefacts, np.zeros(2), float(GRID_S))
+    sig_of = {
+        uuid: str(record.get("signature_id") or "")
+        for uuid, record in devices._devices.items()
+    }
+    assert sorted(model.key for model in live_models) == sorted(
+        model.key for model in mirror.models
+    )
+    assert live_errors == set(mirror.errors) == {low_uuid}
+    assert live_t == mirror.threshold_w == replay.threshold_w == 130.0
+    assert sorted(sig_of[key] for key in (m.key for m in live_models)) == sorted(
+        replay.model_keys
+    )
+    assert {sig_of[key] for key in live_errors} == set(replay.errors)
+
+    await _kettle_on(hass, freezer)
+    assert _state(hass, kettle_power) == "2000.0"
+    assert _state(hass, low_power) == "unavailable"
 
 
 async def test_step_disabled_power_unavailable_energy_kept(
@@ -884,3 +1004,145 @@ async def test_stuck_guard_power_unavailable_energy_kept(
     assert _state(hass, power_eid) == "2000.0"
     await _kettle_off(hass, freezer)
     assert _state(hass, power_eid) == "0.0"
+
+
+# -- Task 3 (DET-11 B1 + B2, D-29 Z2): power is back once readings are back ---
+
+
+def _program_candidate_for_ha(
+    sig_id: str, label: str, stages: list[tuple[float, int]], optional: tuple[int, ...]
+) -> dict[str, Any]:
+    """Build a program candidate dict for the HA-level DET-11 tests."""
+    from custom_components.powerguesser.engine.learning.artefact import SignatureArtefact
+    from tests.fixtures.programs import program_artefact
+
+    cand = program_artefact(sig_id, stages, optional=optional)
+    cand["label"] = label
+    cand["scores"] = {
+        "train": {"share": 0.06, "n": 20},
+        "val": {"share": 0.05, "n": 10},
+        "validated": True,
+        "conflicts": 0,
+    }
+    cand["fingerprint"] = SignatureArtefact.from_dict(cand).fingerprint()
+    return cand
+
+
+async def test_program_unknown_exits_at_base_load_power_again(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """DET-11 (B1): a program at a 300 W base leaves state_unknown; power is back.
+
+    The program's stage-1 entry p50 is 200 W, so the old absolute exit
+    threshold (0.5 x 200 = 100 W) lies below the base residual (grid 500 minus
+    the 200 W plug = 300 W).  The program enters unknown through the recorded
+    path (overdue: a stage-1 hold longer than STUCK_FACTOR x dur.hi) and its
+    power sensor reads unavailable; once the readings are back at the base
+    level the sensor reads 0.0 again (available), no timer.
+    """
+    from custom_components.powerguesser.engine.detect.online import (
+        LOW_RESIDUAL_FRACTION,
+        LOW_RESIDUAL_STEPS,
+    )
+
+    cand = _program_candidate_for_ha(
+        "sig-lowprog", "Low program", [(200.0, 5), (600.0, 5)], optional=(0, 1)
+    )
+    entry, entities = await _setup_confirmed(
+        hass, energy_manager, std_prefs, hass_storage, freezer, [cand]
+    )
+    power_eid, energy_eid = entities["Low program"]
+    devices = entry.runtime_data.devices
+    uuid = _device_uuid(entry, "Low program")
+    # base residual 300 W > 0.5 x stage-1 entry p50 (0.5 x 200 = 100 W)
+    assert 300.0 > LOW_RESIDUAL_FRACTION * 200.0
+
+    # a few base-load readings, then a long stage-1 hold (200 W above base)
+    await _drive_ticks(hass, freezer, 3)
+    async_set_power(hass, "sensor.grid_power", 700)  # residual 500 = 300 + 200
+    await hass.async_block_till_done()
+    await _drive_ticks(hass, freezer, 20)
+    assert devices.unavailable_reason(uuid) == "state_unknown"
+    assert _state(hass, power_eid) == "unavailable"
+    energy_unknown = _state(hass, energy_eid)
+
+    # the run ends: readings are back at the 300 W base; the power sensor
+    # reads 0.0 again once the base-level exit has LOW_RESIDUAL_STEPS samples
+    async_set_power(hass, "sensor.grid_power", 500)
+    await hass.async_block_till_done()
+    states = []
+    for _ in range(LOW_RESIDUAL_STEPS + 12):
+        await _drive_ticks(hass, freezer, 1)
+        states.append(_state(hass, power_eid))
+        if states[-1] == "0.0":
+            break
+    assert states[-1] == "0.0", f"power stayed unavailable at the base: {states}"
+    assert devices.unavailable_reason(uuid) is None
+    assert _state(hass, energy_eid) == energy_unknown  # nothing accrues in unknown
+
+
+async def test_switched_unknown_exits_at_base_load_power_again_z2(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    freezer: Any,
+) -> None:
+    """D-29 Z2: a switched device whose base exceeds 0.5 x min_step has power again.
+
+    The device's min_step is 400 W, so the old absolute exit threshold
+    (0.5 x 400 = 200 W) lies below the base residual (300 W).  After an
+    outage longer than GAP_HOLD_STEPS the device reads state_unknown; once
+    readings are back at the base level its power sensor reads 0.0 again.
+    """
+    from custom_components.powerguesser.engine.detect.online import (
+        LOW_RESIDUAL_FRACTION,
+        LOW_RESIDUAL_STEPS,
+    )
+
+    entry, entities = await _setup_confirmed(
+        hass,
+        energy_manager,
+        std_prefs,
+        hass_storage,
+        freezer,
+        [make_switched_candidate("sig-small", "Small", rise_w=400.0)],
+    )
+    power_eid, energy_eid = entities["Small"]
+    devices = entry.runtime_data.devices
+    uuid = _device_uuid(entry, "Small")
+    assert 300.0 > LOW_RESIDUAL_FRACTION * 400.0
+
+    await _drive_ticks(hass, freezer, 3)
+    async_set_power(hass, "sensor.grid_power", 900)  # residual 700 = 300 + 400
+    await hass.async_block_till_done()
+    await _drive_ticks(hass, freezer, 5)
+    assert _state(hass, power_eid) == "400.0"
+    energy_before = _state(hass, energy_eid)
+
+    # outage longer than GAP_HOLD_STEPS: the device enters state_unknown and
+    # the load ends inside the outage
+    async_set_power(hass, "sensor.grid_power", "unavailable")
+    await hass.async_block_till_done()
+    await _drive_ticks(hass, freezer, 4)
+    assert devices.unavailable_reason(uuid) == "state_unknown"
+    assert _state(hass, power_eid) == "unavailable"
+
+    # readings are back at the 300 W base: the base-level exit returns 0.0
+    async_set_power(hass, "sensor.grid_power", 500)
+    await hass.async_block_till_done()
+    states = []
+    for _ in range(LOW_RESIDUAL_STEPS + 14):
+        await _drive_ticks(hass, freezer, 1)
+        states.append(_state(hass, power_eid))
+        if states[-1] == "0.0":
+            break
+    assert states[-1] == "0.0", f"power stayed unavailable at the base: {states}"
+    assert devices.unavailable_reason(uuid) is None
+    assert _state(hass, energy_eid) == energy_before

@@ -14,11 +14,8 @@ from ..reader import (
     read_range,
     resample_zoh,
 )
-
-# A missing metered value holds its last known value this long, then counts as 0 W in the
-# residual and NaN in the plug series (owner pick C, amends P3 A7 / P2 D-03 for metered
-# channels in the learning path; debug extract-zero-data-days).
-METERED_HOLD_MS = 300_000
+from ..residual import METERED_HOLD_MS, build_residual
+from ..model import Role
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +86,9 @@ def load_residual(
     metered_channels: Sequence[int],
     phase_channels: Mapping[str, int],
     session_windows: Mapping[int, Sequence[tuple[int, int]]] | None = None,
+    *,
+    plug_rule: str = "grid",
+    plug_shift_ms: Mapping[int, int] | None = None,
 ) -> ResidualSeries:
     """Load gross and metered channels and compute the residual on read.
 
@@ -106,7 +106,24 @@ def load_residual(
     is byte-identical to the call without windows. A channel that is also a
     metered channel is skipped (the metered rule wins), so it is never subtracted
     twice. The masked series is exposed under ``ResidualSeries.sessions``.
+
+    ``plug_rule`` (DET-08, D-03) delegates plug handling to
+    ``engine/residual.py``'s ``build_residual``: ``"grid"`` (default, today's
+    learning read), ``"emit"`` (R1, plugs as of the gross emit time) or
+    ``"hold"`` (R3, held until changed plug and meter reported, bridged not
+    blanked). Every caller keeps the default and stays byte-identical.
+
+    ``plug_shift_ms`` is the replay-only R2 hook (D-03, per-plug learned
+    delay): each metered channel named here has its rows shifted by that many
+    milliseconds (negative for a plug that reports after the meter poll)
+    before the rule is applied. ``None`` (every production caller) reads the
+    rows unchanged.
     """
+    shifts = {
+        int(ch): int(ms)
+        for ch, ms in (plug_shift_ms or {}).items()
+        if int(ms) != 0
+    }
     conn = open_readonly(buffer_path)
     try:
         layout = load_gross_layout(conn)
@@ -115,40 +132,103 @@ def load_residual(
             needed_channels.update(ch_tuple)
 
         series: dict[int, np.ndarray] = {}
+        channel_rows: dict[int, list[tuple[int, int | None]]] = {}
         for ch in needed_channels:
             rows_dict = read_range(conn, [ch], start_ms, end_ms)
-            series[ch] = resample_zoh(rows_dict.get(ch, []), start_ms, end_ms, step_ms)
+            channel_rows[ch] = rows_dict.get(ch, [])
+            series[ch] = resample_zoh(channel_rows[ch], start_ms, end_ms, step_ms)
 
         gross = gross_on_read(series, layout)
-        residual = gross.copy()
         num_points = len(gross)
         grid_ts = start_ms + np.arange(num_points, dtype=np.int64) * step_ms
 
-        plugs: dict[int, np.ndarray] = {}
+        plug_rows: dict[int, list[tuple[int, int | None]]] = {}
+        plug_first: dict[int, int | None] = {}
         for m_ch in metered_channels:
+            shift = shifts.get(int(m_ch), 0)
             # Check first row timestamp in the entire buffer for this channel
             cur = conn.execute("SELECT MIN(ts) FROM samples WHERE ch = ?", (m_ch,))
             min_row = cur.fetchone()
             first_buffered_ts = min_row[0] if (min_row and min_row[0] is not None) else None
-
+            if first_buffered_ts is not None:
+                first_buffered_ts = int(first_buffered_ts) + shift
+            plug_first[m_ch] = first_buffered_ts
             if first_buffered_ts is None:
-                # No rows exist for this channel; treat as 0 W throughout
-                m_held = np.zeros(num_points, dtype=np.float64)
+                plug_rows[m_ch] = []
             else:
                 # Read one hold span early so a value that went missing just before
-                # start_ms is still held into the window.
-                rows_dict = read_range(conn, [m_ch], start_ms - METERED_HOLD_MS, end_ms)
-                m_held = resample_hold(
-                    rows_dict.get(m_ch, []), start_ms, end_ms, step_ms, METERED_HOLD_MS
+                # start_ms is still held into the window; pad by the shift so a
+                # shifted row from either side still lands inside the window.
+                pad = abs(shift)
+                rows_dict = read_range(
+                    conn, [m_ch], start_ms - METERED_HOLD_MS - pad, end_ms + pad
                 )
-                # Before first buffered row: device was unmetered -> treat as 0 W
-                before_mask = grid_ts < first_buffered_ts
-                m_held[before_mask] = np.where(
-                    np.isnan(m_held[before_mask]), 0.0, m_held[before_mask]
-                )
+                rows = rows_dict.get(m_ch, [])
+                if shift:
+                    rows = [(int(ts) + shift, w) for ts, w in rows]
+                plug_rows[m_ch] = rows
 
-            plugs[m_ch] = m_held
-            residual = residual - np.where(np.isnan(m_held), 0.0, m_held)
+        gross_channels = sorted(
+            {ch for _, _, ch_tuple in layout for ch in ch_tuple}
+        )
+        emit_times_ms: np.ndarray | None = None
+        meter_rows: dict[str, list[tuple[int, int | None]]] | None = None
+        entity_roles: dict[str, Role] | None = None
+        if plug_rule == "emit" and num_points:
+            emit_times_ms = np.full(
+                num_points, np.iinfo(np.int64).min, dtype=np.int64
+            )
+            any_row = np.zeros(num_points, dtype=bool)
+            for ch in gross_channels:
+                rows = channel_rows.get(ch, [])
+                if not rows:
+                    continue
+                row_ts = np.array([r[0] for r in rows], dtype=np.int64)
+                idx = np.searchsorted(row_ts, grid_ts, side="right") - 1
+                valid = idx >= 0
+                ts_vals = np.where(
+                    valid, row_ts[np.maximum(idx, 0)], np.iinfo(np.int64).min
+                )
+                emit_times_ms = np.where(
+                    valid, np.maximum(emit_times_ms, ts_vals), emit_times_ms
+                )
+                any_row |= valid
+            emit_times_ms = np.where(any_row, emit_times_ms, grid_ts)
+        elif plug_rule == "hold":
+            ch_info = {
+                int(row[0]): (str(row[1]), str(row[2]))
+                for row in conn.execute("SELECT id, entity_id, role FROM channels")
+            }
+            meter_rows = {}
+            entity_roles = {}
+            for ch in gross_channels:
+                info = ch_info.get(ch)
+                if info is None:
+                    continue
+                entity_id, role = info
+                try:
+                    entity_roles[entity_id] = Role(role)
+                except ValueError:
+                    continue
+                meter_rows[entity_id] = [
+                    (int(ts), w)
+                    for ts, w in channel_rows.get(ch, [])
+                    if int(ts) >= start_ms
+                ]
+
+        built = build_residual(
+            gross,
+            plug_rows,
+            int(step_ms),
+            plug_rule,
+            start_ms=int(start_ms),
+            plug_first_ms=plug_first,
+            emit_times_ms=emit_times_ms,
+            meter_rows=meter_rows,
+            entity_roles=entity_roles,
+        )
+        residual = built.residual
+        plugs: dict[int, np.ndarray] = {ch: built.plugs[ch] for ch in metered_channels}
 
         # Plan 06-09: window-bounded session subtraction. A channel already
         # metered is skipped so it is never subtracted twice (the metered rule

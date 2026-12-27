@@ -3,10 +3,12 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import random
 import numpy as np
 import pytest
 
 from custom_components.powerguesser.engine.buffer import BufferDB
+from custom_components.powerguesser.engine.detect.stream import Edge, StreamEdges
 from custom_components.powerguesser.engine.intervals import EventType
 from custom_components.powerguesser.engine.learning.episodes import (
     compute_features,
@@ -61,6 +63,83 @@ def test_alignment_artefact_suppression() -> None:
     assert len(kept_idx) == 2
     np.testing.assert_array_equal(kept_idx, idx)
     np.testing.assert_array_equal(kept_delta, delta)
+
+
+def _batch_drops_alignment_pair(
+    first_idx: int, first_delta: float, second_idx: int, second_delta: float
+) -> bool:
+    idx = np.array([first_idx, second_idx], dtype=np.int64)
+    delta = np.array([first_delta, second_delta], dtype=np.float64)
+    kept_idx, _ = suppress_alignment_artefacts(
+        idx, delta, enabled_event_types=("step",)
+    )
+    return len(kept_idx) == 0
+
+
+def _stream_drops_alignment_pair(
+    first_idx: int, first_delta: float, second_idx: int, second_delta: float
+) -> bool:
+    stream = StreamEdges(120.0, suppress_alignment=True)
+    out: list[Edge] = []
+    stream._emit(Edge(first_idx, first_delta), out)
+    stream._emit(Edge(second_idx, second_delta), out)
+    return len(out) == 0
+
+
+# (first_idx, first_delta, second_idx, second_delta, expected dropped)
+ALIGNMENT_EDGE_PAIRS = [
+    ((0, 400.0, 1, -400.0), True),
+    # exact 25 % bound: abs(400 - 300) == 0.25 * 400 -> kept (strict <)
+    ((0, 400.0, 1, -300.0), False),
+    # just inside the bound: 99.9999 < 100 -> dropped
+    ((0, 400.0, 1, -300.0001), True),
+    # just outside the bound -> kept
+    ((0, 400.0, 1, -299.9999), False),
+    # mirrored signs: exact bound and both sides
+    ((0, -400.0, 1, 300.0), False),
+    ((0, -400.0, 1, 300.0001), True),
+    ((0, -400.0, 1, 299.9999), False),
+    # second delta larger than the first is not a dip beside the first
+    ((0, 300.0, 1, -400.0), False),
+    # same sign is never an alignment pair
+    ((0, 400.0, 1, 400.0), False),
+    # not consecutive
+    ((0, 400.0, 2, -400.0), False),
+    # consecutive but zero second delta (product not < 0)
+    ((5, 400.0, 6, 0.0), False),
+]
+
+
+def test_alignment_artefact_copies_decide_identically_on_edge_pairs() -> None:
+    """The batch suppression and StreamEdges._emit agree on every alignment pair (D-05).
+
+    Checked before the two copies are unified: the same edge pairs, including
+    pairs exactly at and just inside the 25 % bound, must get the same
+    decision from suppress_alignment_artefacts and StreamEdges._emit.
+    """
+    for pair, expected_dropped in ALIGNMENT_EDGE_PAIRS:
+        assert _batch_drops_alignment_pair(*pair) is expected_dropped
+        assert _stream_drops_alignment_pair(*pair) is expected_dropped
+    rng = random.Random(20261222)
+    for _ in range(500):
+        first_idx = rng.randint(0, 50)
+        second_idx = first_idx + rng.choice((1, 1, 1, 2))
+        magnitude = rng.uniform(120.0, 5000.0)
+        sign = rng.choice((1.0, -1.0))
+        first_delta = sign * magnitude
+        if rng.random() < 0.6:
+            second_delta = -sign * rng.choice(
+                (
+                    0.2500001 * magnitude,
+                    0.25 * magnitude,
+                    0.2499999 * magnitude,
+                    rng.uniform(0.0, 1.5) * magnitude,
+                )
+            )
+        else:
+            second_delta = sign * rng.uniform(0.0, 1.5) * magnitude
+        pair = (first_idx, first_delta, second_idx, second_delta)
+        assert _batch_drops_alignment_pair(*pair) == _stream_drops_alignment_pair(*pair)
 
 
 def test_no_episode_or_session_spans_nan_gap() -> None:

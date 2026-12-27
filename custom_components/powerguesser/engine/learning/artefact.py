@@ -119,9 +119,10 @@ class State:
     dur_s: Box
     plateau_w: Box
     phase_share: dict[str, tuple[float, float]] | None = None
+    share_basis: str | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "name": self.name,
             "rise_w": self.rise_w.to_dict(),
             "fall_w": self.fall_w.to_dict(),
@@ -133,6 +134,10 @@ class State:
                 else None
             ),
         }
+        # Omitted when None so legacy artefacts serialize byte-identically (D-01).
+        if self.share_basis is not None:
+            out["share_basis"] = self.share_basis
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, object]) -> "State":
@@ -140,6 +145,7 @@ class State:
         phase_share = None
         if raw_ps is not None and isinstance(raw_ps, Mapping):
             phase_share = {str(k): (float(v[0]), float(v[1])) for k, v in raw_ps.items()}
+        raw_basis = d.get("share_basis")
         return cls(
             name=str(d["name"]),
             rise_w=Box.from_dict(d["rise_w"]),
@@ -147,6 +153,7 @@ class State:
             dur_s=Box.from_dict(d["dur_s"]),
             plateau_w=Box.from_dict(d["plateau_w"]),
             phase_share=phase_share,
+            share_basis=(str(raw_basis) if raw_basis else None),
         )
 
 

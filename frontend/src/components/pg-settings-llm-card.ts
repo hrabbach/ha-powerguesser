@@ -177,7 +177,7 @@ export class PgSettingsLlmCard extends LitElement {
     checkRowStyles,
     css`
       .status {
-        margin-top: 16px;
+        margin-block: 16px;
       }
 
       .status dl {

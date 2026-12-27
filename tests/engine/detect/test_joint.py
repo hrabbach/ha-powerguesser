@@ -176,7 +176,7 @@ def test_ambiguous_pair_refused() -> None:
 
 def test_singleton_vs_pair_tie_refused() -> None:
     """D-41 counter-example: a device's box and a tying pair refuse, in any order."""
-    box = (1950.0, 2000.0, 2050.0)
+    box = (1925.0, 1975.0, 2025.0)
     pair = (950.0, 1000.0, 1050.0)
     forward = _detector(
         _switched("a", box), _switched("b", pair), _switched("c", pair)
@@ -196,11 +196,30 @@ def test_singleton_vs_pair_tie_refused() -> None:
     assert all(
         key not in step.on for step in results for key in ("a", "b", "c")
     )
-    # A alone scores 0.0; {b, c} sums to box [1900, 2100] p50 2000 and scores
+    # A alone scores 0.5; {b, c} sums to box [1900, 2100] p50 2000 and scores
     # exactly JOINT_PENALTY, inside AMBIGUITY_MARGIN -> refused, not attributed.
     assert _first_refused(results).overlap_refused == 1
     assert forward.state() == reverse.state()
     assert results == other
+
+
+def test_exact_singleton_beats_exact_pair() -> None:
+    """Owner pick s2: an exact pair pays more than AMBIGUITY_MARGIN for its size."""
+    pair = (950.0, 1000.0, 1050.0)
+    det = _detector(
+        _switched("a", (1950.0, 2000.0, 2050.0)),
+        _switched("b", pair),
+        _switched("c", pair),
+    )
+    r = grid_trace(40, noise_w=0.0)
+    add_run(r, 10, 4, 2000.0)
+
+    results = _drive(det, r)
+
+    assert JOINT_PENALTY >= AMBIGUITY_MARGIN
+    assert any("a" in res.on for res in results)
+    assert all("b" not in res.on and "c" not in res.on for res in results)
+    assert results[-1].overlap_refused == 0
 
 
 def test_singleton_beats_pair_by_margin() -> None:
@@ -240,8 +259,8 @@ def test_singleton_beats_pair_by_margin() -> None:
 def test_two_containing_singletons_refuse_despite_better_subset() -> None:
     """P4 D-07 precedes D-41: two containing singletons refuse, whatever a subset says."""
     det = _detector(
-        _switched("a", (1450.0, 1500.0, 2600.0)),
-        _switched("d", (1350.0, 1400.0, 2700.0)),
+        _switched("a", (1450.0, 1500.0, 2100.0)),
+        _switched("d", (1350.0, 1400.0, 2100.0)),
         _switched("b", (990.0, 1000.0, 1010.0)),
         _switched("c", (990.0, 1000.0, 1010.0)),
     )
@@ -258,15 +277,15 @@ def test_two_containing_singletons_refuse_despite_better_subset() -> None:
     subs = best_subsets(
         2000.0,
         [
-            ("a", 0, (1450.0, 1500.0, 2600.0)),
-            ("d", 0, (1350.0, 1400.0, 2700.0)),
+            ("a", 0, (1450.0, 1500.0, 2100.0)),
+            ("d", 0, (1350.0, 1400.0, 2100.0)),
             ("b", 0, (990.0, 1000.0, 1010.0)),
             ("c", 0, (990.0, 1000.0, 1010.0)),
         ],
     )
     pair = next(score for score, keys in subs if keys == ("b", "c"))
-    a_score = abs(2000.0 - 1500.0) / (2600.0 - 1500.0)
-    d_score = abs(2000.0 - 1400.0) / (2700.0 - 1400.0)
+    a_score = abs(2000.0 - 1500.0) / (2100.0 - 1500.0)
+    d_score = abs(2000.0 - 1400.0) / (2100.0 - 1400.0)
     assert pair < a_score and pair < d_score
     assert pair == pytest.approx(abs(2000.0 - 2000.0) / (2020.0 - 2000.0) + JOINT_PENALTY)
 
@@ -437,7 +456,7 @@ def test_best_subsets_k_cap_and_penalty() -> None:
 def test_overlap_refusal_counts_in_drift_refused_delta() -> None:
     """Overlap refusals reach LiveDrift as B's refused delta, once per edge."""
     det = _detector(
-        _switched("a", (1950.0, 2000.0, 2050.0)),
+        _switched("a", (1925.0, 1975.0, 2025.0)),
         _switched("b", (900.0, 950.0, 1000.0)),
         _switched("c", (1000.0, 1050.0, 1100.0)),
         _switched("d", (950.0, 1050.0, 1150.0)),
@@ -492,7 +511,9 @@ def test_joint_fall_switches_both_off() -> None:
     assert results[-1].overlap_refused == 0
     assert results[-1].on == frozenset()
     assert results[-1].device_w == {"heater": 0.0, "kettle": 0.0}
-    assert det.energy_wh["kettle"] > 0.0 and det.energy_wh["heater"] > 0.0
+    # DET-09 / D-21: the 180 s run ends before LONG_DUR's dur.lo (300 s) and its
+    # close is unverified, so neither device adds any energy.
+    assert det.energy_wh["kettle"] == 0.0 and det.energy_wh["heater"] == 0.0
     # each member is verified against its own D-36 share by the unchanged box
     # rule: the neighbouring load contaminates both plateaus, so both closes are
     # unverified — exactly the existing verify semantics, no extra inflation.

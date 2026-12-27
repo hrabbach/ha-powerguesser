@@ -730,9 +730,18 @@ async def test_run_validation_classes_round_trip(
 _KETTLE_CLASS = "switched_1.5_3kw_1_level"
 
 
-def _holdout_entry(end: str, err: float, run_id: str) -> dict[str, Any]:
-    """One plug/class history entry under a shadow set."""
-    return {"shadow_run_id": run_id, "holdout_end": end, "energy_error_pct": err}
+def _holdout_entry(
+    end: str, err: float, run_id: str, residual_rule: str | None = None
+) -> dict[str, Any]:
+    """One plug/class history entry under a shadow set (untagged unless a rule is given)."""
+    entry: dict[str, Any] = {
+        "shadow_run_id": run_id,
+        "holdout_end": end,
+        "energy_error_pct": err,
+    }
+    if residual_rule is not None:
+        entry["residual_rule"] = residual_rule
+    return entry
 
 
 def _over_counted_state(end: str, run_id: str = "test-shadow") -> dict[str, Any]:
@@ -913,16 +922,19 @@ async def test_plug_holdout_drift_in_report(
     assert kettle["unvalidated"] is False
 
     stored = await _load_validation_store(hass)
+    # Old untagged entries count as the old learning rule "grid"; the new entry
+    # carries the shipped rule tag (D-07, plan 26-10).
     assert stored["history"]["sensor.kettle_power"] == [
         _holdout_entry("2026-11-10", 8.0, "test-shadow"),
         _holdout_entry("2026-11-17", 20.0, "test-shadow"),
-        _holdout_entry("2026-11-24", 30.0, "test-shadow"),
+        _holdout_entry("2026-11-24", 30.0, "test-shadow", residual_rule="grid"),
     ]
     state = stored["holdout_drift"]["sensor.kettle_power"]
     assert state["drift"] is True
     assert state["reason"] == "validation_error_rising"
     assert state["since"] == "2026-11-24"
     assert state["shadow_run_id"] == "test-shadow"
+    assert state["residual_rule"] == "grid"
     # The stored report carries the enriched entry too.
     stored_kettle = next(
         d for d in stored["report"]["devices"] if d["entity_id"] == "sensor.kettle_power"
@@ -1120,7 +1132,7 @@ async def test_class_median_holdout_drift_in_report(
     assert stored["history"][f"class:{_KETTLE_CLASS}"] == [
         _holdout_entry("2026-11-10", 8.0, "test-shadow"),
         _holdout_entry("2026-11-17", 20.0, "test-shadow"),
-        _holdout_entry("2026-11-24", 30.0, "test-shadow"),
+        _holdout_entry("2026-11-24", 30.0, "test-shadow", residual_rule="grid"),
     ]
     assert "switched_over_3kw_1_level" not in "".join(stored["history"].keys())
     # The corrupt class entry was dropped on load, not persisted again.
@@ -1191,7 +1203,9 @@ async def test_holdout_history_trim_and_corrupt_entries_dropped(
     entries = stored["history"]["sensor.kettle_power"]
     assert len(entries) == 20  # HISTORY_MAX, oldest holdout_end dropped
     assert all(e["holdout_end"] >= "2026-10-07" for e in entries)
-    assert entries[-1] == _holdout_entry("2026-11-24", 4.0, "test-shadow")
+    assert entries[-1] == _holdout_entry(
+        "2026-11-24", 4.0, "test-shadow", residual_rule="grid"
+    )
     # The all-corrupt class key did not survive the load.
     assert "class:corrupt" not in stored["history"]
 

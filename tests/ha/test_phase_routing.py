@@ -14,7 +14,7 @@ from custom_components.powerguesser.const import (
     CONF_PHASE_L3,
     DOMAIN,
 )
-from tests.conftest import async_set_power
+from tests.conftest import async_set_power, async_settle
 
 # Module-level dictionary to hold results across parametrized runs
 _RECORDED_RUNS: dict[bool, tuple[list[tuple[str, str]], list[tuple[str, str]]]] = {}
@@ -97,7 +97,7 @@ async def test_gross_and_remainder_identical_with_and_without_phases(
 
     for entity_id, val in sequence:
         async_set_power(hass, entity_id, val)
-        await hass.async_block_till_done()
+        await async_settle(hass)
 
     unsub()
 

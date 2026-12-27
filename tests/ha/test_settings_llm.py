@@ -37,17 +37,21 @@ from custom_components.powerguesser.const import (
     CONF_PHASE_L1,
     CONF_PHASE_L2,
     CONF_PHASE_L3,
+    DOMAIN,
+    SERVICE_PREVIEW,
 )
 from custom_components.powerguesser.engine.llm_wire import (
     Strategy,
     build_probe_body,
 )
 from tests.conftest import (
+    async_fill_synth_buffer,
     async_seed_llm,
     async_set_power,
     async_setup_via_flow,
     load_llm_cassette,
     mock_llm,
+    proposal_responder,
 )
 
 _IDS = itertools.count(1)
@@ -1143,3 +1147,68 @@ async def test_save_and_test_and_remove_keep_every_other_option(
     assert answer["result"]["ok"] is True
     await hass.async_block_till_done()
     assert entry.options == expected_options
+
+
+async def test_a_versioned_address_is_requested_as_the_provider_documents_it(
+    recorder_mock: Any,
+    hass: HomeAssistant,
+    hass_ws_client: Any,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    aioclient_mock: Any,
+    inprocess_worker: None,
+) -> None:
+    """Test, preview and learning run all use the URL Google documents, and no other."""
+    base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+    documented = f"{base_url}/chat/completions"
+    entry = await _setup(hass, energy_manager, std_prefs)
+    await async_fill_synth_buffer(hass, entry)
+    ws = await hass_ws_client(hass)
+
+    propose = proposal_responder(2)
+    answered = itertools.count()
+
+    def _responder(data: Any) -> dict[str, Any]:
+        if next(answered) == 0:
+            return load_llm_cassette("probe", "json_schema_ok")
+        return propose(data)
+
+    mock_llm(aioclient_mock, base_url, _responder)
+
+    await _save_and_test(
+        hass, entry, ws, base_url=base_url + "/", model=_SAVE_MODEL, token=_SAVE_KEY
+    )
+    await hass.async_block_till_done()
+
+    after = await _llm_state(ws)
+    assert after["job"]["status"] == "ok", after["job"]
+    assert after["base_url"] == base_url
+    assert entry.data[CONF_LLM_BASE_URL] == base_url
+
+    preview = await hass.services.async_call(
+        DOMAIN, SERVICE_PREVIEW, blocking=True, return_response=True
+    )
+    assert preview["url"] == documented
+
+    shown = (await _llm_state(ws))["consent"]
+    await ws.send_json(
+        {
+            "id": next(_IDS),
+            "type": "powerguesser/settings/consent/grant",
+            "endpoint": shown["endpoint"],
+            "names": shown["names"],
+        }
+    )
+    granted = await ws.receive_json()
+    assert granted["success"], granted
+    assert granted["result"]["ok"] is True
+
+    await hass.services.async_call(DOMAIN, "learn", blocking=True)
+    supervisor = entry.runtime_data.learning
+    assert supervisor.run_task is not None
+    await supervisor.run_task
+    await hass.async_block_till_done()
+
+    requested = [str(call[1]) for call in aioclient_mock.mock_calls]
+    assert len(requested) >= 2
+    assert set(requested) == {documented}

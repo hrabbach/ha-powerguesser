@@ -1362,3 +1362,125 @@ async def test_accepted_capture_version_keeps_holdout_exclusion(
 
 
 
+
+
+async def test_malformed_capture_entry_does_not_drop_later_devices(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    inprocess_worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: Any,
+    tmp_path: Path,
+) -> None:
+    """One capture_refit entry whose artefact is rejected is skipped with a
+    warning; the entry after it still becomes its device's proposal (WR-01)."""
+    entry, dev_uuid = await _setup_device_entry(
+        hass, energy_manager, std_prefs, hass_storage
+    )
+    assert dev_uuid is not None
+    devices = entry.runtime_data.devices
+    v1 = copy.deepcopy(devices.record(dev_uuid)["versions"][0]["artefact"])
+    await _seed_captures(hass, entry, hass_storage, [_capture_record("cap0", dev_uuid)])
+    broken = {
+        "device_uuid": "bad-device",
+        "reason": "gated",
+        "passed": True,
+        "artefact": {"schema_version": 1},
+        "capture_ids": ["cap0"],
+    }
+    good = {
+        "device_uuid": dev_uuid,
+        "signature_id": "sig01",
+        "reason": "gated",
+        "passed": True,
+        "proposed_S": 0.0601,
+        "active_S": 0.055,
+        "basis": "learning_split_val",
+        "artefact": _gated_artefact(v1, ["cap0"]),
+        "capture_ids": ["cap0"],
+        "n_unmapped": 0,
+    }
+    calls: list[int] = []
+    monkeypatch.setattr(
+        engine_worker, "capture_refit", _capture_refit_stub([broken, good], calls)
+    )
+    sup = entry.runtime_data.learning
+
+    with caplog.at_level(logging.WARNING):
+        await sup._async_capture_proposals(
+            tmp_path, "run-r", "2026-11-20T00:00:00Z", True
+        )
+
+    assert calls == [1]
+    proposal = devices.record(dev_uuid)["pending_proposal"]
+    assert proposal is not None
+    assert proposal["source"] == "capture"
+    named = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "device bad-device skipped" in record.getMessage()
+    ]
+    assert len(named) == 1
+    assert "capture_refit stage failed" not in caplog.text
+
+
+async def test_capture_error_entry_stores_nothing_and_names_the_device(
+    hass: HomeAssistant,
+    energy_manager: EnergyManager,
+    std_prefs: dict[str, Any],
+    hass_storage: dict[str, Any],
+    inprocess_worker: None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: Any,
+    tmp_path: Path,
+) -> None:
+    """An entry with reason "error" stores no proposal and no rejection record,
+    and the warning names the device and the error type (WR-10)."""
+    entry, dev_uuid = await _setup_device_entry(
+        hass, energy_manager, std_prefs, hass_storage
+    )
+    assert dev_uuid is not None
+    devices = entry.runtime_data.devices
+    await _seed_captures(hass, entry, hass_storage, [_capture_record("cap0", dev_uuid)])
+    validation_before = json.dumps(
+        devices.record(dev_uuid).get("validation"), sort_keys=True
+    )
+    failed = {
+        "device_uuid": dev_uuid,
+        "signature_id": "sig01",
+        "reason": "error",
+        "error": "KeyError",
+        "passed": False,
+        "proposed_S": None,
+        "active_S": None,
+        "basis": None,
+        "artefact": None,
+        "capture_ids": [],
+        "n_unmapped": 0,
+    }
+    calls: list[int] = []
+    monkeypatch.setattr(
+        engine_worker, "capture_refit", _capture_refit_stub([failed], calls)
+    )
+    sup = entry.runtime_data.learning
+
+    with caplog.at_level(logging.WARNING):
+        await sup._async_capture_proposals(
+            tmp_path, "run-e", "2026-11-20T00:00:00Z", True
+        )
+
+    assert calls == [1]
+    rec = devices.record(dev_uuid)
+    assert rec.get("pending_proposal") is None
+    assert json.dumps(rec.get("validation"), sort_keys=True) == validation_before
+    named = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and dev_uuid in record.getMessage()
+    ]
+    assert named == [
+        f"capture_refit for device {dev_uuid} failed in the worker: KeyError"
+    ]

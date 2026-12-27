@@ -6,6 +6,21 @@ To generate a fixture it is copied byte-for-byte into a tag's own tree as
 its own ``tests/conftest.py`` helpers, so what is recorded is what the released
 code writes.
 
+Every tag-specific difference is a capability lookup on the tree (the
+captures services, the evidence helpers, the proposal surface, the review
+backends), never the tag name, so one committed file produces every folder.
+The options-flow helper ``async_open_options_step`` was retired in 0.8.0
+(Phase 23); a tree without it is **panel-only**: there the generator names and
+dismisses candidates through the tree's own ``review_actions`` panel backends,
+and (0.8.0 first) maps the three synthetic phase sensors before filling the
+buffer so the buffer carries L1, L2 and L3 phase channels, and gives the
+confirmed Kettle candidate a ``phase_share`` range on L1 before the tag's own
+``async_confirm_candidate`` stores it. No basis stamp is added (0.8.0 knows
+none). Older trees keep the options-flow path, the phase-less buffer and the
+null phase share byte-for-byte. This file's SHA-256 is recorded in every
+fixture's ``meta.json``; the panel-only branch makes it a fifth distinct
+generator hash.
+
 Environment:
     PG_FIXTURE_OUT   directory to write the fixture into (created if missing)
     PG_FIXTURE_TAG   the release tag being generated (must equal manifest.version)
@@ -46,13 +61,13 @@ from custom_components.powerguesser.const import (
 )
 from custom_components.powerguesser.engine.intervals import ProfileSnapshot, gate
 
+import tests.conftest as _conftest
 from tests.conftest import (
     async_confirm_candidate,
     async_fill_synth_buffer,
     async_seed_consent,
     async_seed_llm,
     async_seed_shadow_set,
-    async_open_options_step,
     async_set_power,
     async_setup_via_flow,
     make_switched_candidate,
@@ -61,13 +76,27 @@ from tests.conftest import (
 )
 from tests.fixtures.learning.synth import SynthSpec, generate
 
+# Capability lookup (never a tag-name check): 0.8.0 retired the options flow
+# (Phase 23), so a tree without the options-flow helper is panel-only.
+_OPEN_OPTIONS_STEP = getattr(_conftest, "async_open_options_step", None)
+PANEL_ONLY = _OPEN_OPTIONS_STEP is None
+
 # One fixed instant for every write, so every key this tag derives from the
 # clock (usable_days.computed_at, capture timestamps) is reproducible.
 FROZEN = datetime(2026, 11, 21, 23, 0, 0, tzinfo=timezone.utc)
 END_MS = int(FROZEN.timestamp() * 1000)
 GRID_S = 30
-SPEC = SynthSpec(days=3, interval_s=(30.0, 30.0))
+# Panel-only trees (0.8.0 first) carry the three phase channels so the
+# confirmed Kettle can hold a phase-gated state learned with 0.8.0's
+# first-difference read; older trees keep the phase-less buffer byte-for-byte.
+SPEC = SynthSpec(days=3, interval_s=(30.0, 30.0), phases=PANEL_ONLY)
 GENERATOR = Path(__file__).resolve()
+
+# The phase range the panel-only generator writes onto the Kettle candidate
+# before the tag's own confirm stores it. The synthetic kettle sits on L1
+# (tests/fixtures/learning/synth.py: l1 = base/3 + kettle), so its step is
+# almost all L1. 0.8.0 knows no share_basis stamp, so none is added.
+KETTLE_PHASE_SHARE = {"l1": [0.9, 1.0], "l2": [0.0, 0.05], "l3": [0.0, 0.05]}
 
 CANDIDATES = [
     make_switched_candidate("sig-kettle", "Kettle", rise_w=2000.0),
@@ -75,6 +104,15 @@ CANDIDATES = [
     make_switched_candidate("sig-iron", "Iron", rise_w=1200.0),
     make_switched_candidate("sig-heater", "Heater", rise_w=1500.0),
 ]
+
+if PANEL_ONLY:
+    # Land the range on the candidate the tag tree's own make_switched_candidate
+    # returned (the state dict is shared with its fingerprint), before the
+    # candidate is seeded and confirmed.
+    for _kettle_state in CANDIDATES[0]["states"]:
+        _kettle_state["phase_share"] = {
+            key: list(value) for key, value in KETTLE_PHASE_SHARE.items()
+        }
 
 STORE_KEYS = (
     "powerguesser.profile",
@@ -127,10 +165,49 @@ def _set_unavailable(hass: HomeAssistant) -> None:
         async_set_power(hass, entity_id, "unavailable")
 
 
+def _candidate_expect(hub: Any, sig_id: str) -> str:
+    """The stale-candidate token of a visible candidate, from the tree itself."""
+    from custom_components.powerguesser import review_actions
+
+    cand = review_actions.find_candidate(hub, sig_id)
+    assert cand is not None, f"candidate {sig_id} is not visible"
+    return review_actions.candidate_token(hub, cand)
+
+
+async def _enable_phase_channels(hass: HomeAssistant, entry: Any) -> None:
+    """Map the three synthetic phase sensors before the buffer is filled.
+
+    0.8.0 reads the phase mapping from the entry options and its own rebuild
+    (scheduled by the option update) creates the L1/L2/L3 phase channels in the
+    buffer, so the synthetic rows written next carry phase data.
+    """
+    from custom_components.powerguesser import const as _const
+
+    options = dict(entry.options)
+    for name, entity_id in (
+        ("CONF_PHASE_L1", "sensor.l1_power"),
+        ("CONF_PHASE_L2", "sensor.l2_power"),
+        ("CONF_PHASE_L3", "sensor.l3_power"),
+    ):
+        options[getattr(_const, name)] = entity_id
+    hass.config_entries.async_update_entry(entry, options=options)
+    await hass.async_block_till_done()
+
+
 async def _name_candidate(
     hass: HomeAssistant, entry: Any, sig_id: str, name: str
 ) -> None:
-    res = await async_open_options_step(hass, entry, "review")
+    if PANEL_ONLY:
+        from custom_components.powerguesser import review_actions
+
+        hub = entry.runtime_data
+        expect = _candidate_expect(hub, sig_id)
+        await review_actions.async_rename_candidate(
+            hub, sig_id, name, expect=expect
+        )
+        await hass.async_block_till_done()
+        return
+    res = await _OPEN_OPTIONS_STEP(hass, entry, "review")
     res_cand = await hass.config_entries.options.async_configure(
         res["flow_id"], {"candidate": sig_id}
     )
@@ -145,7 +222,17 @@ async def _name_candidate(
 async def _dismiss_candidate(
     hass: HomeAssistant, entry: Any, sig_id: str
 ) -> None:
-    res = await async_open_options_step(hass, entry, "review")
+    if PANEL_ONLY:
+        from custom_components.powerguesser import review_actions
+
+        hub = entry.runtime_data
+        expect = _candidate_expect(hub, sig_id)
+        await review_actions.async_dismiss_candidate(
+            hub, sig_id, expect=expect
+        )
+        await hass.async_block_till_done()
+        return
+    res = await _OPEN_OPTIONS_STEP(hass, entry, "review")
     res_cand = await hass.config_entries.options.async_configure(
         res["flow_id"], {"candidate": sig_id}
     )
@@ -249,6 +336,15 @@ async def test_generate_upgrade_fixture(
     entry = await async_setup_via_flow(hass)
     _pin_grid(entry)
     await hass.async_block_till_done()
+
+    # 1b. Panel-only trees (0.8.0 first): map the three synthetic phase sensors
+    #     before the buffer is filled, so the tag's own rebuild creates the
+    #     L1/L2/L3 phase channels and the rows written in step 2 carry phase
+    #     data. Older trees keep the phase-less buffer byte-for-byte.
+    if PANEL_ONLY:
+        await _enable_phase_channels(hass, entry)
+        _pin_grid(entry)
+        await hass.async_block_till_done()
 
     # 2. A short synthetic buffer with kettle runs.
     truth = generate(SPEC, END_MS)
@@ -362,14 +458,16 @@ async def test_generate_upgrade_fixture(
     #     options-flow key this tree's own const module defines gets a valid
     #     non-default value, except that the learning schedule stays off (so no
     #     run starts during the flush) and the share endpoint keeps its default (a
-    #     custom value would have to pass this repo's fixture leak scan). The
-    #     phase-mapping keys (and invert_phases) are left out: a change to them
-    #     triggers a model rebuild that writes phase channels into the buffer,
-    #     whose rows then sit in the SQLite WAL and are missed by the buffer copy
-    #     below (IN-08). A fresh consent is then recorded against exactly those
-    #     options, so this tree and HEAD both read it with no renewal. The options
-    #     are fixed, so only the consent's random donor id and upload offset differ
-    #     between two runs.
+    #     custom value would have to pass this repo's fixture leak scan). In
+    #     older trees the phase-mapping keys (and invert_phases) are left out: a
+    #     change to them triggers a model rebuild that writes phase channels into
+    #     the buffer, whose rows then sit in the SQLite WAL and are missed by the
+    #     buffer copy below (IN-08). A panel-only tree already carried its phase
+    #     mapping from step 1b, so it keeps those options here (they are
+    #     unchanged, so no rebuild is triggered). A fresh consent is then recorded
+    #     against exactly those options, so this tree and HEAD both read it with
+    #     no renewal. The options are fixed, so only the consent's random donor
+    #     id and upload offset differ between two runs.
     share_upload = getattr(entry.runtime_data, "share_upload", None)
     if share_upload is not None and hasattr(share_upload, "async_give_consent"):
         import yarl
@@ -379,7 +477,7 @@ async def test_generate_upgrade_fixture(
         )
         from custom_components.powerguesser.share_upload import resolve_endpoint
 
-        options: dict[str, Any] = {}
+        options: dict[str, Any] = dict(entry.options) if PANEL_ONLY else {}
         for _name, _value in (
             ("CONF_SHARE_NAMES", True),
             ("CONF_MAX_TOKENS", 64000),

@@ -52,6 +52,7 @@ from .engine.detect.online import (
     OnlineDetector,
     ProgramModel,
     compile_model,
+    filter_models_by_threshold,
     state_keys,
 )
 from .engine.detect.stats import TickTimer
@@ -170,6 +171,20 @@ def _normalise_record(raw: Any) -> dict[str, Any] | None:
         versions.append({k: entry.get(k) for k in VERSION_KEYS})
     rec["versions"] = versions
     return rec
+
+
+def _loses_phase_check(proposal: Any) -> bool:
+    """True only for stored corrected phase ranges that name a lost phase check."""
+    if not isinstance(proposal, Mapping) or proposal.get("source") != "phase_range":
+        return False
+    artefact = proposal.get("artefact")
+    if not isinstance(artefact, Mapping):
+        return False
+    provenance = artefact.get("provenance")
+    if not isinstance(provenance, Mapping):
+        return False
+    dropped = provenance.get("phase_check_dropped")
+    return isinstance(dropped, list) and bool(dropped)
 
 
 def _artefact_states_differ(
@@ -331,8 +346,17 @@ class DeviceRuntime:
             if isinstance(raw, dict):
                 for uuid, rec in raw.items():
                     norm = _normalise_record(rec)
-                    if norm is not None:
-                        devices[str(uuid)] = norm
+                    if norm is None:
+                        continue
+                    # The 0.9.0 betas offered updates that remove a phase check.
+                    if _loses_phase_check(norm.get("pending_proposal")):
+                        norm["pending_proposal"] = None
+                        _LOGGER.info(
+                            "Withdrew the waiting update of device %s: it would "
+                            "remove the phase check",
+                            uuid,
+                        )
+                    devices[str(uuid)] = norm
         self._devices = devices
 
         state = await self._state_store.async_load()
@@ -447,6 +471,7 @@ class DeviceRuntime:
         mismatched: set[str] = set()
         errors: set[str] = set()
         thresholds: list[float] = []
+        artefacts: dict[str, Mapping[str, Any]] = {}
         for dev_uuid, rec in sorted(self._devices.items()):
             if rec.get("status") != "confirmed":
                 continue
@@ -469,11 +494,18 @@ class DeviceRuntime:
                 errors.add(dev_uuid)
                 continue
             models.append(model)
+            artefacts[dev_uuid] = artefact
             try:
                 thresholds.append(float(extraction.get("edge_threshold_w") or 0.0))
             except (TypeError, ValueError):
                 pass
         threshold = max(MIN_EDGE_W, min(thresholds)) if thresholds else MIN_EDGE_W
+        # D-25 / D-32: a switched model whose rise p50 is below the effective
+        # threshold moves to the existing model_error set (one pass; T stays).
+        models, threshold_errors = filter_models_by_threshold(
+            models, artefacts, threshold
+        )
+        errors.update(threshold_errors)
         return models, mismatched, errors, threshold
 
     def detector_inputs(self) -> dict[str, Any]:
@@ -772,9 +804,17 @@ class DeviceRuntime:
 
     @callback
     def _drain_step(
-        self, now_ts: float, value: float | None, phases: tuple | None
+        self,
+        now_ts: float,
+        value: float | None,
+        phases: tuple | None,
+        *,
+        row_ts: float | None = None,
     ) -> tuple[Any, bool, bool, bool] | None:
         """Push one row, drain due grid points and step the detector.
+
+        The row is stamped ``row_ts``, else ``now_ts``; the points due by
+        ``now_ts`` are drained either way.
 
         Returns (last StepResult, device_w_changed, unknown_changed,
         energy_delta_seen), or None when no grid point was due. No I/O, no
@@ -785,22 +825,27 @@ class DeviceRuntime:
         # Remember the last pushed row even while a load-time restore is
         # pending: the pending build seeds the fresh edge stream with it, so
         # the first grid point after the build has a value (D-26 note).
-        self._last_push = (float(now_ts), value, phases)
+        stamp = float(now_ts if row_ts is None else row_ts)
+        self._last_push = (stamp, value, phases)
         if detector is None or resampler is None:
             return None
-        resampler.push(now_ts, value, phases)
+        resampler.push(stamp, value, phases)
         points = resampler.drain(now_ts)
         if not points:
             return None
         prev_on = self._last_on
+        was_holding = detector.holding
         last: Any = None
         device_w_changed = False
         energy_seen = False
+        settled_seen = False
         for point in points:
             start = time.perf_counter_ns()
             result = detector.step(point.grid_ts, point.value, point.phases)
             self._timer.record(time.perf_counter_ns() - start)
             last = result
+            # 26.1: any step of the batch can settle a held run, not only the last
+            settled_seen = settled_seen or bool(result.settled)
             if result.device_w != self._device_w:
                 device_w_changed = True
             for key, delta in result.energy_wh_delta.items():
@@ -875,9 +920,15 @@ class DeviceRuntime:
         unknown_changed = unknown != self._last_unknown
         self._last_on = on
         self._last_unknown = unknown
+        # A held run and its settlement change neither the ON set nor the
+        # closed list, so they ask for the short delay themselves (26.1 D-12).
         delay = (
             DEVICE_TRANSITION_SAVE_DELAY_S
-            if on != prev_on or closed or drift_flags_changed
+            if on != prev_on
+            or closed
+            or drift_flags_changed
+            or settled_seen
+            or detector.holding != was_holding
             else DEVICE_STATE_SAVE_DELAY_S
         )
         if drift_flags_changed:
@@ -919,8 +970,13 @@ class DeviceRuntime:
         )
 
     @callback
-    def on_tick(self, now_ts: float, last: Snapshot | None) -> Snapshot | None:
+    def on_tick(
+        self, now_ts: float, last: Snapshot | None, *, keep_stamp: bool = False
+    ) -> Snapshot | None:
         """Drain due grid points on the 10 s tick and republish on changes.
+
+        ``keep_stamp``: the row repeats the one before with its time stamp,
+        because a publish to come is stamped earlier than this tick (26.2 D-19).
 
         Returns an adjusted copy of ``last`` when any device_w changed, the
         detector's unknown set changed, or any energy_wh_delta was > 0 on the
@@ -932,7 +988,9 @@ class DeviceRuntime:
         row = self._last_push
         if row is None:
             return None
-        stepped = self._drain_step(now_ts, row[1], row[2])
+        stepped = self._drain_step(
+            now_ts, row[1], row[2], row_ts=row[0] if keep_stamp else None
+        )
         if stepped is None:
             return None
         _last, device_w_changed, unknown_changed, energy_seen = stepped
@@ -2734,12 +2792,15 @@ class DeviceRuntime:
         restored detector state (D-08/D-17). update_available is True while a
         learning-run proposal is pending (D-11). overlap_refused is this
         device's ambiguous-overlap refusal count (D-07/D-41), from the
-        detector state's per-device map. All four keys are power-sensor only
-        and listed in its _unrecorded_attributes.
+        detector state's per-device map. overlap_resolved is the number of its
+        unclear runs that were settled at the switch-off (26.1 D-14), from the
+        state's map of the same kind. All five keys are power-sensor only and
+        listed in its _unrecorded_attributes.
         """
         match_score = None
         unattributed = 0
         overlap_refused = 0
+        overlap_resolved = 0
         state = self._detector_state
         if isinstance(state, Mapping):
             dev_state = (state.get("devices") or {}).get(uuid)
@@ -2748,6 +2809,10 @@ class DeviceRuntime:
             by_device = state.get("overlap_refused_by_device")
             if isinstance(by_device, Mapping):
                 overlap_refused = int(by_device.get(uuid, 0) or 0)
+            settled_by_device = state.get("overlap_resolved_by_device")
+            if isinstance(settled_by_device, Mapping):
+                count = settled_by_device.get(uuid)
+                overlap_resolved = count if isinstance(count, int) else 0
         last = self._last_step
         if last is not None:
             if uuid in last.on:
@@ -2760,6 +2825,7 @@ class DeviceRuntime:
             "unattributed_edges": unattributed,
             "update_available": self.update_available(uuid),
             "overlap_refused": overlap_refused,
+            "overlap_resolved": overlap_resolved,
         }
 
     @callback

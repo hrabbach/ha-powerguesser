@@ -1420,7 +1420,7 @@ export const en = {
     "The endpoint answered as {model}, not as the model you set.",
   "settings.llm.base_url": "Base URL",
   "settings.llm.base_url.hint":
-    "Ends in /v1, for example host:port/v1. Leave empty to turn learning off.",
+    "The address from your provider's documentation, without chat/completions at the end. If it names no version such as v1beta, /v1 is added. Leave empty to turn learning off.",
   "settings.llm.model": "Model",
   "settings.llm.model.hint": "The model id the endpoint expects.",
   "settings.llm.key": "API key",

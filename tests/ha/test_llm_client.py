@@ -723,3 +723,51 @@ def test_normalise_base_url_rules() -> None:
     for bad in ["ftp://x", "https://u:p@x", "https://x/v1?a=1", "https://x/v1#f", "not a url"]:
         with pytest.raises(ValueError, match="invalid_url"):
             normalise_base_url(bad)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+        ),
+        ("https://h/api/v3", "https://h/api/v3"),
+        ("https://h/api/paas/v4/", "https://h/api/paas/v4"),
+        ("https://h/V1Beta/openai", "https://h/V1Beta/openai"),
+        (
+            "https://h/v1beta1/projects/p/endpoints/openapi",
+            "https://h/v1beta1/projects/p/endpoints/openapi",
+        ),
+        ("https://h/v1/acct/gw/openai", "https://h/v1/acct/gw/openai"),
+    ],
+)
+def test_a_base_url_that_names_its_api_version_is_used_as_entered(
+    raw: str, expected: str
+) -> None:
+    """A version segment in the path means nothing is added, also on a second save."""
+    result = normalise_base_url(raw)
+    assert result == expected
+    assert normalise_base_url(result) == result
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("http://h:4000", "http://h:4000/v1"),
+        ("https://h/proxy/llm-v2", "https://h/proxy/llm-v2/v1"),
+        ("https://h/vision", "https://h/vision/v1"),
+        ("https://v4.example.com", "https://v4.example.com/v1"),
+        ("https://h/client/v4/accounts/a/ai/v1", "https://h/client/v4/accounts/a/ai/v1"),
+        ("https://h/v1beta/openai/v1", "https://h/v1beta/openai/v1"),
+    ],
+)
+def test_every_other_base_url_ends_in_v1_as_before(raw: str, expected: str) -> None:
+    """Only a whole path segment counts, and a last /v1 stays."""
+    result = normalise_base_url(raw)
+    assert result == expected
+    assert normalise_base_url(result) == result

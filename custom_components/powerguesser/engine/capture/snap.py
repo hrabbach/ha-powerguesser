@@ -80,14 +80,15 @@ def _pairs_in_ranges(
 ) -> tuple[list[tuple[float, int, int]], dict[str, np.ndarray]]:
     """Return the candidate pairs (score, rise_t, index) inside both ranges.
 
-    Uses the learner's own ``detect_edges`` -> ``suppress_alignment_artefacts``
-    -> ``pair_switched`` so a captured episode equals the extract row (Pattern 1).
+    Uses the learner's own ``detect_edges_spanned`` ->
+    ``suppress_alignment_artefacts_spanned`` -> ``pair_switched`` so a captured
+    episode equals the extract row (Pattern 1), rise edge span included (D-27).
     """
-    idx, delta = episodes.detect_edges(r, threshold_w)
-    idx, delta = episodes.suppress_alignment_artefacts(
-        idx, delta, enabled_event_types=enabled_event_types
+    idx, delta, span = episodes.detect_edges_spanned(r, threshold_w)
+    idx, delta, span = episodes.suppress_alignment_artefacts_spanned(
+        idx, delta, span, enabled_event_types=enabled_event_types
     )
-    table = episodes.pair_switched(r, idx, delta, step_ms / 1000.0)
+    table = episodes.pair_switched(r, idx, delta, step_ms / 1000.0, spans=span)
     rise_lo, rise_hi = rise_range_ms
     fall_lo, fall_hi = fall_range_ms
     scored: list[tuple[float, int, int]] = []
@@ -254,6 +255,7 @@ def select_and_judge(
         "dur_s": float(table["dur_s"][best_k]),
         "plateau_w": float(table["plateau_w"][best_k]),
         "energy_wh": float(table["energy_wh"][best_k]),
+        "rise_span": int(table["rise_span"][best_k]),
     }
 
     edges_inside: list[dict[str, Any]] = []
@@ -635,6 +637,7 @@ def snap_run(
         "dur_s": np.array([row["dur_s"]], dtype=np.float64),
         "plateau_w": np.array([row["plateau_w"]], dtype=np.float64),
         "energy_wh": np.array([row["energy_wh"]], dtype=np.float64),
+        "rise_span": np.array([row["rise_span"]], dtype=np.int64),
         "kind": np.array([0], dtype=np.int32),
     }
     feat_table = episodes.compute_features(
@@ -656,6 +659,9 @@ def snap_run(
         "l1_share": _f(feat_table["l1_share"]),
         "l2_share": _f(feat_table["l2_share"]),
         "l3_share": _f(feat_table["l3_share"]),
+        # D-27: captures snapped from 0.9.0 on read over the whole step, and
+        # their stored features say so so a refit routes them by basis.
+        "share_basis": "whole",
     }
 
     has_phases = bool(phases) and all(

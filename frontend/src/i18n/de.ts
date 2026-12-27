@@ -1441,7 +1441,7 @@ export const de: Record<StringKey, string> = {
     "Der Endpunkt hat als {model} geantwortet, nicht als das eingestellte Modell.",
   "settings.llm.base_url": "Basis-URL",
   "settings.llm.base_url.hint":
-    "Endet auf /v1, zum Beispiel Host:Port/v1. Leer lassen, um das Lernen auszuschalten.",
+    "Die Adresse aus der Dokumentation des Anbieters, ohne chat/completions am Ende. Nennt sie keine Version wie v1beta, wird /v1 ergänzt. Leer lassen, um das Lernen auszuschalten.",
   "settings.llm.model": "Modell",
   "settings.llm.model.hint": "Die Modell-ID, die der Endpunkt erwartet.",
   "settings.llm.key": "API-Schlüssel",

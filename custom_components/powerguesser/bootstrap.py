@@ -20,7 +20,7 @@ from .engine.buffer import (
     RETENTION_DAYS,
     BufferDB,
 )
-from .engine.intervals import FALLBACK_INTERVAL_S
+from .engine.settle import FALLBACK_INTERVAL_S
 
 if TYPE_CHECKING:
     from .hub import PowerGuesserHub

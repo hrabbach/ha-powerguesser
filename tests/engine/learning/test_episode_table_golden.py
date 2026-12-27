@@ -215,8 +215,12 @@ def test_fit_state_boxes_matches_compile_rules() -> None:
     assert (state.plateau_w.lo, state.plateau_w.p50, state.plateau_w.hi) == pytest.approx(
         (1040.0, 2900.0, 4935.0), abs=1e-9
     )
-    # phase-share boxes are p5/p95 rounded to 2 decimals
-    assert state.phase_share == {"l1": (0.12, 0.48), "l2": (0.3, 0.3), "l3": (0.22, 0.58)}
+    # D-11 (DET-06): 5 finite rows enforce the phase check; p5/p95 widened by
+    # max(PHASE_ABS_MARGIN, PHASE_WIDEN_FRAC x |p|) (0.02 / 0.04, plan 26-23),
+    # clipped to [0, 1], rounded outward to 2 decimals, and stamped
+    # share_basis "whole".
+    assert state.phase_share == {"l1": (0.1, 0.5), "l2": (0.28, 0.32), "l3": (0.2, 0.61)}
+    assert state.share_basis == "whole"
     assert state.name == "on"
 
     # Raising threshold_w widens rise/fall/plateau but leaves the dur box unchanged

@@ -58,7 +58,7 @@ The panel's **LLM endpoint** card (Training tab). Required before any learning r
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `llm_base_url` | Yes (to use LLM features) | Must be `http` or `https`, no userinfo, query, or fragment. A trailing `/v1` is normalised to exactly one `/v1`; requests go to `{base_url}/chat/completions`. Emptying the field over a saved endpoint turns the button into **Remove endpoint**, which clears the whole LLM configuration. |
+| `llm_base_url` | Yes (to use LLM features) | Must be `http` or `https`, no userinfo, query, or fragment. Enter the address from your provider's documentation without `/chat/completions`; requests go to `{base_url}/chat/completions`. If a part of the path names an API version (`v1`, `v1beta`, `v4`), the address is used as entered; otherwise `/v1` is added. An address that needs `/v1` after another version, such as `https://api.cloudflare.com/client/v4/accounts/<id>/ai/v1`, must be entered with that `/v1`. Emptying the field over a saved endpoint turns the button into **Remove endpoint**, which clears the whole LLM configuration. |
 | `llm_api_key` | No | Sent as `Authorization: Bearer …` when non-empty; local endpoints without auth work with an empty key. A stored key is reused only when scheme, host, and port of the new URL match the stored one — it is never forwarded to a different origin. Tick **Remove the stored API key** (`llm_clear_key`) to drop the stored key. |
 | `llm_model` | Yes (when a base URL is set) | Model name sent in the request body. |
 
@@ -261,6 +261,18 @@ Clean captures aimed at a **confirmed device** are batched into the next learnin
   `capture_list` as `replay` (with `would_claim`) for a capture aimed at a confirmed device, as
   **evidence only**; it never decides whether an update is proposed. A capture that is not used for
   retraining reads `not_teaching` under `attached_as`.
+
+### Corrected phase ranges for older devices
+
+A confirmed device that still carries a phase range from before 0.9.0 (no whole-step basis stamp)
+is offered a corrected-range update by the next weekly or manual learning run, once the effective
+sample interval is measured; a run is refused while the interval is still assumed, as since
+0.8.2b2. The run's `range_refit` stage re-fits the device on the whole-step phase read and offers
+the result as a normal pending proposal: nothing about the device changes until you accept it on
+the **Update available** card, and discarding it leaves the device as it was. After a discard
+the next learning run may offer the corrected ranges again, like any other update. No update is
+offered when a state would lose its phase check because fewer than five runs carry phase data; the
+device then keeps its present ranges.
 
 ### Automation event and recipes
 
